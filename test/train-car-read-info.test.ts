@@ -92,6 +92,7 @@ test("a car whose own update of a dependency breaks a test: the commit, what it 
   // What a log says is no line of ours, ends no block and brings no credential along.
   assert.equal(text.match(/^===== COMMITS OF THE TRAIN/gm)?.length, 1);
   assert.ok(!text.includes("</information") && !JSON.stringify(ask).includes(KEY));
+  assert.equal(ask.nonPublic, false, "only a public dependency was shown");
 
   // The answer may name every commit that a line of ours names, also those of the two versions of the dependency.
   const named = new Set(text.split("\n").filter((line) => !line.startsWith(" ")).flatMap((line) => line.replace(/"(?:[^"\\]|\\.)*"/g, "").match(/\b[0-9a-f]{12}\b/g) ?? []));
@@ -103,6 +104,9 @@ test("a car whose own update of a dependency breaks a test: the commit, what it 
   await w.db.prepare("INSERT INTO train_cars (repo, id, kind, parent, members, tip_sha, tip_tree, built_on, base_sha, base_tree, created_at, state, end_cause) VALUES ('app', '1.1', 'train', '', '[5]', ?, 'u', ?, ?, 't', 1, 'retired', 'member out')").run(tip, on, on);
   await w.db.prepare("INSERT INTO train_entries (id, repo, pr, sha, admitted_at, approved_by, approved_at, approved_how, state, out_reason) VALUES (5, 'app', 101, ?, 1, 'op', 1, 'person', 'out', 'held')").run(pr);
   assert.deepEqual(await read(on, tip, [{ pr: 101, sha: pr }], log, true), ask);
+  // A private dependency of a private repository is shown, and that is written down with the read.
+  await w.db.prepare("UPDATE repos SET visibility = 'private' WHERE name IN ('app', 'libs')").run();
+  assert.equal((await read(on, tip, [{ pr: 101, sha: pr }], log)).nonPublic, true);
 });
 
 test("a job that only says how the jobs before it ended is told from one that may have a failure of its own", () => {

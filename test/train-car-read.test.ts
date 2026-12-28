@@ -23,7 +23,7 @@ const known = <T>(value: T): Answer<T> => ({ is: "known", value });
 const commit = (sha: string): Commit => ({ sha, tree: `tree-${sha}` });
 const TIP = "c".repeat(40), PIN = "d".repeat(40);
 const ASK: CarReadAsk = {
-  ref: "app#101+102", repo: "app", sha: TIP, members: [101, 102], related: [90], commits: [TIP, PIN], information: "",
+  ref: "app#101+102", repo: "app", sha: TIP, members: [101, 102], related: [90], commits: [TIP, PIN], information: "", nonPublic: false,
   failures: [{ id: "F1", check: "test", test: "a::t1", text: "", onDefault: false, below: null }, { id: "F2", check: "lint", test: null, text: "", onDefault: null, below: null }],
 };
 const cause = (more: object) => ({ failures: ["F1"], cause: "car_pr", prs: [101], commits: [], why: "w", evidence: [], confidence: 0.9, next_step: { action: "repair_pr", pr: 101, instruction: "i" }, step_confidence: 0.8, missing: "", ...more });
@@ -87,7 +87,7 @@ test("with `on` a red car waits for its read, and what the read is sure of takes
   assert.deepEqual(red().map((act) => act.do), ["job", "job"], "only the questions: nobody goes out and nothing runs again");
   const { members, related, commits, failures } = ASK;
   const read = (minutes: number, causes?: (Pick<CarReadCause, "cause" | "prs"> & Partial<CarReadCause>)[]): Job => ({
-    ...asked!.job, requestedAt: NOW - minutes * MIN, input: { sha: TIP, asked: { call: 1, members, related, commits, failures } },
+    ...asked!.job, requestedAt: NOW - minutes * MIN, input: { sha: TIP, asked: { call: 1, members, related, commits, failures, nonPublic: false } },
     result: causes ? { call: 1, failures, answer: { causes: causes.map((one) => ({ failures: ["F1"], commits: [], why: "it", evidence: [], confidence: 0.9, step: null, stepConfidence: 0.9, missing: "", ...one })) } } : null,
   });
   const outs = (job: Job) => red({ jobs: [job] }).flatMap((act) => (act.do === "out" ? [act.entry] : []));
@@ -244,6 +244,31 @@ test("with `on` the step after the end of the wait for a read is planned, whatev
   assert.equal(at(rows("on", [pending(TIP, 20)])), null, "but not of a wait that is over");
   assert.equal(at(rows("on", [{ ...asked, result: { call: 1, failures: [], answer: null, why: "x" } }])), null, "nor of a read that ended");
   assert.equal(at(rows("watch", [asked])), null, "and not with `watch`");
+});
+
+/** What a PR that a sure read takes out is told, and what the train keeps of it, when the read did or did not see a dependency that is not public. */
+function toldOut(nonPublic: boolean | undefined): string[] {
+  const { members, related, commits, failures } = ASK;
+  const cause: CarReadCause = { failures: ["F1"], cause: "car_pr", prs: [102], commits: [], why: "the model's own words", evidence: [], confidence: 0.9, step: { action: "repair_pr", pr: 102, instruction: "add the field" }, stepConfidence: 0.9, missing: "" };
+  const read: Job = { ...pending(TIP, 5), input: { sha: TIP, asked: { call: 1, members, related, commits, failures, ...(nonPublic === undefined ? {} : { nonPublic }) } }, result: { call: 1, failures, answer: { causes: [cause] } } };
+  const acts = decide({ ...snapshot("red", "on"), jobs: [read] }, NOW);
+  const out = acts.find((act) => act.do === "out"), told = acts.find((act) => act.do === "tell" && act.row.key === "out:2");
+  assert.ok(out?.do === "out" && told?.do === "tell" && out.entry === 2);
+  return [out.exit.evidence, out.why, told.row.body];
+}
+
+test("after a dependency that is not public was shown to the model, nothing that the PR's readers see holds the model's words", () => {
+  // As one stored before it was written down whether such a dependency was shown.
+  for (const nonPublic of [true, undefined]) for (const text of toldOut(nonPublic)) {
+    assert.ok(!text.includes("the model's own words") && !text.includes("add the field"), text);
+    assert.match(text, /test\na::t1\n/, "the failed check and test");
+    assert.match(text, /#900/, "the car's pull request, whose run shows it");
+    assert.match(text, /AutoCraft traced the failure to this PR/);
+  }
+});
+
+test("when only public dependencies or none were shown to the model, the PR that goes out is told its reason and the repair", () => {
+  for (const text of toldOut(false)) assert.match(text, /the model's own words\nTo repair: add the field/);
 });
 
 test("the read of a car that is gone goes on, and its answer is stored and logged", async () => {

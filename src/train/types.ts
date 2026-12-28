@@ -121,8 +121,12 @@ export type CarChecked = {
   task: number;
 };
 
-/** The model call that a read of a red car has made, and what its reply is read against: another process goes on with it (car-read.ts). */
-export type CarReadCall = { call: number } & CarReadNames;
+/**
+ * The model call that a read of a red car has made, and what its reply is read against: another process goes on with it (car-read.ts).
+ * `nonPublic`: whether the model was shown commits, diffs or messages of a dependency that is not public; missing in a call noted before
+ * it was written down, which counts as true.
+ */
+export type CarReadCall = { call: number; nonPublic?: boolean } & CarReadNames;
 /**
  * What the read of a red car came to (car-read.ts). `failures`: what the ids in the answer stand for. `answer` null: there is none, for the
  * reason in `why`. `call`: the model call (remote_calls.id), null when none was made. `at`: when it came to this; missing in a result that was

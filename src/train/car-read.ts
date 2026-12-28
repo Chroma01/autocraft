@@ -54,8 +54,8 @@ export async function readCar(reach: Reach, rows: Rows, job: Extract<Job, { kind
     }
     if (!about.value) return none("the car is gone, or nothing is known of its failure");
     if (Date.now() >= stop) return none("it could not be asked in time");
-    const { members, related, commits, failures } = about.value;
-    asked = { call: await reads.ask(reach.db, about.value), members, related, commits, failures: failures.map(({ id, check, test }) => ({ id, check, test })) };
+    const { members, related, commits, failures, nonPublic } = about.value;
+    asked = { call: await reads.ask(reach.db, about.value), members, related, commits, failures: failures.map(({ id, check, test }) => ({ id, check, test })), nonPublic };
     // Without the note only a restart asks again.
     await noteCall(reach.db, rows.repo, job, asked).catch((error: unknown) => say(`its call was not noted: ${String(error)}`));
   }

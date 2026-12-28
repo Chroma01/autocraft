@@ -12,7 +12,8 @@ import { CONFIDENT, type Placed, type View } from "./view.ts";
 export const READ_WAIT_MS = 15 * 60_000;
 
 type Read = Extract<Job, { kind: "car read" }>;
-type Answered = { sha: string; at: number; members: ReadonlySet<number>; causes: CarReadCause[]; failures: Map<string, CarRead["failures"][number]> };
+/** `nonPublic`: the model was shown what a dependency that is not public says, or nobody wrote down whether it was. */
+type Answered = { sha: string; at: number; members: ReadonlySet<number>; causes: CarReadCause[]; failures: Map<string, CarRead["failures"][number]>; nonPublic: boolean };
 
 const isReadOf = (sha: string) => (job: Job): job is Read => job.kind === "car read" && job.input.sha === sha;
 const isOpen = (job: Read, now: number) => !job.result && now - job.requestedAt < READ_WAIT_MS;
@@ -59,7 +60,7 @@ function answered(jobs: readonly Job[]): Answered[] {
   return jobs.flatMap((job) => {
     if (job.kind !== "car read" || !job.result?.answer || !job.input.asked) return [];
     const { answer, failures } = job.result;
-    return [{ sha: job.input.sha, at: job.requestedAt, members: new Set(job.input.asked.members), causes: answer.causes, failures: new Map(failures.map((one) => [one.id, one])) }];
+    return [{ sha: job.input.sha, at: job.requestedAt, members: new Set(job.input.asked.members), causes: answer.causes, failures: new Map(failures.map((one) => [one.id, one])), nonPublic: job.input.asked.nonPublic !== false }];
   });
 }
 
@@ -151,13 +152,24 @@ function checksWith({ tips, train }: Snapshot, sha: string, shown: string, test:
 const contested = (read: Answered, cause: CarReadCause, failure: string): boolean =>
   read.causes.some((other) => other !== cause && NOBODY.includes(other.cause) && settles(read, other) && other.failures.includes(failure));
 
+/**
+ * What the comment on a PR that goes out says, and every other text for its readers that is made of it. After the model was shown what a
+ * dependency that is not public says, that is none of its words: only what the PR's readers can see anyway, the car's run and that the
+ * failure was traced to the PR. The failed checks and tests come with the verdict's signature.
+ */
+function reasonOf({ tips }: Snapshot, read: Answered, cause: CarReadCause): string {
+  if (!read.nonPublic) return [cause.why, ...(cause.step ? [`To repair: ${cause.step.instruction}`] : [])].join("\n");
+  const pull = tips.find((tip) => tip.sha === read.sha)?.pull, number = pull?.is === "known" ? pull.value?.number : undefined;
+  return [number ? `It fails in the run of the merge train's #${number}.` : `It fails in the run of the merge train's commit ${read.sha}.`, "AutoCraft traced the failure to this PR"].join("\n");
+}
+
 /** One for each check that shows failures of the cause. */
 function verdictsOf(s: Snapshot, read: Answered, cause: CarReadCause): Verdict[] {
   if (!settles(read, cause)) return [];
   const inCar = membersOf(s, read.sha), named = givesWay(read, cause).flatMap((pr) => s.entries.find((entry: Entry) => entry.pr === pr && inCar.has(entry.id))?.id ?? []);
   if (!named.length) return [];
   // What is contested is left out, not the failures of the cause that nobody contests.
-  const failures = cause.failures.filter((id) => !contested(read, cause, id)).flatMap((id) => read.failures.get(id) ?? []), reason = [cause.why, ...(cause.step ? [`To repair: ${cause.step.instruction}`] : [])].join("\n");
+  const failures = cause.failures.filter((id) => !contested(read, cause, id)).flatMap((id) => read.failures.get(id) ?? []), reason = reasonOf(s, read, cause);
   const shown = failures.flatMap(({ check, test }) => (test === null ? [] : checksWith(s, read.sha, check, test).map((one) => ({ check: one, test }))));
   return [...Map.groupBy(shown, ({ check }) => check)].map(([check, all]) => ({
     sha: read.sha, signature: [check, ...new Set(all.map(({ test }) => test).toSorted())].join("\n"), cause: "entry", entries: named, confidence: cause.confidence, reason, source: "model", at: read.at,
