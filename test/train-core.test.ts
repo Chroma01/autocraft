@@ -495,6 +495,26 @@ test("two changes that fail together: the one in the failed car goes out, the on
   assert.deepEqual(outs(step({ ...s, verdicts: [verdict("car2", [1])] })), [[1, "culprit"]], "named alone, it goes out as before");
 });
 
+test("a car replaced because of the one below it leaves behind whom a verdict names, though its run has not ended", () => {
+  const above = (...verdicts: Verdict[]) => {
+    const s = oneCar(2, [["t1"]], { verdicts: [verdict("car1", [1]), ...verdicts], tips: [probed("ok"), tip("car2", [...check("test", "runs"), ...check("lint", ["t2"])])] });
+    s.cars.push(car("1.2", [3, 4], "car2", { parent: "1.1", on: "car1", base: commit("car1") }));
+    for (const id of [3, 4]) {
+      s.entries.push(entry(id, { carId: "1.2" }));
+      s.prs[id] = known(read(id));
+    }
+    let line = s;
+    while (line.cars.length < 2 || line.cars.some(({ id }) => id === "1.2")) line = finishJobs(apply(line, step(line)));
+    return line.cars.map(({ members }) => members);
+  };
+  const names = (...ids: number[]): Verdict => ({ ...verdict("car2", ids), signature: "lint\nt2" });
+  assert.deepEqual(above(), [[2], [3, 4]]);
+  assert.deepEqual(above(names(3)), [[2], [4]]);
+  assert.deepEqual(above(names(3, 2)), [[2], [4]], "of two that clash, the one in the failed car");
+  assert.deepEqual(above({ ...names(3), confidence: 0.6 }), [[2], [3, 4]]);
+  assert.deepEqual(above({ ...names(3), sha: "old" }), [[2], [3, 4]], "named in a car that is gone, it keeps its place in one that does not fail");
+});
+
 test("an entry that a verdict names whose car is gone rides after those who waited then, unless the failure is not its own", () => {
   const input = { on: "main-1", sync: null, entries: [1, 2, 3], probe: null, resolutions: [] };
   const result: Built = { tip: commit("old"), base: commit("main-1"), sync: null, pin: null, placed: [1, 2, 3], contained: [], conflicts: [] };
