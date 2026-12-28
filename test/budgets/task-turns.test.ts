@@ -120,10 +120,11 @@ const unit = (o: { tools: (k: number) => number; beats: (k: number) => number; h
   }, "op", "operator", {
     helperVersion: STEER_HELPER,
     // The runner takes a call once the run's wait has looked at it queued (its look stores that the runner had room), so the wait's
-    // reads do not depend on whether the runner or the wait's first read comes first.
+    // reads do not depend on whether the runner or the wait's first read comes first. It takes none while no call is queued: a claim
+    // that went out just before the run queued its call would take it before the wait's look, and skip the look's reads.
     claimWhen: async () => {
       const queued = await db.get(db.k.selectFrom("remote_calls").select("room_seen_at").where("state", "=", "queued").orderBy("id", "desc").limit(1));
-      return !queued || queued.room_seen_at !== null;
+      return queued != null && queued.room_seen_at !== null;
     },
   });
   const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, now);
