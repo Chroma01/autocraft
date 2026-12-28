@@ -26,11 +26,11 @@ test("a diff GitHub does not serve is checked from git, and a diff neither gives
   loadOwners(() => ({ rows: [{ name: "demo", owner: "acme" }], home: "acme" }));
   const at = { head: "a".repeat(40), base: "b".repeat(40) };
   const unserved = async () => ({ ok: false as const, tooLarge: true, error: "HTTP 406", at });
-  const fromGit = sensitiveReader({ diff: unserved, git: async () => ({ ok: true, text: diff("docs/Readme.md", "text") }) });
-  assert.deepEqual(await fromGit("demo", 1, at.head, "main"), ["changes the README"]);
+  const fromGit = sensitiveReader({ diff: unserved, git: async () => ({ ok: true, text: diff("docs/Readme.md", "text"), mergeBase: at.base }) });
+  assert.deepEqual(await fromGit("demo", 1, at.head, "main"), { reasons: ["changes the README"], mergeBase: at.base });
   const neither = sensitiveReader({ diff: unserved, git: async () => ({ ok: false, tooLarge: false, error: "commit gone" }) });
   const failed = await neither("demo", 2, at.head, "main");
-  assert.ok(failed !== null && !Array.isArray(failed) && "diffError" in failed && failed.diffError.includes("commit gone"));
+  assert.ok("diffError" in failed && failed.diffError.includes("commit gone"));
   // GitHub that does not give the pull request at the head says nothing about its diff.
   for (const r of [{ error: "the pull request: HTTP 502" }, { error: "head moved to ccccccc since aaaaaaa", moved: "c".repeat(40) }]) {
     const down = sensitiveReader({ diff: async () => ({ ok: false, tooLarge: false, ...r }), git: async () => { throw new Error("git is not asked"); } });

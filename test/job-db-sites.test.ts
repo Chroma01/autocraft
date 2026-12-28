@@ -18,7 +18,7 @@ const { installFactsDeps, shadowFacts } = await import("../src/item/facts.ts");
 test("a task job records its statements by call site, a resumed run adds to the record, and the record adds up to the job's statements and round trips", async () => {
   routeConsoleToJobs();
   shadowFacts(null);
-  installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
+  installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }), readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
   const w = await (await world()).repo();
   try {
     // PR 1, approved for merge, a Task Runner with room, the workspace environment and the core on: the job runs PR 1's review.

@@ -12,8 +12,9 @@ import { loadOwnIntegration } from "../data/merge/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { classifyRun, loadDupeState, loadSettled, prDuplicates } from "../data/triage/index.ts";
 import { tierKey, tiersOf } from "../whitelist.ts";
+import { recordedMergeBase } from "../task/review/diff.ts";
 import { autoEligible } from "../core/rules.ts";
-import { answerHolds, readLogged, sensitiveReader, sensitiveRules, type SensitiveRead } from "../core/sensitive-read.ts";
+import { answerHolds, answerIsOf, readLogged, sensitiveReader, sensitiveRules, type SensitiveRead } from "../core/sensitive-read.ts";
 import { refereeClosed } from "../classify/settled.ts";
 import { isCarryBranch, isTrainBranch, itemId, type AutoReviewMark, type ItemKey } from "./contract.ts";
 import { emit } from "./events.ts";
@@ -104,18 +105,18 @@ export const readSensitive = sensitiveReader();
 export type CheckedPr = Pick<IdlePr, "item" | "head" | "base">;
 
 /**
- * The reasons of the PRs' heads: the stored answer where one holds, else read from GitHub now, which adds it to `fresh` for the caller
- * to store (keepSensitive). A head that could not be read is absent.
+ * The reasons of the PRs' heads: the stored answer where one holds that is of the merge base recorded with the head's diff
+ * (answerIsOf), else read from GitHub now, which adds it to `fresh` for the caller to store (keepSensitive). A head that could not be read is absent.
  */
 export async function sensitiveReasonsOf(prs: readonly CheckedPr[], stored: ReadonlyMap<string, SensitiveStored>, read: SensitiveRead, now: string, fresh: SensitiveRow[]): Promise<Map<string, string[]>> {
   const out = new Map<string, string[]>();
   for (const { item, head, base } of prs) {
     const id = itemId(item), kept = stored.get(id)?.answer;
-    if (kept?.head === head && kept.base === base && answerHolds(kept, now)) { out.set(id, kept.reasons); continue; }
-    const reasons = await readLogged(read, item.repo, item.number, head, base);
-    if (!Array.isArray(reasons)) continue;
-    out.set(id, reasons);
-    fresh.push({ item, answer: { head, base, rules: sensitiveRules(), reasons, at: now } });
+    if (kept && answerHolds(kept, now) && answerIsOf(kept, head, base, recordedMergeBase(item.repo, item.number, head, base))) { out.set(id, kept.reasons); continue; }
+    const got = await readLogged(read, item.repo, item.number, head, base);
+    if (!("reasons" in got)) continue;
+    out.set(id, got.reasons);
+    fresh.push({ item, answer: { head, base, mergeBase: got.mergeBase, rules: sensitiveRules(), reasons: got.reasons, at: now } });
   }
   return out;
 }

@@ -54,11 +54,12 @@ import { exec, fixupDir, Git } from "../github/git.ts";
 import { isAncestor } from "../deps/history.ts";
 import { sharedName } from "../sandbox/command.ts";
 import { readTested, type TestedRead } from "../task/kinds/ci-fix.ts";
-import { answerHolds, readLogged, sensitiveReader, sensitiveRules, type SensitiveRead } from "../core/sensitive-read.ts";
+import { answerHolds, answerIsOf, readLogged, sensitiveReader, sensitiveRules, type SensitiveRead } from "../core/sensitive-read.ts";
 import { mergeCallLive, mergeCallLiveOf } from "../merge/adapter.ts";
 import { APPROVER_READ_FAILURES, heldBy, instructionsOf, instructs, readReviewIds, REVIEW_READ_FAILURES, standingReviews, takeoverClock, type WriterReview } from "../merge/changes-requested.ts";
 import { takeoverAtOf, takeoverRan } from "../task/takeover-text.ts";
 import { roundOwnDiffs, type OwnDiffReader } from "../task/review/own-diffs.ts";
+import { recordedMergeBase } from "../task/review/diff.ts";
 import { headReadKey, knownHeadRead, MainView, noNewFailures, readHead, type HeadRead, type StoredReads } from "../mainci/no-new.ts";
 import { infraOnly, unrelatedTests } from "../task/ci-triage.ts";
 import type { Reading } from "../task/ci-logs.ts";
@@ -183,17 +184,21 @@ const workflowCache = new Map<string, boolean>();
  */
 const sensitiveCache = new Map<string, Omit<SensitiveStored, "barred">>();
 const SENSITIVE_CACHE_MAX = 5_000;
-const sensitiveKey = (item: ItemKey, head: string, base: string): string => `${keyOf(item)}@${head}@${base}`;
+/** By head, base branch and the merge base recorded with the head's diff now (`recorded`), so what was read at another one is not found. */
+const sensitiveKey = (item: ItemKey, head: string, base: string, recorded: string | null): string => `${keyOf(item)}@${head}@${base}@${recorded ?? ""}`;
 /**
- * The newest of what this process and the others read of the head against the base branch. `reasons`: the answer that holds
+ * The newest of what this process and the others read of the head against the base branch. An answer read at another merge base than the
+ * one recorded with the head's diff counts as none, also as `earlier` (answerIsOf). `reasons`: the answer that holds
  * (answerHolds). Without one, `earlier`: what an answer of other rules, or too old, said; and `unread`: the reads since it that gave no
  * answer, which count until the item's tries are reset after them (an answer, new permissions): then the head is read afresh.
  */
 function sensitiveAt(item: ItemKey, head: string, base: string, stored: Omit<SensitiveStored, "barred"> | undefined, triesSince: string | null, now: string): { reasons?: string[]; earlier?: string[]; unread?: SensitiveUnread } {
-  const both = [sensitiveCache.get(sensitiveKey(item, head, base)), stored];
+  const recorded = recordedMergeBase(item.repo, item.number, head, base);
+  const both = [sensitiveCache.get(sensitiveKey(item, head, base, recorded)), stored];
   const newest = <T extends { head: string; base: string; at: string }>(xs: (T | null | undefined)[]): T | undefined =>
     xs.filter((x): x is T => x?.head === head && x.base === base).sort((x, y) => (x.at < y.at ? 1 : -1))[0];
-  const answer = newest(both.map((x) => x?.answer)), holds = newest(both.map((x) => (x?.answer && answerHolds(x.answer, now) ? x.answer : null)));
+  const answers = both.map((x) => (x?.answer && answerIsOf(x.answer, head, base, recorded) ? x.answer : null));
+  const answer = newest(answers), holds = newest(answers.map((a) => (a && answerHolds(a, now) ? a : null)));
   if (holds) return { reasons: holds.reasons };
   const unread = newest(both.map((x) => x?.unread));
   const counts = unread && !(triesSince !== null && triesSince > unread.at) && !(answer && answer.at > unread.at);
@@ -260,7 +265,7 @@ export async function prefetchSensitive(db: Db, item: ItemKey, o: { ruleMayAppro
   const mirror = prs.get(keyOf(item)), pr = mirror?.item;
   const head = pr?.head_oid;
   if (!head || pr.state !== "OPEN") return;
-  const base = pr.base_ref ?? "", key = sensitiveKey(item, head, base);
+  const base = pr.base_ref ?? "";
   const now = o.now ?? new Date().toISOString();
   const { reasons, unread } = sensitiveAt(item, head, base, mirror?.sensitive, row?.triesSince ?? null, now);
   if (reasons) return;
@@ -268,12 +273,14 @@ export async function prefetchSensitive(db: Db, item: ItemKey, o: { ruleMayAppro
   // count). What fails beside the diff comes back with GitHub, so it is read on beside the question.
   if (unread && ((unread.asks && !unread.beside) || now < unread.retryAt)) return;
   const read = await readLogged({ ...realDeps(), ...o.deps }.sensitive, item.repo, item.number, head, base);
+  // The read may have recorded another merge base with the diff: what it gave is kept under the one that is looked up from now on.
+  const key = sensitiveKey(item, head, base, recordedMergeBase(item.repo, item.number, head, base));
   const keep = (x: { answer: SensitiveAnswer } | { unread: SensitiveUnread }): void => {
     if (sensitiveCache.size >= SENSITIVE_CACHE_MAX) { const oldest = sensitiveCache.keys().next().value; if (oldest !== undefined) sensitiveCache.delete(oldest); }
     sensitiveCache.set(key, { answer: sensitiveCache.get(key)?.answer ?? null, unread: null, ...x });
   };
   let got: { answer: SensitiveAnswer } | { unread: SensitiveUnread };
-  if (Array.isArray(read)) got = { answer: { head, base, rules: sensitiveRules(), reasons: read, at: now } };
+  if ("reasons" in read) got = { answer: { head, base, mergeBase: read.mergeBase, rules: sensitiveRules(), reasons: read.reasons, at: now } };
   else {
     const beside = "error" in read, error = beside ? read.error : read.diffError, limited = rateLimited(error);
     // The time of the first read is kept already, and a refused one changes nothing else.

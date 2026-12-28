@@ -93,7 +93,7 @@ const keyedCols = ({ repo, number, ...rest }: Parameters<typeof kx.valuesTable>[
  * The one writer for local state after a GitHub write: one `db.write`, one statement per patch kind present (a `comment` patch: its
  * upsert and, for a new comment, the item's count and update time), the audit rows of base changes
  * through `control.addAudit`, the stage rows of label patches (stages stageInserts), and a `diff_facts` delete for a `base` patch
- * without `keepDiff`, and the withdrawal of the queued model calls whose items it merged or closed (runners withdrawGoneItemCalls). Each patch writes only while its guard holds (`merged`, `state`: the item is OPEN; `live`: the PR's head; `base`: `from`, when given); `changed`
+ * without `keepDiff`, the item's read time moved forward (never back) for a `base` patch with `readAt` that moved the base, and the withdrawal of the queued model calls whose items it merged or closed (runners withdrawGoneItemCalls). Each patch writes only while its guard holds (`merged`, `state`: the item is OPEN; `live`: the PR's head; `base`: `from`, when given); `changed`
  * lists the items a statement matched. A patch of an item given twice in one kind: the last wins. The items a `state` patch ended
  * and the PRs a `base` patch moved send their item events in the same transaction (src/mirror-events.ts emitLocal). Label and
  * assignee patches alone go out in one message (QueryDb.batch).
@@ -158,6 +158,10 @@ export async function applyLocal(db: Db, patches: LocalPatch[]): Promise<{ chang
       }
       if (moved.length) {
         add(await updateItemsFrom(db, moved.map((p) => ({ repo: p.repo, number: p.number, base: p.baseRef })), { ...ONE, base: "text" }, (eb) => ({ base_ref: eb.ref("v.base") })));
+        const read = moved.flatMap((p) => (p.readAt === undefined ? [] : [{ repo: p.repo, number: p.number, synced_at: p.readAt }]));
+        for (const part of kx.batches(read)) await q.run(q.k.insertInto("main.item_reads").values(part)
+          .onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(["synced_at"]))
+            .where((eb) => eb(eb.fn<number>("julianday", [eb.ref("excluded.synced_at")]), ">", eb.fn<number>("julianday", [eb.ref("main.item_reads.synced_at")])))));
         await addAudit(db, moved.map((p) => ({ login: p.by ?? "merge", action: "base-changed", target: refKey(p.repo, p.number), details: { head: p.head, from: was.get(refKey(p.repo, p.number)) ?? null, base: p.baseRef } })));
       }
       based.push(...moved.map((p) => ({ item: { repo: p.repo, number: p.number }, base: p.baseRef, head: p.head })));

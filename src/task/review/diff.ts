@@ -142,6 +142,32 @@ function writeAtomic(file: string, text: string): void {
   renameSync(tmp, file);
 }
 
+/** The cached diff's file and the file that holds its merge base (cachedDiff). */
+function cacheFiles(repo: string, number: number, head: string, base: string, from: "github" | "git"): { dir: string; file: string; marker: string } {
+  const dir = join(diffCacheDir(), repo), file = join(dir, `${diffName(number, head, base)}${from === "git" ? ".git" : ""}.diff`);
+  return { dir, file, marker: `${file}.merge-base` };
+}
+
+/**
+ * The merge base recorded with the diff of `head` against the branch `base` in this process's diff cache: GitHub's diff's, else git's (which is
+ * read, and then replaces GitHub's, only when GitHub does not serve one: own-diffs.ts cachedOrGit). Null when the cache holds no such
+ * diff, or one without its merge base. Reads two small files at most, never GitHub.
+ */
+export function recordedMergeBase(repo: string, number: number, head: string, base: string): string | null {
+  for (const from of ["github", "git"] as const) {
+    const { file, marker } = cacheFiles(repo, number, head, base, from);
+    if (!existsSync(file)) continue;
+    try { return readFileSync(marker, "utf8").trim() || null; } catch { return null; }
+  }
+  return null;
+}
+
+/** Drops GitHub's cached diff of `head` against `base`, with its merge base: git's was read in its place. */
+export function dropGithubDiff(repo: string, number: number, head: string, base: string): void {
+  const { file, marker } = cacheFiles(repo, number, head, base, "github");
+  for (const f of [file, marker]) rmSync(f, { force: true });
+}
+
 /**
  * The diff of `repo#number` at `head` against the branch `base`, from the cache when present and not stale. The fetch is of that commit
  * and branch, and a diff is stored only under them. `from`: `git` caches a diff read from git (src/task/review/own-diffs.ts cachedOrGit)
@@ -153,13 +179,12 @@ function writeAtomic(file: string, text: string): void {
  * none (a fetcher that does not know it). A PR GitHub now shows on another branch than `base` is `retargeted`, as the fetch gives it.
  */
 export async function cachedDiff(repo: string, number: number, head: string, base: string, fetch: DiffFetcher, from: "github" | "git" = "github"): Promise<DiffResult> {
-  const dir = join(diffCacheDir(), repo);
-  const file = join(dir, `${diffName(number, head, base)}${from === "git" ? ".git" : ""}.diff`), marker = `${file}.merge-base`;
+  const { dir, file, marker } = cacheFiles(repo, number, head, base, from);
   if (existsSync(file)) {
     const stored = existsSync(marker) ? readFileSync(marker, "utf8").trim() : null;
     const live = stored === null ? null : await liveMergeBase(repo, number, head, base);
     if (live && "retargeted" in live) return { ok: false, tooLarge: false, error: `the base branch is ${live.retargeted.to}, not ${live.retargeted.from}`, retargeted: live.retargeted };
-    if (!live || live.mergeBase === stored) return { ok: true, text: readFileSync(file, "utf8") };
+    if (!live || live.mergeBase === stored) return { ok: true, text: readFileSync(file, "utf8"), ...(stored && { mergeBase: stored }) };
   }
   const r = await fetch(repo, number, head, base);
   if (r.ok) {

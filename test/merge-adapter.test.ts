@@ -20,7 +20,7 @@ afterEach(() => { current?.close(); installFactsDeps({}); });
 /** Tracked repo "app" with open PRs queued by next() at their heads. The item core is on unless `on` is false. */
 async function setup(numbers: number[], o: { on?: boolean } = {}) {
   const w = (current = await (await world()).repo());
-  installFactsDeps({ sensitive: async () => [] });
+  installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }) });
   for (const n of numbers) {
     await w.pr(n);
     await w.db.prepare(`INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, accepted_head, wait_kind, wait_ref, wait_since, merge_head, merge_mode, merge_queued_at, updated_at)

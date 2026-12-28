@@ -5,7 +5,7 @@ import { BASE_NAME } from "../../core/rules.ts";
 import { exec, fixupDir, Git } from "../../github/git.ts";
 import { ghRepo, slugOf } from "../../owners.ts";
 import { sharedName } from "../../sandbox/command.ts";
-import { cachedDiff, gh, ghDiff, type DiffAt, type DiffFetcher, type DiffResult } from "./diff.ts";
+import { cachedDiff, dropGithubDiff, gh, ghDiff, type DiffAt, type DiffFetcher, type DiffResult } from "./diff.ts";
 
 /** `before`: the PR's own diff at the earlier head; `after`: at the later one. */
 export type OwnDiffs = { ok: true; before: string; after: string } | { ok: false; error: string };
@@ -111,12 +111,15 @@ export const orGit = (fetch: DiffFetcher, fromGit: typeof gitPrDiff = gitPrDiff)
 
 /**
  * The PR's diff at `head` against the branch `base`, GitHub's or git's (orGit) when GitHub read the pull request but did not serve its
- * diff, each cached by both in its own file.
+ * diff, each cached by both in its own file. A diff of GitHub's still cached when git's is read is one GitHub no longer gives (its merge
+ * base moved), so it goes: the cache holds one valid diff, whose merge base is the recorded one (diff.ts recordedMergeBase).
  */
 export async function cachedOrGit(repo: string, number: number, head: string, base: string, fetch: DiffFetcher = ghDiff, fromGit: typeof gitPrDiff = gitPrDiff): Promise<DiffResult> {
   const r = await cachedDiff(repo, number, head, base, fetch);
   if (r.ok || (!r.tooLarge && !r.at)) return r;
-  return await cachedDiff(repo, number, head, base, orGit(async () => r, fromGit), "git");
+  const g = await cachedDiff(repo, number, head, base, orGit(async () => r, fromGit), "git");
+  if (g.ok) dropGithubDiff(repo, number, head, base);
+  return g;
 }
 
 /** The PR's diff at `head` (the live head when none) against `base` (the live one when none), GitHub's or git's (orGit), cached when both are given. */

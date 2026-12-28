@@ -22,8 +22,8 @@ import { changeOf, findingsOf, reviewKind } from "../src/task/kinds/review.ts";
 import { loadOwners } from "../src/owners.ts";
 import { testDatabase } from "./test-db.ts";
 import { SCRATCH } from "./scratch.ts";
-import { seedItems } from "./data/mirror-fixture.ts";
-import { applyLocal, loadItems, refKey } from "../src/data/mirror/index.ts";
+import { entry, seedItems } from "./data/mirror-fixture.ts";
+import { applyLocal, loadItemReads, loadItems, refKey, saveItems } from "../src/data/mirror/index.ts";
 import { causeHolds, next, queuedHold, UNCOVERED_REASON } from "../src/item/next.ts";
 import { applyIntent } from "../src/item/reduce.ts";
 import { applyCommands } from "../src/commands/apply.ts";
@@ -298,6 +298,38 @@ esac
     assert.equal(Number(readFileSync(reads, "utf8")) - earlier, 2);
   } finally {
     process.env.PATH = path;
+    await t.close();
+  }
+});
+
+test("a sync read that started before a review found the live base, and is saved after it, does not bring the old base back", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  try {
+    const review = task({ item: { repo: "demo", number: 7 } });
+    const pull = (base: string, title: string) => entry("demo", 7, { base_ref: base, head_oid: LATER, title });
+    const stored = async () => { const i = await db.get(db.k.selectFrom("main.items").select(["base_ref", "title"]).where("repo", "=", "demo").where("number", "=", 7)); return [i!.base_ref, i!.title] as const; };
+    const readAt = async () => Date.parse((await loadItemReads(db, [review.item])).get(refKey("demo", 7))!);
+    const start = Date.now(), iso = (ms: number) => new Date(ms).toISOString();
+    await saveItems(db, [pull("dev", "first")], { readAt: iso(start - 60_000) });
+    const live = "main";
+    const prDiff = async () => {
+      const [held] = await stored();
+      return held === live ? { ok: true as const, text: "" } : { ok: false as const, tooLarge: false, error: "another base", retargeted: { from: held!, to: live } };
+    };
+    await reviewBeforeRun(db, review, deps({ prDiff }));
+    assert.deepEqual(await stored(), ["main", "first"]);
+    const at = await readAt();
+    assert.ok(at > start - 60_000 && at <= Date.now(), "the read time is that of the live read");
+
+    await saveItems(db, [pull("dev", "older")], { readAt: iso(start - 5_000) });
+    assert.deepEqual(await stored(), ["main", "first"], "the older read is dropped");
+    await saveItems(db, [pull("dev", "newer")], { readAt: iso(start + 60_000) });
+    assert.deepEqual(await stored(), ["dev", "newer"], "a later one counts");
+
+    await reviewBeforeRun(db, review, deps({ prDiff }));
+    assert.equal(await readAt(), start + 60_000, "a live read never sets the read time back");
+  } finally {
     await t.close();
   }
 });

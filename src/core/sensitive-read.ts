@@ -1,23 +1,24 @@
 // What the automatic merge rule reads beside a PR's labels: the sensitive-content reasons of its diff at one head
 // (src/core/sensitive.ts), with the whole files and the default branch's workflow steps the check reads beside the diff.
 // Reads GitHub through gh. An answer is stored with the version of the rules that gave it (src/data/item/sensitive.ts), so a head is
-// read once, whatever process asks, until the rules change or the answer is SENSITIVE_ANSWER_MS old.
+// read once, whatever process asks, until the rules change, the answer is SENSITIVE_ANSWER_MS old
+// or the head's diff has another merge base.
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { knownOwner, slugOf } from "../owners.ts";
-import { diffCacheDir, gh, ghDiff, isDeletedFile, isNewFile, splitDiff, type DiffFetcher } from "../task/review/diff.ts";
+import { diffCacheDir, gh, ghDiff, isDeletedFile, isNewFile, recordedMergeBase, splitDiff, type DiffFetcher } from "../task/review/diff.ts";
 import { lockfileNeedsWhole } from "./lockfiles.ts";
 import { sensitiveReasons } from "./sensitive.ts";
-import { cachedOrGit, gitPrDiff } from "../task/review/own-diffs.ts";
+import { cachedOrGit, gitPrDiff, orGit } from "../task/review/own-diffs.ts";
 import { mayBeRun, mergeSteps, workflowSteps, type WorkflowSteps } from "./workflow-runs.ts";
 
 /**
- * The reasons a PR's head stays outside the automatic rule (empty: none); `diffError` when GitHub gave the pull request at the head,
+ * The reasons a PR's head stays outside the automatic rule (empty: none), with the merge base of the diff they were read from; `diffError` when GitHub gave the pull request at the head,
  * and neither it nor git gave the diff; `error` when GitHub did not give the pull request at that head or what the check reads beside the
  * diff, or the check could not judge it (facts.ts counts and bounds both).
  */
-export type SensitiveRead = (repo: string, number: number, head: string, base: string) => Promise<string[] | { diffError: string } | { error: string }>;
+export type SensitiveRead = (repo: string, number: number, head: string, base: string) => Promise<{ reasons: string[]; mergeBase: string } | { diffError: string } | { error: string }>;
 
 const MANIFEST = /(^|\/)Cargo\.toml$/;
 const PACKAGE_JSON = /(^|\/)package\.json$/;
@@ -61,6 +62,13 @@ export function sensitiveRules(): string {
 /** Whether an answer still holds: given by the rules this process runs, and not SENSITIVE_ANSWER_MS old. */
 export const answerHolds = (a: { rules: string; at: string }, now: string): boolean =>
   a.rules === sensitiveRules() && Date.parse(now) - Date.parse(a.at) < SENSITIVE_ANSWER_MS;
+
+/**
+ * Whether a stored answer is of `head` against the branch `base` and of the diff that is valid now: `recorded` is the merge base recorded
+ * with it (recordedMergeBase). Where this process's cache holds no such diff, nothing says that the merge base moved.
+ */
+export const answerIsOf = (a: { head: string; base: string; mergeBase: string }, head: string, base: string, recorded: string | null): boolean =>
+  a.head === head && a.base === base && (recorded === null || a.mergeBase === recorded);
 
 /**
  * The changed files the check reads whole at the head: edited Cargo and npm manifests (an added or deleted one is whole in the
@@ -111,15 +119,18 @@ async function workflowStepsAt(repo: string, slug: string, ref: string): Promise
 
 /**
  * The real reader: the diff at `head` against the branch `base` (cached by both), the head's text of the files read whole and the workflow steps of the
- * repo's default branch. A diff GitHub does not serve is read from git (cachedOrGit).
+ * repo's default branch. A diff GitHub does not serve is read from git (cachedOrGit). A diff cached before merge bases were recorded names
+ * none, and may be against an old base: it is read afresh.
  */
 export function sensitiveReader(o: { diff?: DiffFetcher; git?: typeof gitPrDiff } = {}): SensitiveRead {
   const fetch = o.diff ?? ghDiff, fromGit = o.git ?? gitPrDiff;
   return async (repo, number, head, base) => {
     const org = knownOwner(repo);
     if (org === null) return { error: `the owner of ${repo} is not known` };
-    const d = await cachedOrGit(repo, number, head, base, fetch, fromGit);
+    const cached = await cachedOrGit(repo, number, head, base, fetch, fromGit);
+    const d = cached.ok && !cached.mergeBase ? await orGit(fetch, fromGit)(repo, number, head, base) : cached;
     if (!d.ok) return d.at ? { diffError: d.error } : { error: d.error };
+    if (!d.mergeBase) return { error: "the diff's merge base is not known" };
     const slug = slugOf(repo);
     const unread = (what: string, r: { err: string }) => ({ error: `${what}: ${r.err.trim().replace(/\s+/g, " ").slice(0, 200) || "GitHub gave no answer"}` });
     const files: Record<string, string> = {};
@@ -137,13 +148,13 @@ export function sensitiveReader(o: { diff?: DiffFetcher; git?: typeof gitPrDiff 
       if ("err" in steps) return unread("the default branch's workflows", steps);
       runs = steps.steps;
     }
-    return sensitiveReasons(d.text, org, { files, runs });
+    return { reasons: sensitiveReasons(d.text, org, { files, runs }), mergeBase: d.mergeBase };
   };
 }
 
 /** `read`, whose exceptions are `error` too, and which logs why a head gave no answer. */
 export async function readLogged(read: SensitiveRead, repo: string, number: number, head: string, base: string): ReturnType<SensitiveRead> {
   const r = await read(repo, number, head, base).catch((e: unknown) => ({ error: `the check failed: ${e instanceof Error ? e.message : String(e)}`.slice(0, 300) }));
-  if (!Array.isArray(r)) console.error(`sensitive-content check of ${repo}#${number} at ${head.slice(0, 7)} not read: ${"error" in r ? r.error : r.diffError}`);
+  if (!("reasons" in r)) console.error(`sensitive-content check of ${repo}#${number} at ${head.slice(0, 7)} not read: ${"error" in r ? r.error : r.diffError}`);
   return r;
 }

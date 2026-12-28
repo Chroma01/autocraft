@@ -191,7 +191,7 @@ test("loadFacts populates ci.tests from parsed head logs and keeps check:<name> 
   const w = await (await world()).repo();
   const head = "1562".padEnd(40, "a");
   try {
-    installFactsDeps({ sensitive: async () => [] });
+    installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }) });
     await w.pr(1, { head, ci: "failure" });
     await w.db.prepare("UPDATE items SET base_ref = 'main' WHERE repo = 'app' AND number = 1").run();
     await w.db.prepare("UPDATE pr_checks SET checks = ? WHERE repo = 'app' AND number = 1").run(
@@ -245,7 +245,7 @@ async function draftAfterRead(checksDraft: number, itemDraft: number, readDraft:
   const w = await (await world()).repo();
   const head = "2194".padEnd(40, "a");
   try {
-    installFactsDeps({ sensitive: async () => [] });
+    installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }) });
     await w.pr(1, { head });
     await w.db.prepare("UPDATE items SET base_ref = 'main', is_draft = ? WHERE repo = 'app' AND number = 1").run(itemDraft);
     await w.db.prepare("UPDATE pr_checks SET is_draft = ? WHERE repo = 'app' AND number = 1").run(checksDraft);

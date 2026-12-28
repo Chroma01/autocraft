@@ -14,8 +14,10 @@ export async function baseRefusal(db: Db, repo: string, liveBase: string): Promi
 
 /**
  * A live read at `head` found the PR on the base branch `to` where the mirror had `from`: the mirror takes it, unless it holds another
- * than `from` by now (a retarget read since).
+ * than `from` by now (a retarget read since). With the base, the item's read time moves forward to `startedAt`, when that live read
+ * started, so a sync read that started before it and is saved later is dropped whole, as saveItems drops any older read, and does not
+ * bring `from` back.
  */
-export async function recordLiveBase(db: Db, item: { repo: string; number: number }, head: string, { from, to }: { from: string; to: string }): Promise<void> {
-  await applyLocal(db, [{ kind: "base", repo: item.repo, number: item.number, baseRef: to, from, head, by: "github" }]);
+export async function recordLiveBase(db: Db, item: { repo: string; number: number }, head: string, { from, to }: { from: string; to: string }, startedAt: Date): Promise<void> {
+  await applyLocal(db, [{ kind: "base", repo: item.repo, number: item.number, baseRef: to, from, head, by: "github", readAt: startedAt.toISOString().replace(/\.\d+Z$/, "Z") }]);
 }

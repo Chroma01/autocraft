@@ -25,7 +25,7 @@ type Call = { what: "check" | "merge"; args: string[]; body?: { name?: string; h
 /** Tracked repo "app" with its merge check on and PR #1 queued for a direct merge at HEAD, the item core on. */
 async function setup(): Promise<World> {
   const w = (current = await (await world()).repo());
-  installFactsDeps({ sensitive: async () => [] });
+  installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }) });
   await w.pr(1, { head: HEAD });
   await w.db.prepare("UPDATE items SET base_ref = 'main' WHERE repo = 'app' AND number = 1").run();
   await w.db.prepare(`INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, accepted_head, wait_kind, wait_ref, wait_since, merge_head, merge_mode, merge_queued_at, updated_at)

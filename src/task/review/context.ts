@@ -127,13 +127,14 @@ const mergedOf = (task: Task, deps: ReviewContextDeps): Promise<{ ok: true; text
 
 /**
  * The PR's diff at `head` (ReviewContextDeps.prDiff) against the base branch it merges into. GitHub showing another one than the mirror
- * holds puts the live one into the mirror, and the diff is read once more. A PR on yet another base at that read is an infra failure of
+ * holds puts the live one into the mirror, with the time the read started, and the diff is read once more. A PR on yet another base at that read is an infra failure of
  * layer github: the next run does the same, up to the retry rule's bound.
  */
 async function diffAtLiveBase(db: Db, task: Task, head: string, deps: ReviewContextDeps): Promise<DiffResult | null> {
+  const startedAt = new Date();
   const r = await deps.prDiff(db, task);
   if (!r || r.ok || !r.retargeted) return r;
-  await recordLiveBase(db, task.item, head, r.retargeted);
+  await recordLiveBase(db, task.item, head, r.retargeted, startedAt);
   const again = await deps.prDiff(db, task);
   if (again && !again.ok && again.retargeted) throw new InfraError("github", `the diff of ${task.item.repo}#${task.item.number} could not be read: ${again.error}`);
   return again;

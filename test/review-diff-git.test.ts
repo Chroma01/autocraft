@@ -151,13 +151,13 @@ esac
     const d = await ghDiff("demo", 9, head, "main");
     assert.ok(d.ok, JSON.stringify(d));
     assert.equal(diffSize(d.text).lines, ownSize);
-    assert.deepEqual(await sensitiveReader()("demo", 9, head, "main"), [], "no question about the size of the default branch's changes");
+    assert.deepEqual(await sensitiveReader()("demo", 9, head, "main"), { reasons: [], mergeBase: main }, "no question about the size of the default branch's changes");
 
     writeFileSync(join(bin, "refuse"), "");
     const g = await gitPrDiff("demo", 10, { head, branch: "main" }, fetched);
     assert.ok(g.ok, JSON.stringify(g));
     assert.equal(diffSize(g.text).lines, ownSize);
-    assert.deepEqual(await sensitiveReader({ git: (repo, number, at) => gitPrDiff(repo, number, at, fetched) })("demo", 10, head, "main"), []);
+    assert.deepEqual(await sensitiveReader({ git: (repo, number, at) => gitPrDiff(repo, number, at, fetched) })("demo", 10, head, "main"), { reasons: [], mergeBase: main });
   } finally {
     process.env.PATH = path;
   }

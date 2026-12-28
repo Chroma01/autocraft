@@ -125,7 +125,7 @@ export type LocalPatch =
    * under the same rule as `labels`; neither moves when the mirror did not hold the item at `before`. An edit writes the row alone.
    */
   | { kind: "comment"; repo: string; number: number; comment: CommentInsert; created: boolean; updatedAt?: { before: string; after: string } }
-  | { kind: "base"; repo: string; number: number; baseRef: string; /** Written only while the mirror holds this base. */ from?: string; by?: string; head: string; keepDiff?: boolean }
+  | { kind: "base"; repo: string; number: number; baseRef: string; /** Written only while the mirror holds this base. */ from?: string; by?: string; head: string; keepDiff?: boolean; /** When the live GitHub read that found this base started: the item's read time moves forward to it with the base, so a read that began before it does not bring the old base back (saveItems). */ readAt?: string }
   | { kind: "live"; repo: string; number: number; pr: LivePr; at: string };
 
 export type CommentInsert = Selectable<DB["comments"]>;
