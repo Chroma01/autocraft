@@ -2195,8 +2195,8 @@ function githubWait(f: Facts, detail: Extract<Wait, { kind: "github" }>["detail"
  * infra backoff after the task's end has passed (the wait names when, `proof`): a `do` with the same trigger and `takeover.proof`,
  * which makes no classification and no session, only reads the reviews live and proves the points; its own layer failures are
  * bounded by the retry rule. It proves at the head as it is then, which AutoCraft's own merge or another's push may have moved,
- * and needs no `takeoverAt`: it finishes a takeover that started, also with the repo's hours at 0 since. After it the hold stays
- * until the reviews no longer stand.
+ * and needs no `takeoverAt`: it finishes a takeover that started, also with the repo's hours at 0 since; the facts leave `proof` out
+ * while an operator's decision leaves no standing reviewer write access. After it the hold stays until the reviews no longer stand.
  */
 function reviewHold(f: PrFacts): Next | null {
   const cr = f.merge.changesRequested;

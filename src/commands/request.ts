@@ -43,7 +43,7 @@ import { view } from "../item/view.ts";
 import { isTrustedActor, itemId, planQuestion, proposalOf, type By, type Facts, type ItemEvent, type ItemKey, type ItemRow, type Part, type Question, type Reduced, type ReplyLine, type RunnerFacts, type RunnerWhy, type Surface, type Talk, type View } from "../item/contract.ts";
 import type { CommandPart, Parsed } from "./parsed.ts";
 import { refusedHere } from "../item/carry-accept.ts";
-import { answersQuestion, applicable, applyCommands, approverUnreadOn, expandAnswer, holdsOf, implementationPrOf, linkedOf, reviewedOf, taskAgain, type Applied } from "./apply.ts";
+import { answersQuestion, applicable, applyCommands, approverOutOn, expandAnswer, holdsOf, implementationPrOf, linkedOf, reviewedOf, taskAgain, type Applied } from "./apply.ts";
 import { findCycle, loadWaitGraph, type WaitEdge } from "../data/deps/index.ts";
 import { loadItems, loadRepos } from "../data/mirror/index.ts";
 import { trackedDep } from "../owners.ts";
@@ -835,7 +835,7 @@ async function proposalLine(db: Db, s: RequestStore, x: Target, p: NonNullable<E
   const offDefault = f.links?.offDefault ?? [];
   if (!applicable(f.row, p.commands, linked, branchesOf(f), offDefault).ok) return null;
   const head = f.kind === "pr" ? f.github.head : null;
-  const dry = applyCommands(f.row, p.commands, by, { question: null, head, seenHead: head, live: f.live, author: f.github.author, linked, offDefault, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(f), holds: holdsOf(f), implementationPr: implementationPrOf(f), approverUnread: approverUnreadOn(f) });
+  const dry = applyCommands(f.row, p.commands, by, { question: null, head, seenHead: head, live: f.live, author: f.github.author, linked, offDefault, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(f), holds: holdsOf(f), implementationPr: implementationPrOf(f), approverOut: approverOutOn(f) });
   return dry.line ? `${p.reply} ${t("On yes: {line}", { line: dry.line })}` : p.reply;
 }
 
@@ -1008,7 +1008,7 @@ async function checkItem(db: Db, req: Request, by: By, s: RequestStore, o: Reque
   const seen = facts.kind === "pr" ? headOn(req, key) : null;
   const applied = applyCommands(row, commands, by, {
     question, head, seenHead: seen, live: facts.live, author: facts.github.author, linked, offDefault, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(facts), asker: facts.asker ?? null, reason: req.text,
-    holds: holdsOf(facts), implementationPr: implementationPrOf(facts), approverUnread: approverUnreadOn(facts), refused: refusedHere(facts), ...(req.replyTo ? { replyRef: req.replyTo } : {}),
+    holds: holdsOf(facts), implementationPr: implementationPrOf(facts), approverOut: approverOutOn(facts), refused: refusedHere(facts), ...(req.replyTo ? { replyRef: req.replyTo } : {}),
   });
   // Merge train off: a merge command, or an answer that approves a merge, is refused; an approval given before stays.
   const approves = runs.some((c) => c.word === "merge" || ((c.word === "implement" || c.word === "plan") && c.thenMerge))

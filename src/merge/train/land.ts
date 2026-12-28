@@ -678,7 +678,7 @@ function versionIn(ctx: PassCtx, ride: MergeRiding, now: string | null): Version
  * What stands against landing `members`, from their live reads (`seen`) and the items as they are now, in two rounds over the members.
  * First the live reads, and an open finding that is fresh (freshOutside) and would start a fix-up, by the planner's own rule (outsideLeft): the
  * member leaves. Then, for the members left, whether each one's approver, as the item has them now, still has write access to the repo
- * (writeChecks). A member leaves when GitHub answered that they do not (the item asks for a new approval, MergeFacts.approverCanWrite)
+ * (writeChecks). A member leaves when GitHub answered that they do not, or an operator lowered, demoted or removed them (the item asks for a new approval, MergeFacts.approverCanWrite)
  * or when its approval is gone. One whose approver's access could not be read holds its car, and leaves once
  * APPROVER_READ_FAILURES reads in a row failed, counted once per APPROVER_READ_WINDOW_MS: its item then reads it again on a backoff
  * (MergeFacts.approverUnread) and asks nobody. A read GitHub's rate limit held back counts no failure. The automatic merge rule's

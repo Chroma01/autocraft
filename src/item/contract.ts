@@ -687,10 +687,12 @@ export type StandingReview = { id: string; login: string; at: string };
  * The writers whose changes-requested review holds a PR (MergeFacts.changesRequested). The rest is the review takeover's
  * (src/task/takeover.ts), absent on facts that do not read it: `reviews`, the standing reviews with their node ids (empty while a
  * stored reading has none); `clock`, the latest of those reviews and the author's last activity; `takeoverAt`, when AutoCraft takes
- * them over, null when it does not (an item outside the workflow, the repo's review_takeover_hours at 0, a review with no id); and
- * `takeover`, what ran for these reviews at this clock: the takeover's update of the branch, and the takeover task itself, with
- * `proof` when that task's proof was stopped by a layer's failure: the task, the commit it was to read and the points, and when
- * the proof-only retry is due (src/task/takeover-text.ts takeoverRan).
+ * them over, null when it does not (an item outside the workflow, the repo's review_takeover_hours at 0, a review with no id, or
+ * no standing reviewer an operator's decision leaves write access: a lowering on the repo, the viewer role or a removal from the
+ * access list); and `takeover`, what ran for these reviews at this clock: the takeover's update of the branch, and the takeover
+ * task itself, with `proof` when that task's proof was stopped by a layer's failure: the task, the commit it was to read and the
+ * points, and when the proof-only retry is due (src/task/takeover-text.ts takeoverRan). `proof` is left out too while no standing
+ * reviewer has that access.
  */
 export type ChangesRequested = {
   by: string[];
@@ -1396,8 +1398,8 @@ export type MergeFacts = {
    */
   refused: { reason: string; canClear: boolean; at: string; retryAt?: string; main?: string; conflict?: ResolutionConflict; batch?: number; repin?: true } | null;
   /**
-   * The person the merge runs as still has write access, by the newest stored check; true when it runs as the app, and when none is
-   * stored, since every landing reads it live (src/merge/train/land.ts landBlocks).
+   * The person the merge runs as still has write access, by the newest stored check and what an operator decided (a lowering, the viewer
+   * role, a removal from the access list); true when it runs as the app, and when neither says no, since every landing reads it live (src/merge/train/land.ts landBlocks).
    */
   approverCanWrite: boolean;
   /**

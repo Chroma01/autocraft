@@ -9,7 +9,7 @@ import { HOLD_MAX, loadLowered, loadPermissions, loadPermissionsForRepos, permKe
 import { loadRepos } from "../data/mirror/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { GITHUB_WRITE_WORDS, levelOfGithub } from "../permissions/github-words.ts";
-import { answerOf, atLeast, lastAnswer, loweredBelow, REPO_PERMISSIONS, type LoweredLevel, type RepoLevel, type RepoPermission } from "../permissions/model.ts";
+import { answerOf, atLeast, lastAnswer, loweredBelow, refusedByOperator, REPO_PERMISSIONS, type LoweredLevel, type RepoLevel, type RepoPermission } from "../permissions/model.ts";
 import type { LevelAnswer, LevelSource } from "../permissions/source.ts";
 import { outsideJob } from "../runner/job-scope.ts";
 import { t } from "../i18n/index.ts";
@@ -194,8 +194,8 @@ function answerFrom(app: AppPermission, { login, repo }: LevelPair): LevelAnswer
 }
 
 /**
- * Whether each login (the answers by lower-cased login) holds a repo permission now, for a surface with no dashboard session to read its level with: an operator's lowering
- * decides first (read again after the source answered), then a cached level younger than PERM_WRITE_TTL, else the source is asked, which refreshes the cache. When nothing
+ * Whether each login (the answers by lower-cased login) holds a repo permission now, for a surface with no dashboard session to read its level with: an operator's lowering,
+ * a viewer's role and an operator's removal from the access list decide first (read again after the source answered), then a cached level younger than PERM_WRITE_TTL, else the source is asked, which refreshes the cache. When nothing
  * can ask it, a cached level within PERM_READ_TTL decides, and with none it is unread, not a no. When it fails, the answer is
  * unknown, never a no. However many logins, it is one read, and for those the source is asked for one write of its answers and one more read.
  */
@@ -218,8 +218,8 @@ export async function freshPermissions(source: LevelSource, db: Db, logins: Iter
   const again = await source.cached(db, due);
   const decide = (login: string): WriteCheck => {
     const now = live.get(permKey(login, repo))!, after = again.get(permKey(login, repo));
-    // Lowered while the source was asked.
-    if (loweredBelow(after?.lowered, p)) return { kind: "no" };
+    // Lowered, demoted or removed while the source was asked.
+    if (refusedByOperator(after, p)) return { kind: "no" };
     if (now.kind === "level") return { kind: atLeast(now.level, REPO_PERMISSIONS[p]) ? "yes" : "no" };
     if (now.kind === "unknown") return now;
     const read = within(after, PERM_READ_TTL);

@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
-import { addLogin } from "../src/access.ts";
+import { addLogin, peopleLevels, removeLogin } from "../src/access.ts";
 import { savePermissions } from "../src/data/access/index.ts";
 import { apiRoutes } from "../src/dash/api/index.ts";
 import { createToken } from "../src/dash/mcp/tokens.ts";
@@ -61,6 +61,14 @@ test("an operator's agent lowers a person on a repo and restores them, audited a
   assert.equal((await boss("restore_access", { login: "mia", repo: "app" })).failed, false);
   assert.doesNotMatch((await boss("get_access_levels", { login: "mia" })).text, /lowered/);
   assert.deepEqual(await audited(), [["boss", "access-lower", true], ["boss", "access-restore", true]]);
+});
+
+test("a person an operator removed from the access list is at none on every repo, whether or not GitHub's level was read", async () => {
+  await addLogin(db, "cli", "gone", "maintainer", null);
+  await removeLogin(db, "cli", "gone");
+  await db.prepare("DELETE FROM repo_permissions WHERE login = 'gone'").run();
+  const [gone] = await peopleLevels(db, [{ login: "gone", role: null }]);
+  assert.deepEqual(gone!.repos.map((r) => [r.repo, r.level, r.source]), [["app", "none", null]]);
 });
 
 test("the agent of someone who is not an operator neither reads nor changes levels", async () => {
