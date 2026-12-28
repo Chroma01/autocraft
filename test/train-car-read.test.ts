@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { modelCarReads, readCar, type CarReads } from "../src/train/car-read.ts";
 import { decide } from "../src/train/decide.ts";
-import { READ_WAIT_MS, withReads } from "../src/train/car-read-verdicts.ts";
+import { READ_WAIT_MS, readWaitEnd, withReads } from "../src/train/car-read-verdicts.ts";
+import { rerunOf } from "../src/train/checks.ts";
 import { nextAt } from "../src/train/loop.ts";
 import { load, store } from "../src/data/train/index.ts";
 import { carReadOf, setCarRead } from "../src/train/engine.ts";
@@ -178,6 +179,43 @@ test("with `on` the rerun that checks a PR which went out earlier waits for the 
   assert.deepEqual(reruns(s("on", [pending(TIP, 5)])), []);
   assert.ok(reruns(s("on", [pending(TIP, 20)])).length > 0, "after the wait it runs again");
   assert.ok(reruns(s("watch", [])).length > 0, "with `watch` nothing waits");
+});
+
+test("what the read says of a failure is not undone by a cause that goes against it, and a shared suspect stays shared", () => {
+  const failures = [{ id: "F1", check: "test", test: "a::t1" }, { id: "F3", check: "test", test: "a::t2" }];
+  const cause = (more: Partial<CarReadCause>): CarReadCause => ({ failures: ["F1"], cause: "unknown", prs: [], commits: [], why: "it", evidence: [], confidence: 0.9, step: null, stepConfidence: 0.9, missing: "", ...more });
+  const read = (causes: CarReadCause[], sha = TIP): Job => ({ ...pending(sha, 5), input: { sha, asked: { call: 1, members: [101, 102], related: [], commits: [sha], failures } }, result: { call: 1, failures, answer: { causes } } });
+  const base = { ...withChecks(snapshot("named", "on"), [["test", failedWith("a::t1", "a::t2")]]), verdicts: [{ sha: TIP, signature: "test\na::t1\na::t2", cause: "entry", entries: [1, 2], confidence: 0.9, reason: "it", source: "model", at: NOW } as Verdict] };
+  const sure = (s: Snapshot) => withReads(s).verdicts.filter(({ confidence }) => confidence >= 0.8).map(({ signature, entries }) => [signature, entries] as const).toSorted();
+  const unsure = cause({ failures: ["F3"], confidence: 0.3 });
+  // Not sure that it is the commit of the train or the default branch, although a PR is named: that goes against the single check.
+  for (const other of ["train_commit", "default_branch", "random"] as const)
+    assert.deepEqual(sure({ ...base, jobs: [read([cause({ cause: other, prs: [101], confidence: 0.6 }), unsure])] }), [["test\na::t2", [1, 2]]], other);
+  // Sure of a PR and of chance for the same failure: nobody goes out for it.
+  assert.deepEqual(sure({ ...base, jobs: [read([cause({ cause: "car_pr", prs: [101] }), cause({ cause: "random" }), unsure])] }), [["test\na::t2", [1, 2]]]);
+  // PR 102 is suspected for the first test only, not sure: PR 101 keeps the second with it, and is not left alone with it.
+  assert.deepEqual(sure({ ...base, jobs: [read([cause({ cause: "car_pr", prs: [102], confidence: 0.6 }), unsure])] }), [["test\na::t1", [2]], ["test\na::t2", [1, 2]]]);
+});
+
+test("the read of a car that was replaced names a PR of the car below it", () => {
+  const NEW = "e".repeat(40), red = snapshot("named", "on"), [car] = red.cars;
+  const built: Job = { key: "build", requestedAt: NOW - 70 * MIN, kind: "build", input: { on: TIP, sync: null, entries: [2], probe: null, resolutions: [] }, result: { tip: commit(NEW), base: commit(TIP), sync: null, pin: null, placed: [2], contained: [], conflicts: [] } };
+  const failures = [{ id: "F1", check: "test", test: "a::t1" }];
+  const answer = { causes: [{ failures: ["F1"], cause: "car_pr" as const, prs: [101], commits: [], why: "it", evidence: [], confidence: 0.9, step: null, stepConfidence: 0.9, missing: "" }] };
+  const read: Job = { ...pending(NEW, 5), input: { sha: NEW, asked: { call: 1, members: [101, 102], related: [], commits: [NEW], failures } }, result: { call: 1, failures, answer } };
+  const s: Snapshot = { ...red, verdicts: [], cars: [{ ...car!, members: [1] }], jobs: [built, read] };
+  assert.deepEqual(withReads(s).verdicts.map(({ sha, entries }) => [sha, entries]), [[NEW, [1]]]);
+});
+
+test("with `on` the time for the rerun that checks a PR counts from the end of the wait for the read", () => {
+  const s = withChecks(snapshot("red", "on"), [["test", { ...failedWith("a::t1"), startedAt: NOW - 24 * MIN, endedAt: NOW - 20 * MIN }]]);
+  const train = { ...s.train, expected: [{ name: "test", app: "ci", usualMs: 4 * MIN }] }, [tip] = s.tips, checks = tip!.checks.is === "known" ? tip!.checks.value : [];
+  const end = readWaitEnd({ train, jobs: [pending(TIP, 20)] }, TIP);
+  assert.equal(end, NOW - 5 * MIN);
+  assert.equal(rerunOf("test\na::t1", checks, train, NOW, []), null, "the check ended long ago");
+  assert.equal(rerunOf("test\na::t1", checks, train, NOW, [], end), "to start");
+  assert.equal(rerunOf("test\na::t1", checks, train, NOW + 8 * MIN, [], end), null, "but not for ever");
+  assert.equal(readWaitEnd({ train: { ...train, carRead: "watch" }, jobs: [pending(TIP, 20)] }, TIP), null, "with `watch` nothing waits");
 });
 
 test("with `on` the step after the end of the wait for a read is planned, whatever else happens", () => {

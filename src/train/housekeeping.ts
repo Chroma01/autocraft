@@ -1,7 +1,7 @@
 // What goes on beside the rules: questions for the model, runs that hang, branches nobody needs, and the waits.
 import type { Answer, Job, Tip, Wait } from "./types.ts";
 import { isOfCheck } from "./car-check-rules.ts";
-import { readIsComing, readMayStillCome } from "./car-read-verdicts.ts";
+import { readIsComing, readMayStillCome, readWaitEnd } from "./car-read-verdicts.ts";
 import { rerunOf, testsOwnCode, type Failed } from "./checks.ts";
 import { headAgrees } from "./landing.ts";
 import { hasNoSessionLeft, isBaseRefused, isMissing, isNotAsked, overdue, SESSIONS, shouldTell } from "./retry.ts";
@@ -106,7 +106,7 @@ function cleanUp(v: View): void {
     // The rerun tells whether an entry that went out by the model's word was named rightly. What blocks it is cancelled.
     const failures = v.s.culprits.flatMap(({ out }) => (out?.failure?.source === "model" && out.failure.sha === sha ? [out.failure] : []));
     const checks = checksOf(tip);
-    const reruns = failures.map(({ signature }) => rerunOf(signature, checks, v.s.train, v.now, v.summaries));
+    const reruns = failures.map(({ signature }) => rerunOf(signature, checks, v.s.train, v.now, v.summaries, readWaitEnd(v.s, sha)));
     if (reruns.some((rerun) => rerun === "running" || rerun === "to start" || !mayTry(v, `rerun:${sha}`))) continue;
     const givenUp = logsGivenUp(v.s, sha, v.now);
     if (failuresOf(tip).some(({ name, attempt }) => attempt.failure?.is !== "known" && !givenUp(name, attempt.n))) continue;

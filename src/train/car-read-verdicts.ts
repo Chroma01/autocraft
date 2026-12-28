@@ -41,6 +41,15 @@ const isRed = (one: Placed): boolean => {
 export const readIsComing = (s: Pick<Snapshot, "train" | "jobs">, sha: string, now: number): boolean =>
   s.train.carRead === "on" && s.jobs.some((job) => isReadOf(sha)(job) && isOpen(job, now));
 
+/**
+ * When the wait for the read of this commit ends. A PR that went out on a verdict of the commit went out then at the earliest, so the
+ * window for the rerun that checks it (rerunOf) counts from there, not from the end of the check.
+ */
+export const readWaitEnd = (s: Pick<Snapshot, "train" | "jobs">, sha: string): number | null => {
+  const job = s.train.carRead === "on" ? s.jobs.find(isReadOf(sha)) : undefined;
+  return job ? job.requestedAt + READ_WAIT_MS : null;
+};
+
 /** When the open reads stop being waited for: the train must take a step then, whether or not anything else happens. */
 export const readWaitsEnd = (train: Snapshot["train"], jobs: readonly Job[]): number[] =>
   train.carRead === "on" ? jobs.flatMap((job) => (job.kind === "car read" && !job.result ? [job.requestedAt + READ_WAIT_MS] : [])) : [];
@@ -82,27 +91,45 @@ export function withReads(s: Snapshot): Snapshot {
     const read = reads.find(({ sha }) => sha === verdict.sha);
     if (!read || verdict.cause !== "entry" || verdict.source !== "model" || isCarCheck(verdict.signature)) return [verdict];
     const [check, ...tests] = verdict.signature.split("\n");
-    // The tests of the signature that the read does not object to for this PR. An entry stays only for these, not for the others.
-    const supports = (pr: number | undefined) => tests.filter((test) => {
+    // Whether the read does not object to this PR for this test: it says nothing of it, or is not sure and says the same. A cause that
+    // puts the failure on something else than a PR of the train (chance, the default branch, a commit of the train) objects.
+    const agrees = (pr: number | undefined, test: string) => {
       if (pr === undefined) return true;
       const causes = causesOf(read, test);
-      return !causes.some((cause) => settles(read, cause)) && causes.every(({ cause, prs }) => cause === "unknown" || prs.includes(pr));
+      return !causes.some((cause) => settles(read, cause)) && causes.every(({ cause, prs }) => cause === "unknown" || (!NOBODY.includes(cause) && prs.includes(pr)));
+    };
+    // The entries that stay for each test. Tests with the same entries stay together, so that what two PRs share is still one verdict on both.
+    const kept = tests.flatMap((test) => {
+      const entries = verdict.entries.filter((id) => agrees(prOf(id), test));
+      return entries.length ? [{ test, entries }] : [];
     });
-    const kept = verdict.entries.map((id) => ({ id, tests: supports(prOf(id)) })).filter((one) => one.tests.length > 0);
-    if (kept.length === verdict.entries.length && kept.every((one) => one.tests.length === tests.length)) return [verdict];
+    if (kept.length === tests.length && kept.every((one) => one.entries.length === verdict.entries.length)) return [verdict];
     if (!kept.length) return [{ ...verdict, cause: "unknown", entries: [], confidence: 0, reason: "The read of the whole car finds another cause." }];
-    const groups = Map.groupBy(kept, (one) => one.tests.join("\n"));
-    const narrowed = [...groups].map(([names, group]): Verdict => ({ ...verdict, signature: [check, ...names.split("\n")].join("\n"), entries: group.map((one) => one.id) }));
+    const narrowed = [...Map.groupBy(kept, (one) => one.entries.join(","))].map(([, group]): Verdict => ({ ...verdict, signature: [check, ...group.map((one) => one.test)].join("\n"), entries: group[0]!.entries }));
     // The question of the single check stays answered under its own signature (decide.ts modelMayStillAnswer), whom it named or not.
     return narrowed.some((one) => one.signature === verdict.signature) ? narrowed : [{ ...verdict, cause: "unknown", entries: [], confidence: 0, reason: "The read of the whole car finds another cause for some of its tests." }, ...narrowed];
   });
   return { ...s, verdicts: [...reads.flatMap((read) => read.causes.flatMap((cause) => verdictsOf(s, read, cause))), ...corrected] };
 }
 
-/** The entries in this commit: of its car and those below it or, when that is gone, of its build. Another version of a PR may hold the repair. */
+/**
+ * The entries in this commit: of its car and those below it or, when the car is gone, of its build and of what the build stands on, a car
+ * or another build. Another version of a PR may hold the repair.
+ */
 function membersOf({ cars, jobs }: Snapshot, sha: string): Set<number> {
-  const members = jobs.flatMap((job) => (job.kind === "build" && job.result?.tip.sha === sha ? job.result.placed : []));
-  for (let car = cars.find(({ kind, tip }) => kind === "train" && tip.sha === sha); car; car = cars.find(({ id }) => id === car?.parent)) members.push(...car.members);
+  const members: number[] = [], seen = new Set<string>();
+  for (let at: string | undefined = sha; at && !seen.has(at); ) {
+    seen.add(at);
+    const car = cars.find(({ kind, tip }) => kind === "train" && tip.sha === at);
+    if (car) {
+      for (let below: typeof car | undefined = car; below; below = cars.find(({ id }) => id === below?.parent)) members.push(...below.members);
+      break;
+    }
+    const built = jobs.find((job) => job.kind === "build" && job.result?.tip.sha === at);
+    if (built?.kind !== "build" || !built.result) break;
+    members.push(...built.result.placed);
+    at = built.input.on;
+  }
   return new Set(members);
 }
 
@@ -119,9 +146,13 @@ function checksWith({ tips, train }: Snapshot, sha: string, shown: string, test:
   return [...new Set([shown, ...more])];
 }
 
+/** Whether the answer is sure in another cause of one of these failures that nobody of the train gives way for: it does not name a PR then. */
+const contested = (read: Answered, cause: CarReadCause): boolean =>
+  read.causes.some((other) => other !== cause && NOBODY.includes(other.cause) && settles(read, other) && other.failures.some((id) => cause.failures.includes(id)));
+
 /** One for each check that shows failures of the cause. */
 function verdictsOf(s: Snapshot, read: Answered, cause: CarReadCause): Verdict[] {
-  if (!settles(read, cause)) return [];
+  if (!settles(read, cause) || contested(read, cause)) return [];
   const inCar = membersOf(s, read.sha), named = givesWay(read, cause).flatMap((pr) => s.entries.find((entry: Entry) => entry.pr === pr && inCar.has(entry.id))?.id ?? []);
   if (!named.length) return [];
   const failures = cause.failures.flatMap((id) => read.failures.get(id) ?? []), reason = [cause.why, ...(cause.step ? [`To repair: ${cause.step.instruction}`] : [])].join("\n");
