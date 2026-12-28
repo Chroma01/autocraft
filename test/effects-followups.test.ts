@@ -96,6 +96,20 @@ test("a listed part is filed once and a post-merge review is due only after Auto
   await tdb.close();
 });
 
+test("a listed blocker a repair batch took over is filed by nobody while the item is the batch's member, and is again once it left", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  const row = await approvedRow(db);
+  const member = { kind: "member" as const, head: "h", at: AT, by: MIRA, batch: 4, pr: 9, asked: null };
+  const blocker = { n: 2, title: "The ruler jumps", source: "review" as const, blocking: true, state: "listed" as const, stop: "regression" as const, inBatch: 4 };
+  assert.ok(await writeItemRow(db, { ...row, parts: [...row.parts, blocker], repair: member }, row.version));
+  assert.deepEqual((await followUpEffects(db, ITEM, AT)).map((e) => (e.kind === "open-issue" ? e.part : null)), [1], "only the other listed part is filed");
+  const now = (await loadItemRow(db, ITEM))!;
+  assert.ok(await writeItemRow(db, { ...now, repair: null }, now.version));
+  assert.deepEqual((await followUpEffects(db, ITEM, AT)).map((e) => (e.kind === "open-issue" ? e.part : null)).sort(), [1, 2], "a member that left files it as before");
+  await tdb.close();
+});
+
 test("no post-merge review runs when the merge landed the head the pre-merge review covered; one reads the difference when it landed more", async () => {
   const tdb = await testDatabase();
   const db = await tdb.open({ app: true });

@@ -56,6 +56,8 @@ export type Plan = {
   reviewed?: Set<number>;
   /** What people do after the command, at minutes from it. */
   then?: { at: number; act: (w: RepairWorld) => Promise<void> }[];
+  /** GitHub refuses to close the batch's pull request, for good. */
+  closeRefused?: true;
   /** Right after the first push of a batch's branch, before the batch has stored it. */
   afterPush?: (w: RepairWorld) => Promise<void>;
   /** The write (GitHub's or an event's), counted from 1, after which the job dies once. */
@@ -100,7 +102,7 @@ export async function repairWorld(plan: Plan, check: (w: RepairWorld, r: SimRepo
       mergeResolved: async (_db, _repo, { tip, member, resolution: r }) => (r.commit && state.resolutions.has(r.commit) && r.base === tip ? merged(tip, member) : null),
       push: async (_db, o) => {
         const branch = `autocraft/repair-${o.id}`, was = branches.get(branch) ?? null;
-        if (was === o.sha) return;
+        if (was === o.sha || (o.moveOnly && was === null)) return;
         if (o.expect !== "first" && was !== o.expect) throw new Error(`the lease on ${branch} failed`);
         branches.set(branch, o.sha);
         if (!pushed++) await plan.afterPush?.(w);
@@ -121,7 +123,7 @@ export async function repairWorld(plan: Plan, check: (w: RepairWorld, r: SimRepo
         done();
         return { number: pr.number, url: "" };
       },
-      closeOwn: async (_db, pr) => { if (gh.item(pr).state === "open") { await gh.close(pr, SIM_APP); done(); } },
+      closeOwn: async (_db, pr) => { if (plan.closeRefused) throw new Error("HTTP 403: Resource not accessible by integration"); if (gh.item(pr).state === "open") { await gh.close(pr, SIM_APP); done(); } },
       dropBranch: async (_db, _repo, id) => { deleted.push(`autocraft/repair-${id}`); },
       blame: async (_db, _repo, o) => plan.blame?.(o.members.map((m) => m.number)) ?? new Map(),
     };

@@ -59,3 +59,14 @@ test("the batch's pull request takes the member's planned parts and the blockers
   assert.ok(out.every((p) => p.state === "planned" && p.verify === undefined));
   assert.deepEqual(out.map((p) => p.title), ["#4: part 1", "#4: part 2", "#4: part 3"]);
 });
+
+test("the listed blockers a batch's pull request took over are marked as the batch's while it holds the member, and unmarked when it gives the member back", () => {
+  const blocker = part(2, { state: "listed", verify: { want: "accept", head: "h", by: "bob", at: T0, verdict: "confirmed" } });
+  const start = { ...member(row({ parts: [part(1), blocker, part(3, { state: "listed", blocking: false })] })) };
+  const held: ItemEvent = { kind: "repair-held", item, at: PROCESSED, key: "h1", batch: 7, from: null, head: "", pr: 9, carried: [2, 3] };
+  const told = applyIntent(start, held, { facts: null }).row;
+  assert.deepEqual(told.parts.map((p) => p.inBatch), [undefined, 7, undefined], "only the part that holds the merge is the batch's");
+  const ended: ItemEvent = { kind: "repair-ended", item, at: PROCESSED, key: "e1", batch: 7, head: "", why: "it could not be repaired" };
+  assert.ok(applyIntent(told, ended, { facts: null }).row.parts.every((p) => p.inBatch === undefined));
+  assert.ok(partsOf([told]).every((p) => p.inBatch === undefined), "the batch's own part carries no mark");
+});

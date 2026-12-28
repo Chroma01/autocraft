@@ -92,3 +92,17 @@ test("a batch that a member leaves before its pull request opens deletes its bra
     assert.equal(await live(w), 0);
   });
 });
+
+test("a batch whose close GitHub keeps refusing gives every member back, and its pull request merges nothing", async () => {
+  await repairWorld({
+    prs: 3, settle: 240, closeRefused: true,
+    then: [{ at: 5, act: async (w) => { await w.world.github.push(at(2), "contributor"); } }],
+  }, async (w, r) => {
+    sound(r);
+    assert.equal(await live(w), 0, "the batch is over");
+    for (const n of [1, 3]) assert.equal((await w.row(n)).repair ?? null, null, `#${n} is no batch's any more${told(r)}`);
+    const batch = w.opened[0]!.number;
+    assert.equal(stateOf(r, batch), "waiting", told(r));
+    assert.ok(!(await w.row(batch)).mergeQueued, "the pull request is not in the merge queue");
+  });
+});

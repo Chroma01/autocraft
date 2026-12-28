@@ -1,7 +1,7 @@
 // The reducer (design 2.6): for one item, in one transaction, lock the row, load its facts, apply the event, call next(),
 // write the state, the event line and the effects. Idempotent. T1.3.
 import type { Db } from "../db/index.ts";
-import { AUTO_RULE, askedByPerson, automatic, itemId, JUDGING_HOLD_MS, proposalOf, repairBranch, sameApproval, startedByPerson, TERMINAL_STATES, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
+import { AUTO_RULE, askedByPerson, automatic, holdsMerge, itemId, JUDGING_HOLD_MS, proposalOf, repairBranch, sameApproval, startedByPerson, TERMINAL_STATES, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
 import { t } from "../i18n/index.ts";
 import type { Ask, By, Carry, Cause, DroppedWork, Event, EventKind, EventLine, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, RecheckKey, Reduced, State, Tries, UpdateFirst, Via, Wait } from "./contract.ts";
 import { askedBy, DIFF_UNREAD_MAX, harnessTask, INFRA_LAYERS, isIssueReview, outsideTitle, WORK_TRIES_MAX, type CancelledEnd, type CannotBlock, type FailedEnd, type PrReview, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState, type TaskTrigger, type UnreadEnd, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd } from "../task/contract.ts";
@@ -824,6 +824,8 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
       if (r?.kind !== "member" || r.head !== event.head || (r.batch !== event.from && r.batch !== event.batch)) break;
       const { resolve: _, ...rest } = r;
       row.repair = { ...rest, batch: event.batch, pr: event.pr };
+      // The listed blockers the batch's pull request took over are its to make: the member files no follow-up for them (Part.inBatch).
+      if (event.pr !== null && event.carried?.length) row.parts = row.parts.map((p) => (event.carried!.includes(p.n) && holdsMerge(p) ? { ...p, inBatch: event.batch } : p));
       break;
     }
     case "repair-resolve": {
@@ -836,6 +838,13 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
       const r = row.repair;
       if (r?.kind !== "member" || r.head !== event.head || r.batch !== event.batch) break;
       row.repair = null;
+      if (row.parts.some((p) => p.inBatch === event.batch)) {
+        row.parts = row.parts.map((p) => {
+          if (p.inBatch !== event.batch) return p;
+          const { inBatch: _in, ...rest } = p;
+          return rest;
+        });
+      }
       if (r.asked) it.asks.push({ ...r.asked, text: `A repair batch gave this pull request back: ${event.why.replace(/\s+/g, " ").trim()}\n\n${r.asked.text.replace(REPAIR_TRIED, "")}` });
       it.line = `Left the repair batch: ${event.why}`;
       break;

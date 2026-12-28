@@ -35,9 +35,10 @@ export type RepairGithub = Pick<CarryGithub, "openOn" | "mirror"> & {
   mergeResolved(db: Db, repo: string, o: { base: string; tip: string; member: BatchMember; resolution: Resolution }): Promise<string | null>;
   /**
    * Pushes `sha` to the batch's branch with a lease on `expect`, where the batch left it (null: nowhere; `first`: wherever a try that
-   * stored nothing left it). A branch at `sha` is left.
+   * stored nothing left it). A branch at `sha` is left. `moveOnly`: a branch that does not exist is left so too, for it is not pushed
+   * but put back where the batch stands.
    */
-  push(db: Db, o: { item: ItemKey; id: number; sha: string; expect: string | null | "first" }): Promise<void>;
+  push(db: Db, o: { item: ItemKey; id: number; sha: string; expect: string | null | "first"; moveOnly?: true }): Promise<void>;
   /** Opens the batch's pull request; one a try before opened is given, for GitHub keeps one open per branch. */
   open(db: Db, o: { item: ItemKey; id: number; base: string; title: string; body: string }): Promise<CarryOpened>;
   /** Closes the batch's own pull request with `text`; one that is no longer open counts as closed. */
@@ -115,11 +116,11 @@ export function repairGithubOf(o: { exec?: Exec; root?: string; querier?: () => 
       return tree === null ? null : await commit(db, repo, tree, tip, member);
     },
 
-    async push(db, { item, id, sha, expect }) {
+    async push(db, { item, id, sha, expect, moveOnly }) {
       const g = await grantOf(db, item), branch = repairBranch(id);
       const fork = await forkOf(w(db), g, run, (await actorOf(db, item.repo)).login, item.repo);
       const at = await branchAt(run, fork, branch);
-      if (at === sha) return;
+      if (at === sha || (moveOnly && at === null)) return;
       if (expect !== "first" && at !== expect) throw new Error(`the branch ${branch} is at ${at?.slice(0, 7) ?? "no commit"}, not where the batch left it`);
       const r = await pushRepairBranch(w(db), g, gitOf(item.repo), { repo: item.repo, remote: fork, branch, sha, expect: at });
       if (r.code !== 0) throw failed(`${item.repo}: the repair batch's branch was not pushed`, r);

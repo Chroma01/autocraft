@@ -27,7 +27,7 @@ import {
   addBatches, failedSets, liveBatches, repairRows, saveBatch, setKey, type BatchMember, type BatchPatch, type BatchPlan, type NewBatch, type RepairBatch,
 } from "../data/repair/index.ts";
 import { CARRY_REFUSED_PATHS } from "../item/carry.ts";
-import { itemId, repairBranch, repairMember, type Facts, type ItemEvent, type ItemKey, type ItemRow, type Part, type RepairMember } from "../item/contract.ts";
+import { holdsMerge, itemId, repairBranch, repairMember, type Facts, type ItemEvent, type ItemKey, type ItemRow, type Part, type RepairMember } from "../item/contract.ts";
 import type { RepairGithub } from "./github.ts";
 
 /** The most pull requests one batch takes. */
@@ -124,8 +124,8 @@ async function started(db: Db, wanted: readonly NewBatch[], now: string, d: Repa
 
 // ---- events ---------------------------------------------------------------------------------------------------------------
 
-const held = (b: RepairBatch, m: BatchMember, pr: number | null, at: string): ItemEvent =>
-  ({ kind: "repair-held", item: { repo: b.repo, number: m.number }, at, key: `repair-held:${b.id}:${pr ?? 0}:${m.number}@${m.head}`, batch: b.id, from: b.parent, head: m.head, pr });
+const held = (b: RepairBatch, m: BatchMember, pr: number | null, at: string, carried?: readonly number[]): ItemEvent =>
+  ({ kind: "repair-held", item: { repo: b.repo, number: m.number }, at, key: `repair-held:${b.id}:${pr ?? 0}:${m.number}@${m.head}`, batch: b.id, from: b.parent, head: m.head, pr, ...(carried?.length ? { carried: [...carried] } : {}) });
 const gaveBack = (repo: string, m: BatchMember, batch: number | null, why: string, at: string, key: string): ItemEvent =>
   ({ kind: "repair-ended", item: { repo, number: m.number }, at, key: `repair-ended:${key}:${m.number}@${m.head}`, batch, head: m.head, why });
 
@@ -221,8 +221,9 @@ async function build(db: Db, b: RepairBatch, seen: Seen[], prs: Awaited<ReturnTy
   };
   await drop(gone.map((s) => ({ m: s.m, why: s.why || "it is merged" })));
   // A job that stopped after it pushed a member's merge and before it stored it left the branch with that member's commits: put back
-  // where the batch stands, so the next push's lease holds and the pull request opens with its members only.
-  if (gone.length && b.tip !== null && b.members.length) await gh.push(db, { item: { repo, number: b.members[0]!.number }, id: b.id, sha: b.tip, expect: "first" });
+  // where the batch stands, so the next push's lease holds and the pull request opens with its members only. A branch that does not
+  // exist is not made here: the next member's push expects none while no member is merged.
+  if (gone.length && b.tip !== null && b.members.length) await gh.push(db, { item: { repo, number: b.members[0]!.number }, id: b.id, sha: b.tip, expect: "first", moveOnly: true });
   // Work a member's `batch and fix` cancelled may still be stopping; it can push no more, but its row says so only once it ended.
   if (b.tip === null && seen.some((s) => s.state === "in" && s.row?.state === "working")) {
     await save({ nextAt: later(now, BUILD_POLL_MS) });
@@ -305,14 +306,15 @@ async function build(db: Db, b: RepairBatch, seen: Seen[], prs: Awaited<ReturnTy
   await save({ state: "open", nextAt: now }, [{
     kind: "repair-opened", item: pr, at: now, key: `repair-opened:${b.id}`, batch: b.id, head: b.tip!, members: b.members.map((m) => m.number), by: b.by,
     fullReview: mine.some((r) => r.fullReview), weight: Math.max(...mine.map((r) => r.weight)), parts: partsOf(mine),
-  }, ...b.members.map((m) => held(b, m, number, now))]);
+  }, ...b.members.map((m) => held(b, m, number, now, mine.find((r) => r.item.number === m.number)?.parts.filter(holdsMerge).map((p) => p.n)))]);
   return `#${number} has the work of ${list(b.members.map((m) => m.number))}`;
 }
 
 /**
  * What the batch's pull request still owes of its members: their planned parts, their listed blockers that hold a merge (a fresh check's
  * or an unanswered regression), and the work people asked for that did not run on them,
- * which no push could make there. Parts only listed stay on the members and become follow-ups when they merge. Pure.
+ * which no push could make there. The member's own listed blockers stay as they are, marked as the batch's (Part.inBatch) so they are not filed as
+ * follow-ups once the batch made them; the other parts only listed stay on the members and become follow-ups when they merge. Pure.
  */
 export function partsOf(rows: readonly ItemRow[]): Part[] {
   const out: Part[] = [];
@@ -321,9 +323,8 @@ export function partsOf(rows: readonly ItemRow[]): Part[] {
     for (const p of r.parts) {
       // A listed blocker that holds the member's merge (a fresh check of it, or a regression no person accepted) never reaches the member's
       // own checks in a batch: the batch's fix-up makes it, so it is planned there without the check.
-      const holds = p.state === "listed" && p.accepted === undefined && (p.verify !== undefined || p.stop === "regression");
-      if (p.state !== "planned" && !holds) continue;
-      const { verify: _verify, ...rest } = p;
+      if (p.state !== "planned" && !holdsMerge(p)) continue;
+      const { verify: _verify, inBatch: _in, ...rest } = p;
       out.push({ ...rest, state: "planned", n: out.length + 1, title: `${from}${p.title}` });
     }
     for (const w of r.droppedWork ?? []) out.push({ n: out.length + 1, title: `${from}${w.words}`, source: "person", blocking: false, state: "planned" });
@@ -396,7 +397,12 @@ async function watch(db: Db, b: RepairBatch, seen: Seen[], prs: Awaited<ReturnTy
   // A merge that is being made now ends by itself: the next look sees it landed, or takes the member out then.
   if (row?.mergeStarted) return await wait("its merge is being made", BUILD_POLL_MS);
   // Released, or closed and reopened, between two looks: nothing approves it for merge, so it lands nothing and its members come back.
-  if (row?.repair?.kind === "batch" && !row.parked && (row.goal !== "merge" || !row.approved)) {
+  // Reopening takes its place as a batch from the row (`reopened`), so the row is not found; one not found since its pull request was
+  // opened longer ago than its row takes (`repair-opened` is applied by the item job) is that.
+  const asBatch = row?.repair?.kind === "batch" ? row : null;
+  const openedAt = Date.parse(item?.created_at ?? "");
+  const unbatched = !asBatch && Number.isFinite(openedAt) && Date.parse(now) - openedAt > TELL_MS;
+  if (unbatched || (asBatch && !asBatch.parked && (asBatch.goal !== "merge" || !asBatch.approved))) {
     return await end({ why: `#${pr.number} is not approved for merge any more`, failed: false, outs: seen.filter((s) => s.state !== "merged").map((s) => ({ number: s.m.number, why: `#${pr.number}, which held it, is not approved for merge any more` })), next: [] });
   }
   // A member that left stopped the batch's pull request (`repair-left`), whatever it is by now: one merged by hand left it too.
@@ -478,7 +484,16 @@ export async function repairPass(db: Db, now: string, d: RepairDeps): Promise<{ 
     const why = oneLine(e instanceof Error ? e.message : String(e)), age = Date.parse(now) - Date.parse(b.createdAt);
     const soft = infraLayerOf(e) !== null || e instanceof Transient || isRateLimited(e);
     const over = Date.parse(now) - Date.parse(b.updatedAt) > (soft ? GIVE_UP_MS : REFUSED_MS);
-    if (b.state !== "ending" && over) {
+    if (b.state === "ending" && over) {
+      // The plan could not be carried out (its pull request is not closed, say): every member is given back with that, and the pull
+      // request, if it is still open, is stopped from merging (`repair-left`), as it is when a member leaves.
+      const stop = (m: BatchMember): ItemEvent[] => (b.pr === null ? [] : [{ kind: "repair-left", item: { repo: b.repo, number: b.pr }, at: now, key: `repair-left:${b.repo}#${m.number}:${b.id}`, member: m.number }]);
+      const events = b.members.flatMap((m) => [...stop(m), gaveBack(b.repo, m, b.id, `the batch could not be ended: ${why}`, now, String(b.id))]);
+      await db.write(async () => {
+        await saveBatch(db, b.id, { state: "ended", why: `AutoCraft could not end it: ${why}` }, now);
+        await d.send(db, now, events);
+      }, { pipeline: true });
+    } else if (b.state !== "ending" && over) {
       const plan: BatchPlan = { why: `AutoCraft could not build it: ${why}`, failed: false, outs: b.members.map((m) => ({ number: m.number, why: `the batch could not be built: ${why}` })), next: [] };
       await db.write(() => saveBatch(db, b.id, { state: "ending", plan, why: plan.why, nextAt: now }, now));
     } else await saveBatchDue(db, b, later(now, Math.min(30 * 60_000, Math.max(BUILD_POLL_MS, age / 10))));

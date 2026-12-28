@@ -57,6 +57,10 @@ test("a batch's branch is pushed only while a person's approval of a member stan
     assert.equal(pushes.length, 1, "a retry of a push that went through pushes nothing");
     await assert.rejects(gh.push(db, { item, id: 5, sha: next, expect: next }), /not where the batch left it/);
     assert.equal(refs.get(branch), main, "someone else's commit on the branch is not overwritten");
+    await gh.push(db, { item, id: 5, sha: next, expect: "first", moveOnly: true });
+    assert.equal(refs.get(branch), next, "a branch that is there is put back where the batch stands");
+    await gh.push(db, { item, id: 6, sha: main, expect: "first", moveOnly: true });
+    assert.equal(refs.get("autocraft/repair-6"), undefined, "one that is not there is not made");
   } finally {
     await db.close();
   }

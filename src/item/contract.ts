@@ -191,6 +191,11 @@ export type Part = {
   /** The follow-up issue filed for it, and its repo when that is not the item's. */
   filedAs?: number;
   /**
+   * The repair batch whose pull request carries this listed blocker (holdsMerge) as a planned part of its own: while the item is still that
+   * batch's member (ItemRow.repair) it is not filed as a follow-up when the item merges, for the batch makes it.
+   */
+  inBatch?: number;
+  /**
    * How many checks of AutoCraft's fix-ups (fix-check reviews) found this part not actually made: 1 plans it again; at 2 the fix
    * failed twice (src/item/reduce.ts fixCheckEnds), and a failed-twice question asked about it holds while the part is planned.
    * A part a check itself added from a finding that named no part counts the chain: one more than the parts the check targeted.
@@ -846,6 +851,11 @@ export type RepairMember = {
   resolve?: { base: string; failed?: string };
 };
 export type Repair = RepairMember | { kind: "batch"; id: number; members: number[]; left?: number[] };
+/**
+ * Whether a listed part still holds its item's merge though it is not planned: a fresh check of it (Part.verify), or a regression no
+ * person accepted (Part.stop). A repair batch carries such a part to its own pull request as a planned one (src/repair/step.ts partsOf).
+ */
+export const holdsMerge = (p: Part): boolean => p.state === "listed" && p.accepted === undefined && (p.verify !== undefined || p.stop === "regression");
 /** AutoCraft's branch in the base repository that holds repair batch `id`. */
 export const repairBranch = (id: number): string => `autocraft/repair-${id}`;
 export const isRepairBranch = (ref: string | null | undefined): boolean => /^autocraft\/repair-\d+$/.test(ref ?? "");
@@ -1912,7 +1922,7 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
    * Repair batch `batch` has this member at `head` (src/repair): `from` is the batch it was in before (null: none), `pr` the batch's
    * pull request once it holds the member's commits.
    */
-  | { kind: "repair-held"; batch: number; from: number | null; head: string; pr: number | null }
+  | { kind: "repair-held"; batch: number; from: number | null; head: string; pr: number | null; carried?: number[] }
   /** The member's conflict is resolved onto `base`, the tip of repair batch `batch`. */
   | { kind: "repair-resolve"; batch: number; base: string }
   /** Repair batch `batch` (null: none was formed) gives the member back, and why: its question is asked again. */
