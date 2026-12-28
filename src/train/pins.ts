@@ -233,7 +233,7 @@ export async function pinDisputes(git: Git, up: Upstreams, onto: string, head: s
 /**
  * What is wrong with the pins of merge `made` on the disputed dependencies: each is pinned once, by `rev`, at the commit the dispute names. Where it
  * names none, at a side's own pin, or at a commit of the first-parent history of the dependency's default branch that holds every pin
- * of either side that is on that branch; when one of the onto side's pins is not on it, only a side's own pin. A manifest or lockfile that cannot be read may hide a pin, so it is a problem too.
+ * of either side that is on that branch; when one of the onto side's pins is not on it, only the onto side's own pin. A manifest or lockfile that cannot be read may hide a pin, so it is a problem too.
  */
 export async function disputeProblems(git: Git, up: Upstreams, made: string, disputes: readonly PinDispute[]): Promise<string[]> {
   const out: string[] = [];
@@ -259,10 +259,16 @@ export async function disputeProblems(git: Git, up: Upstreams, made: string, dis
       if (at.length !== 1) { out.push(`${d.slug} must be pinned at one commit in every manifest and the lockfile; the merge pins ${pinned}`); continue; }
       const c = at[0]!;
       if (c.startsWith("?")) { out.push(`${d.slug} is pinned at ${c.slice(1)}, which names no single commit of it: pin the full commit`); continue; }
+      // A pin of the default branch's side that the dependency's branch does not hold cannot be shown to be preserved by any other commit, the
+      // pull request's own pin included: only the default branch's own pin keeps its code compiling.
+      const offBranch = [];
+      for (const was of d.onto) if (!await has(was)) offBranch.push(was);
+      if (offBranch.length) {
+        if (!d.onto.includes(c)) out.push(`${d.slug} is pinned at ${pinned}, but the default branch's pin ${offBranch[0]!.slice(0, 12)} is not on its default branch, so it cannot be checked that another commit holds it: pin the default branch's own commit`);
+        continue;
+      }
       if (d.onto.includes(c) || d.head.includes(c)) continue;
       if (!await onFirstParent(c)) { out.push(`${d.slug} is pinned at ${pinned}, which is not on the first-parent history of its default branch`); continue; }
-      // A pin of the receiving side that the branch does not hold cannot be shown to be preserved by a third commit.
-      for (const was of d.onto) if (!await has(was)) out.push(`${d.slug} is pinned at ${pinned}, which neither side pins, and the default branch's pin ${was.slice(0, 12)} is not on its default branch, so it cannot be checked that the commit holds it: pin one side's own commit`);
       for (const [side, pins] of [["the default branch's", d.onto], ["the pull request's", d.head]] as const) {
         for (const was of pins) if (await has(was) && !await isAncestor(h.git, was, c)) out.push(`${d.slug} is pinned at ${pinned}, which does not hold ${was.slice(0, 12)}, ${side} pin`);
       }

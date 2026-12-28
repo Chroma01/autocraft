@@ -1066,12 +1066,15 @@ test("a pin both sides moved is settled from the dependency's history: the sessi
     assert.deepEqual([await wrong(both), await wrong(tip), await wrong(unmerged)], [0, 0, 0]);
     assert.deepEqual([await wrong(first), await wrong(side), await wrong("f".repeat(40))], [1, 1, 1], "an older commit, one off the first-parent history, one that does not exist");
 
-    // A pin of main's that the branch lacks cannot be shown to be held by a third commit: only a side's own pin stands.
+    // A pin of main's that the branch lacks cannot be shown to be held by any other commit, the pull request's own pin included: only main's own pin stands.
     const offBranch = await pinDisputes(git, up, await headAt(unmerged), await headAt(second), ["Cargo.toml"], old);
     assert.deepEqual(offBranch.map((d) => d.commit), [null]);
     const wrongOff = async (pin: string) => (await disputeProblems(git, up, await headAt(pin), offBranch)).length > 0;
-    assert.deepEqual([await wrongOff(second), await wrongOff(unmerged)], [false, false], "a side's own pin stands");
-    assert.deepEqual([await wrongOff(first), await wrongOff(both), await wrongOff(tip)], [true, true, true]);
+    assert.deepEqual([await wrongOff(unmerged)], [false], "main's own pin stands");
+    assert.deepEqual([await wrongOff(second), await wrongOff(first), await wrongOff(both), await wrongOff(tip)], [true, true, true, true], "the pull request's pin would drop main's");
+    // The train does not send main's own settled pin back to conflict either.
+    const offCar = async (tipPin: string) => (await planRepin(git, { base: await headAt(unmerged), tip: await headAt(tipPin), members: [{ number: 7, head: await headAt(second) }], carSide: new Set(), resolved: new Set([7]) }, up)).uncovered;
+    assert.deepEqual([await offCar(unmerged), await offCar(first)], [[], [7]], "main's own off-branch pin is settled, a commit older than the pull request's is not");
 
     // The train takes the settled third commit of a resolved member whose own pin is off the branch, and refuses a pin that is not settled.
     const car = async (tipPin: string) => await planRepin(git, { base: main, tip: await headAt(tipPin), members: [{ number: 7, head: await headAt(unmerged) }], carSide: new Set(), resolved: new Set([7]) }, up);

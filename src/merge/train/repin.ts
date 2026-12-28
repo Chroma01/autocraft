@@ -201,7 +201,7 @@ export async function planRepin(git: Git, car: { base: string; tip: string; memb
         // A pin on a commit the upstream cache lacks gets no target either, and so stays a plain git merge.
         target = await highestNeeded(h.git, h.head, [...commits]);
         // A resolution (checked by the conflict gate, disputeProblems) may have settled such a pin on a commit of its own: that stands.
-        if (!target && await settledOffBranch(h, [...commits], commitsOn(tip, slug))) settled.add(slug);
+        if (!target && await settledOffBranch(h, [...commits], commitsOn(tip, slug), commitsOn(base, slug))) settled.add(slug);
       }
       if (!target) continue;
       covered.add(slug);
@@ -222,14 +222,18 @@ export async function planRepin(git: Git, car: { base: string; tip: string; memb
 /**
  * Whether a resolution settled a pin that has no target (one of `commits` is not on the upstream's default branch): the tip pins one full
  * commit that is none of `commits`, is on the branch's first-parent history and holds every one of `commits` that is on the branch. That
- * is the third commit the conflict gate takes (disputeProblems), so the train does not send such a resolution back to conflict.
+ * is the third commit the conflict gate takes (disputeProblems), so the train does not send such a resolution back to conflict. The base's
+ * own pin (`onto`) settles it too when that pin is itself off the branch: the gate takes only that one then, as no other commit is known
+ * to hold the base's code.
  */
-async function settledOffBranch(h: { git: Git; head: string }, commits: readonly string[], at: readonly string[]): Promise<boolean> {
+async function settledOffBranch(h: { git: Git; head: string }, commits: readonly string[], at: readonly string[], onto: readonly string[]): Promise<boolean> {
   const c = at.length === 1 ? at[0]! : "";
   if (!/^[0-9a-f]{40}$/.test(c)) return false;
+  const onBranch = async (sha: string) => (await h.git.git(["cat-file", "-e", `${sha}^{commit}`])).code === 0 && await isAncestor(h.git, sha, h.head);
+  if (onto.includes(c) && !await onBranch(c)) return true;
   // A pin the base or a member already had is no new settlement: a resolution that took the base's side still loses the member's pin.
   if (commits.includes(c)) return false;
-  if ((await h.git.git(["cat-file", "-e", `${c}^{commit}`])).code !== 0 || !await isAncestor(h.git, c, h.head) || await firstHolding(h.git, c, h.head) !== c) return false;
+  if (!await onBranch(c) || await firstHolding(h.git, c, h.head) !== c) return false;
   for (const was of commits) {
     if ((await h.git.git(["cat-file", "-e", `${was}^{commit}`])).code === 0 && await isAncestor(h.git, was, h.head) && !await isAncestor(h.git, was, c)) return false;
   }
