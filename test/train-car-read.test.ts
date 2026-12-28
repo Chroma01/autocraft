@@ -3,13 +3,16 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { modelCarReads, readCar, type CarReads } from "../src/train/car-read.ts";
 import { decide } from "../src/train/decide.ts";
+import { READ_WAIT_MS, readWaitEnd, withReads } from "../src/train/car-read-verdicts.ts";
+import { rerunOf } from "../src/train/checks.ts";
+import { nextAt } from "../src/train/loop.ts";
 import { load, store } from "../src/data/train/index.ts";
 import { carReadOf, setCarRead } from "../src/train/engine.ts";
 import type { Reach } from "../src/train/ask.ts";
 import type { Rows } from "../src/train/io.ts";
 import { Running } from "../src/train/running.ts";
-import type { Action, Answer, Attempt, CarRead, Commit, Job, Snapshot, Verdict } from "../src/train/types.ts";
-import { parseCarRead, type CarReadAsk } from "../src/merge/train/car-read-ask.ts";
+import type { Action, Answer, Attempt, CarRead, Commit, Entry, Job, Snapshot, Verdict } from "../src/train/types.ts";
+import { parseCarRead, type CarReadAsk, type CarReadCause } from "../src/merge/train/car-read-ask.ts";
 import { world, type World } from "./world-db.ts";
 
 let current: World | null = null;
@@ -20,7 +23,7 @@ const known = <T>(value: T): Answer<T> => ({ is: "known", value });
 const commit = (sha: string): Commit => ({ sha, tree: `tree-${sha}` });
 const TIP = "c".repeat(40), PIN = "d".repeat(40);
 const ASK: CarReadAsk = {
-  ref: "app#101+102", repo: "app", sha: TIP, members: [101, 102], related: [90], commits: [TIP, PIN], information: "",
+  ref: "app#101+102", repo: "app", sha: TIP, members: [101, 102], related: [90], commits: [TIP, PIN], information: "", nonPublic: false,
   failures: [{ id: "F1", check: "test", test: "a::t1", text: "", onDefault: false, below: null }, { id: "F2", check: "lint", test: null, text: "", onDefault: null, below: null }],
 };
 const cause = (more: object) => ({ failures: ["F1"], cause: "car_pr", prs: [101], commits: [], why: "w", evidence: [], confidence: 0.9, next_step: { action: "repair_pr", pr: 101, instruction: "i" }, step_confidence: 0.8, missing: "", ...more });
@@ -46,7 +49,7 @@ test("a cause that names what the call was not shown is unknown, and what it was
 });
 
 /** A car of two entries, whose check failed or is running. */
-function snapshot(state: "running" | "red" | "unread" | "named", carRead?: "watch"): Snapshot {
+function snapshot(state: "running" | "red" | "unread" | "named", carRead?: "watch" | "on"): Snapshot {
   const attempt: Attempt = state === "running" ? { n: 1, state, startedAt: NOW - 9 * MIN, endedAt: null, failure: null }
     : { n: 1, state: "failed", startedAt: NOW - 9 * MIN, endedAt: NOW - MIN, failure: state === "unread" ? { is: "unknown", why: "timeout" } : known({ stage: "tests", tests: ["a::t1"], complete: true }) };
   const verdict: Verdict = { sha: TIP, signature: "test\na::t1", cause: "entry", entries: [1], confidence: 0.9, reason: "it", source: "model", at: NOW };
@@ -78,9 +81,198 @@ test("a red car is read once, when its logs are, and the train does nothing else
   }
 });
 
+test("with `on` a red car waits for its read, and what the read is sure of takes the place of the verdict on the single check", () => {
+  const red = (more: Partial<Snapshot> = {}) => decide({ ...snapshot("named", "on"), ...more }, NOW).filter((act) => act.do !== "answered");
+  const [asked] = red().filter(isRead);
+  assert.deepEqual(red().map((act) => act.do), ["job", "job"], "only the questions: nobody goes out and nothing runs again");
+  const { members, related, commits, failures } = ASK;
+  const read = (minutes: number, causes?: (Pick<CarReadCause, "cause" | "prs"> & Partial<CarReadCause>)[]): Job => ({
+    ...asked!.job, requestedAt: NOW - minutes * MIN, input: { sha: TIP, asked: { call: 1, members, related, commits, failures, nonPublic: false } },
+    result: causes ? { call: 1, failures, answer: { causes: causes.map((one) => ({ failures: ["F1"], commits: [], why: "it", evidence: [], confidence: 0.9, step: null, stepConfidence: 0.9, missing: "", ...one })) } } : null,
+  });
+  const outs = (job: Job) => red({ jobs: [job] }).flatMap((act) => (act.do === "out" ? [act.entry] : []));
+  assert.deepEqual([outs(read(5)), outs(read(20))], [[], [1]]);
+  const repair = (pr: number) => ({ action: "repair_pr" as const, pr, instruction: "add the field" });
+  assert.deepEqual(outs(read(5, [{ cause: "car_pr", prs: [102] }])), [2]);
+  assert.deepEqual(outs(read(5, [{ cause: "incompatible_changes", prs: [101, 102], step: repair(102) }])), [2], "only the one that has to give way");
+  assert.deepEqual(outs(read(5, [{ cause: "train_commit", prs: [], step: repair(101) }])), []);
+  assert.deepEqual(outs(read(5, [{ cause: "random", prs: [] }])), []);
+  // When it is not sure, both have to mean the same.
+  assert.deepEqual(outs(read(5, [{ cause: "car_pr", prs: [101], confidence: 0.6 }])), [1]);
+  assert.deepEqual(outs(read(5, [{ cause: "unknown", prs: [], confidence: 0.3 }])), [1]);
+  assert.deepEqual(outs(read(5, [{ cause: "car_pr", prs: [102], confidence: 0.6 }])), []);
+  const [out] = red({ jobs: [read(5, [{ cause: "car_pr", prs: [102], step: repair(102) }])] }).filter((act) => act.do === "out");
+  assert.match(out!.why, /add the field/);
+});
+
+/** The car of `snapshot` with these checks, all of them expected. */
+function withChecks(base: Snapshot, checks: [name: string, attempt: Attempt][]): Snapshot {
+  const [tip] = base.tips;
+  return { ...base, train: { ...base.train, expected: checks.map(([name]) => ({ name, app: "ci", usualMs: 60 * MIN })) }, tips: [{ ...tip!, checks: known(checks.map(([name, attempt]) => ({ name, app: "ci", attempts: [attempt] }))) }] };
+}
+const failedWith = (...tests: string[]): Attempt => ({ n: 1, state: "failed", startedAt: NOW - 9 * MIN, endedAt: NOW - MIN, failure: known({ stage: "tests", tests, complete: true }) });
+const outsOf = (s: Snapshot, now = NOW) => decide(s, now).flatMap((act) => (act.do === "out" ? [act.entry] : []));
+const pending = (sha: string, minutes: number): Extract<Job, { kind: "car read" }> => ({ key: `car read:${sha}`, requestedAt: NOW - minutes * MIN, kind: "car read", input: { sha }, result: null });
+
+test("with `on` a red car waits also while logs of it are not read, and runs nothing again that hangs", () => {
+  // The verdict is on "test", whose log is read; that of "lint" is not yet, so the read is not asked.
+  const unread: Attempt = { n: 1, state: "failed", startedAt: NOW - 9 * MIN, endedAt: NOW - MIN, failure: { is: "unknown", why: "timeout" } };
+  const half = (carRead: "watch" | "on") => withChecks(snapshot("named", carRead), [["test", failedWith("a::t1")], ["lint", unread]]);
+  assert.deepEqual(outsOf(half("watch")), [1], "the verdict on the single check stands");
+  assert.deepEqual(outsOf(half("on")), [], "but not before the read could come");
+  assert.ok(!decide(half("on"), NOW).some(isRead));
+
+  // "slow" hangs: it started three times its usual time ago and has not ended.
+  const hangs: Attempt = { n: 1, state: "running", startedAt: NOW - 200 * MIN, endedAt: null, failure: null };
+  const stuck = (minutes: number) => ({ ...withChecks(snapshot("red", "on"), [["test", failedWith("a::t1")], ["slow", hangs]]), jobs: [pending(TIP, minutes)] });
+  const reruns = (s: Snapshot) => decide(s, NOW).filter((act) => act.do === "rerun");
+  assert.deepEqual(reruns(stuck(5)), []);
+  assert.ok(reruns(stuck(20)).length > 0, "after the wait it runs again");
+});
+
+test("with `on` the verdict on a single check of a car that was replaced waits for the read of its commit", () => {
+  const NEW = "e".repeat(40), red = snapshot("named", "on"), [tip] = red.tips, [car] = red.cars;
+  const built: Job = { key: "build", requestedAt: NOW - 70 * MIN, kind: "build", input: { on: "main0", sync: null, entries: [1, 2], probe: null, resolutions: [] }, result: { tip: commit(TIP), base: commit("main0"), sync: null, pin: null, placed: [1, 2], contained: [], conflicts: [] } };
+  const running: Attempt = { n: 1, state: "running", startedAt: NOW - 5 * MIN, endedAt: null, failure: null };
+  const replaced = (jobs: Job[]): Snapshot => ({
+    ...red, jobs: [built, ...jobs], entries: red.entries.map((entry) => ({ ...entry, carId: "1.2" })),
+    cars: [{ ...car!, id: "1.2", tip: commit(NEW), replaces: "1.1", createdAt: NOW - 10 * MIN }],
+    tips: [tip!, { ...tip!, ...commit(NEW), checks: known([{ name: "test", app: "ci", attempts: [running] }]) }],
+  });
+  assert.deepEqual(outsOf(replaced([])), [1], "without a read it counts");
+  assert.deepEqual(outsOf(replaced([pending(TIP, 5)])), [], "while the read is asked and may still come it does not");
+  assert.deepEqual(outsOf(replaced([pending(TIP, 20)])), [1], "and after the wait it counts again");
+  assert.deepEqual(outsOf({ ...replaced([pending(TIP, 5)]), train: { ...red.train, carRead: "watch" } }), [1], "with `watch` nothing waits");
+});
+
+test("a test that fails in several checks is taken from the read for each of them", () => {
+  const { members, related, commits, failures } = ASK;
+  const answer = { causes: [{ failures: ["F1"], cause: "car_pr" as const, prs: [102], commits: [], why: "it", evidence: [], confidence: 0.9, step: null, stepConfidence: 0.9, missing: "" }] };
+  const read: Job = { ...pending(TIP, 5), input: { sha: TIP, asked: { call: 1, members, related, commits, failures } }, result: { call: 1, failures, answer } };
+  const s = { ...withChecks(snapshot("red", "on"), [["test", failedWith("a::t1")], ["test-mac", failedWith("a::t1", "a::t2")]]), jobs: [read] };
+  const signatures = withReads(s).verdicts.filter(({ source }) => source === "model").map(({ signature }) => signature).toSorted();
+  assert.deepEqual(signatures, ["test\na::t1", "test-mac\na::t1"]);
+});
+
+test("a verdict on several tests stays with a PR only for the tests that the read does not object to for it", () => {
+  const failures = [{ id: "F1", check: "test", test: "a::t1" }, { id: "F3", check: "test", test: "a::t2" }];
+  const cause = (more: Partial<CarReadCause>): CarReadCause => ({ failures: ["F1"], cause: "unknown", prs: [], commits: [], why: "it", evidence: [], confidence: 0.9, step: null, stepConfidence: 0.9, missing: "", ...more });
+  const read = (causes: CarReadCause[]): Job => ({ ...pending(TIP, 5), input: { sha: TIP, asked: { call: 1, members: [101, 102], related: [], commits: [TIP], failures } }, result: { call: 1, failures, answer: { causes } } });
+  const base = { ...withChecks(snapshot("named", "on"), [["test", failedWith("a::t1", "a::t2")]]), verdicts: [{ sha: TIP, signature: "test\na::t1\na::t2", cause: "entry", entries: [1, 2], confidence: 0.9, reason: "it", source: "model", at: NOW } as Verdict] };
+  const named = (causes: CarReadCause[]) => withReads({ ...base, jobs: [read(causes)] }).verdicts.filter(({ confidence }) => confidence >= 0.8).map(({ signature, entries }) => [signature, entries]);
+  // Chance for the first test, and nothing said of the second: nobody goes out for the first.
+  assert.deepEqual(named([cause({ cause: "random" }), cause({ failures: ["F3"], cause: "unknown", confidence: 0.3 })]), [["test\na::t2", [1, 2]]]);
+  // PR 101 is blamed for the first test by the read itself: the single check keeps both for the second test alone.
+  assert.deepEqual(named([cause({ cause: "car_pr", prs: [101] }), cause({ failures: ["F3"], cause: "unknown", confidence: 0.3 })]).toSorted(), [["test\na::t1", [1]], ["test\na::t2", [1, 2]]]);
+  // The read says nothing against either: the verdict is as it was.
+  assert.deepEqual(named([cause({ failures: ["F3"], cause: "unknown", confidence: 0.3 })]), [["test\na::t1\na::t2", [1, 2]]]);
+  // The question of the single check stays answered under its own signature.
+  const all = withReads({ ...base, jobs: [read([cause({ cause: "random" })])] }).verdicts;
+  assert.ok(all.some(({ signature, source }) => signature === "test\na::t1\na::t2" && source === "model"));
+});
+
+test("with `on` the rerun that checks a PR which went out earlier waits for the read of the car too", () => {
+  const out: Entry = { id: 3, pr: 103, sha: "sha3", seq: 3, rode: true, admittedAt: NOW - 60 * MIN, approval: { by: "ann", at: NOW - 60 * MIN, how: "merge" }, needsPin: null, state: "out", carId: null, cleared: [],
+    out: { reason: "culprit", evidence: "x", failure: { sha: TIP, signature: "test\na::t1", source: "model" } } };
+  const s = (carRead: "watch" | "on", jobs: Job[]): Snapshot => ({ ...snapshot("red", carRead), culprits: [out], jobs });
+  const reruns = (one: Snapshot) => decide(one, NOW).filter((act) => act.do === "rerun");
+  assert.deepEqual(reruns(s("on", [pending(TIP, 5)])), []);
+  assert.ok(reruns(s("on", [pending(TIP, 20)])).length > 0, "after the wait it runs again");
+  assert.ok(reruns(s("watch", [])).length > 0, "with `watch` nothing waits");
+});
+
+test("what the read says of a failure is not undone by a cause that goes against it, and a shared suspect stays shared", () => {
+  const failures = [{ id: "F1", check: "test", test: "a::t1" }, { id: "F3", check: "test", test: "a::t2" }];
+  const cause = (more: Partial<CarReadCause>): CarReadCause => ({ failures: ["F1"], cause: "unknown", prs: [], commits: [], why: "it", evidence: [], confidence: 0.9, step: null, stepConfidence: 0.9, missing: "", ...more });
+  const read = (causes: CarReadCause[], sha = TIP): Job => ({ ...pending(sha, 5), input: { sha, asked: { call: 1, members: [101, 102], related: [], commits: [sha], failures } }, result: { call: 1, failures, answer: { causes } } });
+  const base = { ...withChecks(snapshot("named", "on"), [["test", failedWith("a::t1", "a::t2")]]), verdicts: [{ sha: TIP, signature: "test\na::t1\na::t2", cause: "entry", entries: [1, 2], confidence: 0.9, reason: "it", source: "model", at: NOW } as Verdict] };
+  const sure = (s: Snapshot) => withReads(s).verdicts.filter(({ confidence }) => confidence >= 0.8).map(({ signature, entries }) => [signature, entries] as const).toSorted();
+  const unsure = cause({ failures: ["F3"], confidence: 0.3 });
+  // Not sure that it is the commit of the train or the default branch, although a PR is named: that goes against the single check.
+  for (const other of ["train_commit", "default_branch", "random"] as const)
+    assert.deepEqual(sure({ ...base, jobs: [read([cause({ cause: other, prs: [101], confidence: 0.6 }), unsure])] }), [["test\na::t2", [1, 2]]], other);
+  // Sure of a PR and of chance for the same failure: nobody goes out for it.
+  assert.deepEqual(sure({ ...base, jobs: [read([cause({ cause: "car_pr", prs: [101] }), cause({ cause: "random" }), unsure])] }), [["test\na::t2", [1, 2]]]);
+  // What nobody contests stays: the failure that only the cause of the PR covers.
+  assert.deepEqual(sure({ ...base, jobs: [read([cause({ cause: "car_pr", prs: [101], failures: ["F1", "F3"] }), cause({ cause: "random" })])] }), [["test\na::t2", [1]]]);
+  // PR 102 is suspected for the first test only, not sure: PR 101 keeps the second with it, and is not left alone with it.
+  assert.deepEqual(sure({ ...base, jobs: [read([cause({ cause: "car_pr", prs: [102], confidence: 0.6 }), unsure])] }), [["test\na::t1", [2]], ["test\na::t2", [1, 2]]]);
+});
+
+test("the read of a car that was replaced names a PR of the car below it", () => {
+  const NEW = "e".repeat(40), red = snapshot("named", "on"), [car] = red.cars;
+  const built: Job = { key: "build", requestedAt: NOW - 70 * MIN, kind: "build", input: { on: TIP, sync: null, entries: [2], probe: null, resolutions: [] }, result: { tip: commit(NEW), base: commit(TIP), sync: null, pin: null, placed: [2], contained: [], conflicts: [] } };
+  const failures = [{ id: "F1", check: "test", test: "a::t1" }];
+  const answer = { causes: [{ failures: ["F1"], cause: "car_pr" as const, prs: [101], commits: [], why: "it", evidence: [], confidence: 0.9, step: null, stepConfidence: 0.9, missing: "" }] };
+  const read: Job = { ...pending(NEW, 5), input: { sha: NEW, asked: { call: 1, members: [101, 102], related: [], commits: [NEW], failures } }, result: { call: 1, failures, answer } };
+  const s: Snapshot = { ...red, verdicts: [], cars: [{ ...car!, members: [1] }], jobs: [built, read] };
+  assert.deepEqual(withReads(s).verdicts.map(({ sha, entries }) => [sha, entries]), [[NEW, [1]]]);
+});
+
+test("with `on` the time for the rerun that checks a PR counts from the end of the wait for the read", () => {
+  const s = withChecks(snapshot("red", "on"), [["test", { ...failedWith("a::t1"), startedAt: NOW - 24 * MIN, endedAt: NOW - 20 * MIN }]]);
+  const train = { ...s.train, expected: [{ name: "test", app: "ci", usualMs: 4 * MIN }] }, [tip] = s.tips, checks = tip!.checks.is === "known" ? tip!.checks.value : [];
+  const end = readWaitEnd({ train, jobs: [pending(TIP, 20)] }, TIP);
+  assert.equal(end, NOW - 5 * MIN);
+  assert.equal(rerunOf("test\na::t1", checks, train, NOW, []), null, "the check ended long ago");
+  assert.equal(rerunOf("test\na::t1", checks, train, NOW, [], end), "to start");
+  assert.equal(rerunOf("test\na::t1", checks, train, NOW + 8 * MIN, [], end), null, "but not for ever");
+  assert.equal(readWaitEnd({ train: { ...train, carRead: "watch" }, jobs: [pending(TIP, 20)] }, TIP), null, "with `watch` nothing waits");
+  // An answer that comes later than the wait starts the time for the rerun again.
+  const late = { ...pending(TIP, 40), result: { call: 1, at: NOW - 2 * MIN, failures: [], answer: null, why: "x" } };
+  assert.equal(readWaitEnd({ train, jobs: [late] }, TIP), NOW - 2 * MIN);
+  assert.equal(rerunOf("test\na::t1", checks, train, NOW, [], readWaitEnd({ train, jobs: [late] }, TIP)), "to start");
+  assert.equal(readWaitEnd({ train, jobs: [{ ...late, result: { ...late.result, at: undefined } }] }, TIP), NOW - 25 * MIN, "one without the time of its answer counts from the end of the wait");
+});
+
+test("with `on` the rerun for a PR that went out waits for the read of a commit whose car is gone", () => {
+  const out: Entry = { id: 3, pr: 103, sha: "sha3", seq: 3, rode: true, admittedAt: NOW - 60 * MIN, approval: { by: "ann", at: NOW - 60 * MIN, how: "merge" }, needsPin: null, state: "out", carId: null, cleared: [],
+    out: { reason: "culprit", evidence: "x", failure: { sha: TIP, signature: "test\na::t1", source: "model" } } };
+  const s = (jobs: Job[]): Snapshot => ({ ...snapshot("red", "on"), cars: [], entries: [], culprits: [out], jobs });
+  const reruns = (one: Snapshot) => decide(one, NOW).filter((act) => act.do === "rerun");
+  assert.deepEqual(reruns(s([pending(TIP, 5)])), []);
+  assert.ok(reruns(s([pending(TIP, 20)])).length > 0, "after the wait it runs again");
+});
+
+test("with `on` the step after the end of the wait for a read is planned, whatever else happens", () => {
+  const rows = (carRead: "watch" | "on", jobs: Job[]) => ({ entries: [], waits: [], jobs, train: { ...snapshot("red").train, carRead } }) as unknown as Rows;
+  const asked = pending(TIP, 5), gone = pending("f".repeat(40), 5);
+  const at = (o: Rows, actions: Action[] = []) => nextAt(o, actions, NOW);
+  assert.equal(at(rows("on", [asked])), asked.requestedAt + READ_WAIT_MS);
+  assert.equal(at(rows("on", [gone])), gone.requestedAt + READ_WAIT_MS, "also of a car that is gone");
+  assert.equal(at(rows("on", []), [{ do: "job", job: { ...asked, requestedAt: NOW }, why: "" }]), NOW + READ_WAIT_MS, "and of one asked in this step");
+  assert.equal(at(rows("on", [pending(TIP, 20)])), null, "but not of a wait that is over");
+  assert.equal(at(rows("on", [{ ...asked, result: { call: 1, failures: [], answer: null, why: "x" } }])), null, "nor of a read that ended");
+  assert.equal(at(rows("watch", [asked])), null, "and not with `watch`");
+});
+
+/** What a PR that a sure read takes out is told, and what the train keeps of it, when the read did or did not see a dependency that is not public. */
+function toldOut(nonPublic: boolean | undefined): string[] {
+  const { members, related, commits, failures } = ASK;
+  const cause: CarReadCause = { failures: ["F1"], cause: "car_pr", prs: [102], commits: [], why: "the model's own words", evidence: [], confidence: 0.9, step: { action: "repair_pr", pr: 102, instruction: "add the field" }, stepConfidence: 0.9, missing: "" };
+  const read: Job = { ...pending(TIP, 5), input: { sha: TIP, asked: { call: 1, members, related, commits, failures, ...(nonPublic === undefined ? {} : { nonPublic }) } }, result: { call: 1, failures, answer: { causes: [cause] } } };
+  const acts = decide({ ...snapshot("red", "on"), jobs: [read] }, NOW);
+  const out = acts.find((act) => act.do === "out"), told = acts.find((act) => act.do === "tell" && act.row.key === "out:2");
+  assert.ok(out?.do === "out" && told?.do === "tell" && out.entry === 2);
+  return [out.exit.evidence, out.why, told.row.body];
+}
+
+test("after a dependency that is not public was shown to the model, nothing that the PR's readers see holds the model's words", () => {
+  // As one stored before it was written down whether such a dependency was shown.
+  for (const nonPublic of [true, undefined]) for (const text of toldOut(nonPublic)) {
+    assert.ok(!text.includes("the model's own words") && !text.includes("add the field"), text);
+    assert.match(text, /test\na::t1\n/, "the failed check and test");
+    assert.match(text, /#900/, "the car's pull request, whose run shows it");
+    assert.match(text, /AutoCraft traced the failure to this PR/);
+  }
+});
+
+test("when only public dependencies or none were shown to the model, the PR that goes out is told its reason and the repair", () => {
+  for (const text of toldOut(false)) assert.match(text, /the model's own words\nTo repair: add the field/);
+});
+
 test("the read of a car that is gone goes on, and its answer is stored and logged", async () => {
   const w = (current = await (await world()).repo());
-  await assert.rejects(setCarRead(w.db, "app", "on", "test"), /yet/);
   assert.equal(await carReadOf(w.db, "app"), "off");
   await setCarRead(w.db, "app", "watch", "test");
   const at = Date.now(), rows = async () => (await load(w.db, "app", at))!;

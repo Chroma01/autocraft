@@ -56,13 +56,14 @@ export function commandsText(commands: Command[]): string {
 }
 
 /**
- * What a yes to the question does: carrying the PR for a refused push that offers it (Cause `cannot` `carry`), else its
- * recommendation. A refused push asked before the offer, with nothing recommended, may still carry (carryOnYes reads the
+ * What a yes to the question does: carrying the PR for a refused push that offers it (Cause `cannot` `carry`), and running the work
+ * such a push dropped there (Cause `decision` `carry`), else its recommendation. A refused push asked before the offer, with nothing recommended, may still carry (carryOnYes reads the
  * question's rule, not its flag), so its line says that rather than "nothing".
  */
 export function yesText(question: Pick<Question, "recommendation" | "cause">): string {
   const cause = question.cause;
   if (cause.kind === "cannot" && cause.carry) return t("carry it to a pull request of AutoCraft's own");
+  if (cause.kind === "decision" && cause.carry) return t("carry it to a pull request of AutoCraft's own, then there {commands}", { commands: commandsText(question.recommendation) });
   if (cause.kind === "cannot" && (cause.rule === "fork-workflows" || cause.rule === "cannot-push") && !question.recommendation.length) return t("carry it to a pull request of AutoCraft's own when the pull request can be carried, else nothing");
   return commandsText(question.recommendation);
 }

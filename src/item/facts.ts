@@ -31,7 +31,7 @@ import { ejectionReleased, loadFlakes, loadBatches, loadBatchMembership, loadEje
 import type { CarPlace } from "../merge/train/events.ts";
 import type { EjectSource } from "../merge/train/types.ts";
 import { loadPermissions, ownLoginsOf, permKey } from "../data/access/index.ts";
-import { lastAnswer, type RepoLevel } from "../permissions/model.ts";
+import { lastAnswer, refusedByOperator, type RepoLevel } from "../permissions/model.ts";
 import { BUILD_CHECK_STEP, ciRunKey, liveBoundCalls, loadCiRunsAt, type CiRunRow, loadEnvs, loadTasks, loadStepTasks, reviewWorkspaceJob, type EnvRecord, type TaskRecord, type WorkspaceRow } from "../data/build/index.ts";
 import { readBuildTest, readKnownBuild, type BuildTestRead, type KnownBuildRead } from "../task/build-check.ts";
 import { buildManifestOf, repoToolchain } from "../build/toolchain-choice.ts";
@@ -779,6 +779,7 @@ export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], 
     ownPushUndone: ownPushUndone(edges, row.acceptedHead, head, readAt),
     ...(row.headLeft && row.headLeft.from === head && (!readAt || Date.parse(readAt) <= Date.parse(row.headLeft.at)) && { headLeft: row.headLeft.to }),
     fullCovered: full.length > 0,
+    ...(row.approved?.head && row.approved.login !== AUTO_RULE && row.approved.head !== head && reachedByOwn(edges, row.approved.head, head) && { approvedThrough: { from: row.approved.head, to: head } }),
     fullHeads: full.flatMap((t) => { const h = coveredHead(t); return h ? [h] : []; }),
     finalCovered: final.length > 0,
     reviewDone: row.goal === "review" && full.some((t) => t.outcome === "replied"),
@@ -2049,6 +2050,7 @@ function roundAsksOf(o: {
     mainCi: [...mainCi], applied: onRed.filter((k) => !redIntentOf(rowOf(k))).map((k) => ({ item: k, key: redMainIntentKey(k) })),
     batches: [...cars], eventLines: { items: alone, limit: EJECTED_LINES },
     instructions: { items: prKeys.filter((k) => reviewsOfGate(one.gates.get(keyOf(k))).some((r) => r.state === "CHANGES_REQUESTED")), counts: instructs },
+    levels: reviewerPairsOf(prKeys.filter((k) => reviewsOfGate(one.gates.get(keyOf(k))).some((r) => r.state === "CHANGES_REQUESTED")), one.gates),
     checks: batchPrs,
     stepTasks: { step: BUILD_CHECK_STEP, items: prKeys.filter((k) => o.noCi.has(k.repo) && rowOf(k).goal === "merge"), perItem: 20 },
     prHeadFailures, ciRuns, questions, history, ciTimes: [...ciTimes], required: [...required], jobs,
@@ -2247,6 +2249,11 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
   // on the item are read too.
   const crKeys = prKeys.filter((k) => reviewsOfGate(gates.get(keyOf(k))).some((r) => r.state === "CHANGES_REQUESTED"));
   const instructions = !crKeys.length ? new Map<string, never>() : round && crKeys.every((k) => round.asked.has(`instructions:${keyOf(k)}`)) ? pick(round.instructions, crKeys) : await latestInstructions(db, crKeys, instructs);
+  // The same reviews' authors' levels (the access list's cap and a lowering decide whether a takeover can read their review): with the
+  // approvers' in `perms`, as the review takeover's time is set only where a standing reviewer can be taken over (changesRequestedOf).
+  const reviewerPairs = reviewerPairsOf(crKeys, gates);
+  const reviewerKeys = reviewerPairs.map((p) => permKey(p.login, p.repo));
+  const reviewerLevels = !reviewerPairs.length ? new Map<string, RepoLevel>() : round && reviewerKeys.every((key) => round.asked.has(`levels:${key}`)) ? pickBy(round.levels, reviewerKeys) : await loadPermissions(db, reviewerPairs);
   const batchPrs = [...batchRows.values()].flatMap((b) => (b.pr_number == null ? [] : [{ repo: b.repo, number: b.pr_number }]));
   const batchChecks = !batchPrs.length ? new Map<string, never>() : round && batchPrs.every((k) => round.asked.has(`checks:${keyOf(k)}`)) ? pick(round.checks, batchPrs) : await loadChecks(db, batchPrs);
 
@@ -2257,7 +2264,7 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
 
   return {
     now, nowMs, present, rows, tracked, repoRows, latestMain, live, optionalOf, noCi, trips, cfg, links, depRepos, basePins, depSlugs, repinOf,
-    prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, perms, ahead, envs, mergeLimitHit, openQuestions, ownTasks, ownEffects,
+    prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, perms: new Map([...perms, ...reviewerLevels]), ahead, envs, mergeLimitHit, openQuestions, ownTasks, ownEffects,
     reads, quiet, dependents, dependentFiles, dependentPrs, prDeps, waitGraph, namedRepoRows, gates, settled, outsideReads,
     redHeads, mainNows, releasedAt, layerChecks, commentStats, batchRows, mainFails, tries, triesRows, pool, landings, identity, selfLogins,
     aloneOf, aloneBatches, ejectedLines, instructions, batchChecks, builds,
@@ -2439,6 +2446,13 @@ function takeoverBase(g: Gathered, k: ItemKey, row: ItemRow): { by: ReturnType<t
   return { by, reviews: standingReviews(all, instructed), inWorkflow: startedByPerson(row) || (automatic(row) && repoGates(g.tracked.get(k.repo)).fix), hours: g.cfg.repo(k.repo).reviewTakeoverHours };
 }
 
+/** The (login, repo) of each author of a changes-requested review in the newest stored readings of `keys`' gates. */
+function reviewerPairsOf(keys: readonly ItemKey[], gates: ReadonlyMap<string, { reviews: string | null }>): { login: string; repo: string }[] {
+  const pairs = new Map<string, { login: string; repo: string }>();
+  for (const k of keys) for (const r of reviewsOfGate(gates.get(keyOf(k)))) if (r.state === "CHANGES_REQUESTED") pairs.set(permKey(r.login, k.repo), { login: r.login, repo: k.repo });
+  return [...pairs.values()];
+}
+
 /** MergeFacts.approverUnread from the PR's gate row and the approver's newest stored check. */
 function approverUnreadOf(gate: Gate | undefined, row: ItemRow, perm: RepoLevel | undefined): MergeFacts["approverUnread"] {
   const login = runsAs(row);
@@ -2486,8 +2500,12 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
     const c = takeoverBase(g, k, row);
     if (!c) return null;
     const clock = takeoverClock(c.reviews, authorActiveAt);
-    const takeoverAt = c.inWorkflow && c.reviews.length === c.by.length ? takeoverAtOf(clock, c.hours) : null;
-    return { by: c.by, reviews: c.reviews, clock, takeoverAt, takeover: takeoverRan(tasks, c.reviews, clock) };
+    // A takeover reads only the reviews of people an operator's decision leaves write access: where none of the standing reviewers has it, nothing is taken over,
+    // and a proof that was stopped waits for one of them to have it again.
+    const canBeTaken = c.reviews.some((r) => !refusedByOperator(perms.get(permKey(r.login, k.repo)), "act"));
+    const takeoverAt = c.inWorkflow && c.reviews.length === c.by.length && canBeTaken ? takeoverAtOf(clock, c.hours) : null;
+    const { proof, ...ran } = takeoverRan(tasks, c.reviews, clock);
+    return { by: c.by, reviews: c.reviews, clock, takeoverAt, takeover: canBeTaken && proof ? { ...ran, proof } : ran };
   };
   const reviewsUnreadOf = (k: ItemKey): MergeFacts["reviewsUnread"] => {
     const g = gates.get(keyOf(k));
@@ -2726,7 +2744,7 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
       mergeable: mergeable === "MERGEABLE" ? "mergeable" : mergeable === "CONFLICTING" ? "conflicting" : "unknown",
       inFlight,
       refused: r ? { reason: r.reason, canClear: r.canClear, at: r.at, ...(r.retryAt ? { retryAt: r.retryAt } : {}), ...(r.main !== undefined ? { main: r.main } : {}), ...(r.conflict ? { conflict: r.conflict } : {}), ...(r.batch !== undefined ? { batch: r.batch } : {}), ...(r.repin ? { repin: true as const } : {}) } : null,
-      // A permission not yet read counts as kept: the landing reads it live before its push (src/merge/train/land.ts landBlocks).
+      // A permission not yet read counts as kept, unless an operator took it away: the landing reads it live before its push (src/merge/train/land.ts landBlocks).
       approverCanWrite: as === null || lastAnswer(perm, "act") !== "no",
       approverUnread: approverUnreadOf(gates.get(key), row, perm),
       humanRule: defaultBranch && it.base_ref && it.base_ref !== defaultBranch ? "base-not-default" : r && !r.canClear ? (r.repin ? "repin-failed" : "human-review") : null,

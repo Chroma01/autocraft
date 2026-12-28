@@ -121,13 +121,18 @@ export type CarChecked = {
   task: number;
 };
 
-/** The model call that a read of a red car has made, and what its reply is read against: another process goes on with it (car-read.ts). */
-export type CarReadCall = { call: number } & CarReadNames;
+/**
+ * The model call that a read of a red car has made, and what its reply is read against: another process goes on with it (car-read.ts).
+ * `nonPublic`: whether the model was shown commits, diffs or messages of a dependency that is not public; missing in a call noted before
+ * it was written down, which counts as true.
+ */
+export type CarReadCall = { call: number; nonPublic?: boolean } & CarReadNames;
 /**
  * What the read of a red car came to (car-read.ts). `failures`: what the ids in the answer stand for. `answer` null: there is none, for the
- * reason in `why`. `call`: the model call (remote_calls.id), null when none was made.
+ * reason in `why`. `call`: the model call (remote_calls.id), null when none was made. `at`: when it came to this; missing in a result that was
+ * stored before it was written down.
  */
-export type CarRead = { call: number | null; failures: Pick<CarReadFailure, "id" | "check" | "test">[] } & ({ answer: CarReadAnswer } | { answer: null; why: string });
+export type CarRead = { call: number | null; at?: number; failures: Pick<CarReadFailure, "id" | "check" | "test">[] } & ({ answer: CarReadAnswer } | { answer: null; why: string });
 
 /** What a look at the whole line is about (line-look-rules.ts). The key names what happened, so that it is asked about once. */
 export type LineEvent = { key: string; at: number } & (
@@ -155,7 +160,7 @@ export type Train = {
   depth: number; carSize: number; expected: { name: string; app: string; usualMs: number; maySkip?: boolean; paths?: string[] }[]; strict: Answer<boolean>; dailyLimit: number | null;
   /** Whether cars are checked in the build pods too (car-check-rules.ts). `watch`: what it finds is only logged. Missing: they are not. */
   carCheck?: "watch" | "on";
-  /** Whether a model says why a red car failed (car-read.ts). Nothing here reads its answer. Missing: it is not asked. */
+  /** Whether a model says why a red car failed (car-read.ts). `on`: it decides who goes out (car-read-verdicts.ts); `watch`: its answer is only stored. Missing: it is not asked. */
   carRead?: "watch" | "on";
   /** Whether a model looks at the whole line when a car fails or landings slow down (line-look.ts). Nothing here reads its answer. Missing: it does not. */
   lineLook?: "watch";

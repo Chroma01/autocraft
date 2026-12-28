@@ -177,6 +177,28 @@ test("sessions that a gate could refuse for the commit they worked on count towa
   assert.equal((await t.sessions(1)).length, 4);
 });
 
+test("sessions the gate refused only for their tests before it judged tests by the file count towards no limit; a refusal for anything else, or by the new judgement, counts", async () => {
+  const t = await setup(1), base = t.car("one");
+  const refused = (...problems: string[]) => `the gate refused the change 3 times: ${problems.join("; ")}`;
+  const cfg = "src/lib.rs: src/lib.rs:4 changes `#[cfg(test)]` on mod units_tests, which decides whether tests are compiled";
+  const tests = [cfg, "test module `a_tests` is removed, renamed or no longer under cfg(test)", "test `x` is removed or no longer marked as a test"];
+  const ended = async (at: number, summary: string, o: { before?: true } = {}) => {
+    const session = await t.until(`session ${at + 1}`, async () => (await t.sessions(1))[at]);
+    assert.ok(session.trigger.ownFaults && session.trigger.testsByFile, JSON.stringify(session.trigger));
+    // As next() started them before the gate judged tests by the file.
+    if (o.before) await t.db.prepare("UPDATE tasks SET trigger = ? WHERE id = ?").run(JSON.stringify({ batchResolve: true, base, ownFaults: true }), session.id);
+    await t.ask(session);
+    await moveTask(t.db, session.id, ["queued", "running"], { state: "done", at: new Date().toISOString(), outcome: "failed", tries: 1, result: { summary } });
+  };
+  const done = t.job(1, base);
+  await ended(0, refused(tests[0]!), { before: true });
+  await ended(1, refused(...tests), { before: true });
+  await ended(2, refused("src/lib.rs: src/lib.rs:3 adds `#[allow(dead_code)]`, which switches a lint off", tests[2]!), { before: true });
+  await ended(3, refused(...tests));
+  assert.match(await done, /"resolved":false/);
+  assert.equal((await t.sessions(1)).length, 4);
+});
+
 /** PR 1 as an entry that waits, and what decide and the builds make of it on a head of the default branch. */
 function waiting(t: Awaited<ReturnType<typeof setup>>) {
   const known = <T>(value: T) => ({ is: "known", value }) as const, hour = Date.now() - 3_600_000;

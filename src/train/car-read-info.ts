@@ -259,7 +259,9 @@ async function ask(reach: Reach, rows: Rows, sha: string, { on, cars, entries }:
     contained: entries.filter((entry) => !first.includes(entry.sha)).map(({ pr }) => pr),
   };
   const numbers = [...members], { information, commits: shown, landed } = await layout(facts, rank);
-  return { ref: `${repo}#${numbers.join("+")}`, repo, sha, failures, members: numbers, related: [...new Set([...related.map(({ number }) => number), ...landed])].filter((number) => !members.has(number)), commits: shown, information };
+  // What the model may write from then on is no text for the readers of a pull request (car-read-verdicts.ts). A repository whose visibility is not known counts as not public.
+  const nonPublic = upstreams.some((upstream, i) => !("missing" in upstream) && repos.get(moves[i]!.key!)?.visibility?.toLowerCase() !== "public");
+  return { ref: `${repo}#${numbers.join("+")}`, repo, sha, failures, members: numbers, related: [...new Set([...related.map(({ number }) => number), ...landed])].filter((number) => !members.has(number)), commits: shown, information, nonPublic };
 }
 
 /** The open pull requests outside the car that may have to do with it, closest first. */

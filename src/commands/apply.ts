@@ -5,7 +5,7 @@ import { parsePinRef, parsePrRef, repinTarget } from "../task/kinds/repin-manife
 import { trackedDep } from "../owners.ts";
 import { commentPieces, GITHUB_COMMENT_MAX } from "../github/note.ts";
 import { scrub } from "../runner/scrub.ts";
-import { ANSWERS_KEPT, AUTO_RULE, itemId, proposalOf, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN, sameApproval, type By, type Facts, type Goal, type ItemKey, type ItemRow, type LiveTasks, type OffDefaultPin, type Part, type Question, type Recommendation } from "../item/contract.ts";
+import { ANSWERS_KEPT, AUTO_RULE, itemId, proposalOf, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN, sameApproval, type By, type DroppedRefusal, type DroppedWork, type Facts, type Goal, type ItemKey, type ItemRow, type LiveTasks, type OffDefaultPin, type Part, type Question, type Recommendation } from "../item/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import { writtenRepo } from "../owners.ts";
 import { isIssueReview, pushesOf, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
@@ -66,8 +66,10 @@ export type ApplyContext = {
   reviewed?: Reviewed;
   /** The update the row's goal work waits on (ItemRow.updateFirst) will not reach the head (PrFacts.afterUpdate dropped). */
   updateDropped?: boolean;
-  /** The PR's merge waits because its approver's write access cannot be read (approverUnreadOn): a merge command approves it in its sender's name. */
-  approverUnread?: boolean;
+  /** The PR's approver has no write access, or it cannot be read (approverOutOn): a merge command approves it in its sender's name. */
+  approverOut?: boolean;
+  /** The refused pushes that still hold dropped work (src/item/carry-accept.ts refusedHere): a yes that sends the rest keeps their work. */
+  refused?: readonly DroppedRefusal[];
   /** The task whose end asked the open question (Facts.asker): what an `answer` runs again. */
   asker?: Task | null;
   /**
@@ -139,6 +141,20 @@ export function withInstructions(parts: readonly Part[], instructions: string | 
 export function seenHeadOf(x: object): string | null {
   const head = (x as { head?: unknown }).head;
   return typeof head === "string" && head ? head : null;
+}
+
+/**
+ * The dropped work `list` does not send again. Each `do` stands for one entry; of entries with the same words, for one no refused
+ * push still holds, since the question recommends only those.
+ */
+function unsent(dropped: readonly DroppedWork[], list: readonly Command[], refused: readonly DroppedRefusal[]): DroppedWork[] {
+  const holds = (d: DroppedWork): boolean => refused.some((x) => x.taskId === d.refused?.taskId && x.head === d.refused.head && x.why === d.refused.why);
+  const left = [...dropped.filter((d) => !holds(d)), ...dropped.filter(holds)];
+  for (const c of list) {
+    const i = c.word === "do" ? left.findIndex((d) => d.words === c.instructions) : -1;
+    if (i >= 0) left.splice(i, 1);
+  }
+  return dropped.filter((d) => left.includes(d));
 }
 
 /** Commands after which the merge no longer waits for asked work that did not run: a merge, or new work in the person's words. */
@@ -231,8 +247,8 @@ const withLine = (given: string | null, line: string): string => (given?.trim() 
  */
 function againTrigger(trigger: TaskTrigger): TaskTrigger {
   const { said: _said, replyTo: _replyTo, questionId: _q, asked: _asked, chose: _chose, afterUpdate: _after, routeAs: _route, answers: _answers, ...kept } = trigger;
-  // A resolution for a car is judged by its own faults, also when the task that asked was from before that rule.
-  return kept.batchResolve && kept.base !== undefined ? { ...kept, ownFaults: true } : kept;
+  // A resolution for a car is judged by its own faults and its tests by the file it leaves, also when the task that asked was from before those rules.
+  return kept.batchResolve && kept.base !== undefined ? { ...kept, ownFaults: true, testsByFile: true } : kept;
 }
 
 const refText = (row: ItemRow): string => `${row.item.repo}#${row.item.number}`;
@@ -243,8 +259,8 @@ export type Linked = { item: ItemKey; head: string | null; after?: true };
 /** The links an `ignore` may name, from the item's facts (LinkFacts.waitsOn). */
 export const linkedOf = (f: Facts | null): Linked[] => (f?.links?.waitsOn ?? []).map((l) => ({ item: l.item, head: l.head, ...(l.source === "after" ? { after: true as const } : {}) }));
 
-/** Whether the PR's merge waits for its approver's write access to be read (MergeFacts.approverUnread). */
-export const approverUnreadOn = (f: Facts | null): boolean => f?.kind === "pr" && !!f.merge.approverUnread;
+/** Whether the PR's approval does not carry its merge: the approver has no write access (MergeFacts.approverCanWrite), or it cannot be read (approverUnread). */
+export const approverOutOn = (f: Facts | null): boolean => f?.kind === "pr" && (!!f.merge.approverUnread || f.merge.approverCanWrite === false);
 
 /** The dependencies that hold the item's work and have not landed (ApplyContext.holds), from its facts. */
 export const holdsOf = (f: Facts | null): { item: ItemKey; source: "after" | "body" }[] =>
@@ -421,8 +437,9 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   // whose findings are planned for fixing (ItemRow.afterReview). After a full review that left nothing open, there is nothing to fix.
   const fixUpBlind = r.kind === "pr" && list.some((c) => c.word === "fix" && c.parts === null) && !r.parts.some(isOpen);
   // A yes to "the approver lost write access" approves in the answerer's name: keeping the old approver would ask it again. So does a
-  // person's merge command while that access cannot be read: it may never be, as when the account was renamed or deleted.
-  const reapproves = (o.approverUnread === true && by.login !== AUTO_RULE)
+  // person's merge command before that question is asked, or while the access cannot be read: it may never be, as when the account was
+  // renamed or deleted.
+  const reapproves = (o.approverOut === true && by.login !== AUTO_RULE)
     || (o.question !== null && answersQuestion(commands) && o.question.cause.kind === "cannot" && o.question.cause.rule === "approver-access");
   // A person's start or merge approval on a PR records the head their surface showed them (By.head), or, from a surface that names
   // none, the head the start accepts (the facts' head); a carry needs it at the carried head. The facts' head goes only on the
@@ -940,11 +957,14 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
     if (approved !== r.approved && !sameApproval(approved, r.approved) && !(approved?.login === AUTO_RULE && r.approved)) stands = false;
   }
   // Work a person asked for that did not run holds the merge (ItemRow.droppedWork) until a person merges, sends work, or answers
-  // its question.
-  const answersDropped = o.question?.cause.kind === "decision" && o.question.cause.rule === "dropped-work" && answersQuestion(commands);
+  // its question. A yes that runs nothing (the question recommended nothing), alone or with a weight, ends no hold.
+  const answersDropped = o.question?.cause.kind === "decision" && o.question.cause.rule === "dropped-work" && answersQuestion(list);
   if (r.droppedWork?.length && by.login !== AUTO_RULE && (answersDropped || list.some(endsDropped))) {
-    r.droppedWork = null;
-    lines.push(t("The merge no longer waits for the work that did not run."));
+    // A yes to a question that offers no carry sends only the work no refused push stopped: the refused work still holds the merge.
+    const cause = answersDropped && o.question?.cause.kind === "decision" ? o.question.cause : null;
+    const kept = cause && cause.head !== null && !cause.carry && commands.some((c) => c.word === "yes") && !list.some((c) => c.word === "merge") ? unsent(r.droppedWork, list, o.refused ?? []) : [];
+    r.droppedWork = kept.length ? kept : null;
+    lines.push(kept.length ? t("The merge still waits for the work whose push GitHub refused.") : t("The merge no longer waits for the work that did not run."));
   }
   // A merge in answer to a stop's question accepts the stopping parts it leaves listed (Part.accepted), so the question does not come
   // back for them; a later review's new stop asks again. A part the answer plans for fixing is not accepted.

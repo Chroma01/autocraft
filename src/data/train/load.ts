@@ -82,6 +82,8 @@ export async function load(db: Db, repo: string, now: number): Promise<Loaded | 
   const verdictsOf = () => k.selectFrom("train_verdicts").where("train_verdicts.repo", "=", repo).where("train_verdicts.at", ">=", since);
   // Those thrown out as culprits in the last week whose PR has no later entry.
   const isCulprit = (eb: any) => eb.and([eb("e.out_reason", "=", "culprit"), eb("e.ended_at", ">=", now - 7 * DAY_MS), eb.not(eb.exists(eb.selectFrom("train_entries as n").select("n.id").whereRef("n.repo", "=", "e.repo").whereRef("n.pr", "=", "e.pr").whereRef("n.id", ">", "e.id")))]);
+  // The commits that those culprits went out for.
+  const culpritShas = () => k.selectFrom("train_entries as e").select(kx.jsonText(db, "e.out_failure", "$.sha").as("sha")).where("e.repo", "=", repo).where("e.out_failure", "is not", null).where(isCulprit);
   const answered = (eb: any) => eb.or([
     eb("t.branch", "=", 1),
     eb("t.sha", "in", liveCars().select("tip_sha")),
@@ -90,7 +92,7 @@ export async function load(db: Db, repo: string, now: number): Promise<Loaded | 
     eb("t.sha", "in", k.selectFrom("train_state").select("seen_head").where("repo", "=", repo).where("seen_head", "is not", null)),
     eb("t.sha", "in", verdictsOf().select("train_verdicts.sha")),
     // The commit a culprit went out for: its rerun may still pass.
-    eb("t.sha", "in", k.selectFrom("train_entries as e").select(kx.jsonText(db, "e.out_failure", "$.sha").as("sha")).where("e.repo", "=", repo).where("e.out_failure", "is not", null).where(isCulprit)),
+    eb("t.sha", "in", culpritShas()),
   ]);
   const carPrs = () => k.selectFrom("merge_batches").select("pr_number").where("repo", "=", repo).where("train_car", "is not", null).where("pr_number", "is not", null);
   // The pull request of an entry that a car of one was to land at its own commit has that check too, and is in no row as a car's (isDirect).
@@ -113,6 +115,8 @@ export async function load(db: Db, repo: string, now: number): Promise<Loaded | 
       eb("requested_at", ">=", since(eb)), eb.and([eb("kind", "=", "diagnosis"), eb("requested_at", ">=", now - DAY_MS)]),
       // The read of a red car goes on when the car is gone (src/train/car-read.ts).
       eb.and([eb("kind", "in", ["car read", "line look"]), eb("result", "is", null), eb("requested_at", ">=", now - DAY_MS)]),
+      // The read of a commit that a culprit went out for says from when its rerun could start (readWaitEnd), however old it is.
+      eb.and([eb("kind", "=", "car read"), eb("result", "is not", null), eb(kx.jsonText(db, "input", "$.sha"), "in", culpritShas())]),
       eb.and([eb("kind", "=", "build"), eb("result", "is not", null), eb(kx.jsonNum(db, "input", "$.probe"), "is not", null), eb.or([
         eb(kx.jsonText(db, "input", "$.on"), "in", liveCars().select("base_sha")), eb(kx.jsonText(db, "input", "$.on"), "in", liveCars().select("sync_sha").where("sync_sha", "is not", null)),
       ])]),

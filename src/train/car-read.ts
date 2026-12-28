@@ -40,7 +40,7 @@ export async function readCar(reach: Reach, rows: Rows, job: Extract<Job, { kind
     if (result.answer === null) say(`no answer: ${result.why}`);
     else if (!result.answer.causes.length) say("it names no cause");
     else for (const cause of result.answer.causes) say(carReadLine(cause));
-    return known([{ is: "job", key: job.key, result }]);
+    return known([{ is: "job", key: job.key, result: { ...result, at: Date.now() } }]);
   };
   const none = (why: string, call: number | null = null, failures: CarRead["failures"] = []) => end({ call, failures, answer: null, why });
   if (Date.now() >= stop) return none("it could not be asked in time");
@@ -54,8 +54,8 @@ export async function readCar(reach: Reach, rows: Rows, job: Extract<Job, { kind
     }
     if (!about.value) return none("the car is gone, or nothing is known of its failure");
     if (Date.now() >= stop) return none("it could not be asked in time");
-    const { members, related, commits, failures } = about.value;
-    asked = { call: await reads.ask(reach.db, about.value), members, related, commits, failures: failures.map(({ id, check, test }) => ({ id, check, test })) };
+    const { members, related, commits, failures, nonPublic } = about.value;
+    asked = { call: await reads.ask(reach.db, about.value), members, related, commits, failures: failures.map(({ id, check, test }) => ({ id, check, test })), nonPublic };
     // Without the note only a restart asks again.
     await noteCall(reach.db, rows.repo, job, asked).catch((error: unknown) => say(`its call was not noted: ${String(error)}`));
   }

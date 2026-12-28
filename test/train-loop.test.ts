@@ -10,7 +10,8 @@ import type { MergeAdapter, MergeEvent } from "../src/merge/adapter.ts";
 import { queueText } from "../src/merge/cli.ts";
 import { guardTrain } from "../src/github/guard.ts";
 import { rememberRequired } from "../src/merge/required-checks.ts";
-import { carCheckOf, EngineRefused, engineAdapter, engineText, expectedText, mergeEngineOf, setCarCheck, setExpected, setMergeEngine } from "../src/train/engine.ts";
+import { carCheckOf, EngineRefused, engineAdapter, engineText, expectedText, mergeEngineOf, setCarCheck, setCarRead, setExpected, setMergeEngine } from "../src/train/engine.ts";
+import { jobKey } from "../src/train/view.ts";
 import type { Parts } from "../src/train/parts.ts";
 import type { Act, Result, Rows } from "../src/train/io.ts";
 import { learned, withRequired, type Ran } from "../src/train/expected.ts";
@@ -310,6 +311,32 @@ test("a culprit goes out with an ejection the item core reads, and does not come
   assert.deepEqual([later.cars.length, later.culprits.length, later.tips.some((t) => t.sha === rows.cars[0]!.tip.sha)], [0, 1, true], "the commit it went out for is still read");
   assert.equal(await count(w, `SELECT COUNT(*) AS n FROM train_entries WHERE state ${ENTRY}`), 0);
   assert.equal(await count(w, "SELECT COUNT(*) AS n FROM merge_ejections e JOIN merge_batches b ON b.id = e.batch_id WHERE e.number = 1 AND e.head = 'sha1' AND b.train_car IS NOT NULL"), 1);
+});
+
+test("with the car read `on` the rerun for the only PR, which its read took out, is still asked once nothing live is as old as the read", async () => {
+  const w = await setup([1], "new");
+  await setCarRead(w.db, "app", "on", "test");
+  // Without the read, the time to start a rerun of so short a check is soon over.
+  await saveSettings(w.db, [{ key: REPO_SETTINGS.mergeExpected.name, repo: "app", value: JSON.stringify([{ name: "test", app: "github-actions", usualMs: MIN }]) }], "test");
+  let red = false;
+  const { gh, parts } = outside({ red: () => red });
+  const asked: Action[] = [], { perform } = parts.act;
+  parts.act = { perform: (actions, ...rest) => { asked.push(...actions); return perform(actions, ...rest); } };
+  await passes(w, parts, gh, 4);
+  const rows = (await load(w.db, "app", gh.now))!;
+  const sha = rows.cars[0]!.tip.sha;
+  red = true;
+  gh.now += 10 * MIN;
+  const failures = [{ id: "F1", check: "test", test: "t1" }], key = jobKey({ kind: "car read", input: { sha } });
+  const input = { sha, asked: { call: 1, members: [1], related: [], commits: [sha], failures, nonPublic: false } };
+  assert.ok(await store.intents(w.db, rows, [{ do: "job", why: "", job: { key, requestedAt: gh.now, kind: "car read", input, result: null } }], gh.now));
+  const cause = { failures: ["F1"], cause: "car_pr" as const, prs: [1], commits: [], why: "it", evidence: [], confidence: 0.9, step: null, stepConfidence: 0.9, missing: "" };
+  assert.ok(await store.results(w.db, (await load(w.db, "app", gh.now))!, [{ is: "job", key, result: { call: 1, at: gh.now, failures, answer: { causes: [cause] } } }], gh.now));
+  await passes(w, parts, gh, 3);
+  assert.equal(await count(w, "SELECT COUNT(*) AS n FROM train_entries WHERE state = 'out' AND out_reason = 'culprit'"), 1);
+  assert.equal(await count(w, `SELECT COUNT(*) AS n FROM train_entries WHERE state ${ENTRY}`), 0);
+  assert.ok(asked.some((act) => act.do === "rerun" && act.sha === sha));
+  assert.ok(!asked.some((act) => act.do === "delete branch" && act.sha === sha), "the branch is kept for the rerun");
 });
 
 for (const back of ["old", "shadow"] as const) test(`the switch: the new train starts once the old one's cars ended, and the way back to ${back} ends the new cars and leaves the approvals`, async () => {

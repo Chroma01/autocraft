@@ -247,7 +247,6 @@ export async function setLineLook(db: Db, repo: string, mode: "off" | "watch", b
   await wakeMergeLane(db, repo, iso(Date.now()));
 }
 export async function setCarRead(db: Db, repo: string, mode: "off" | "watch" | "on", by: string): Promise<void> {
-  if (mode === "on") throw new Error("the merge train cannot act on what the car read says yet: use watch, which stores and logs its answers");
   const was = await carReadOf(db, repo);
   await saveSettings(db, [{ key: REPO_SETTINGS.mergeCarRead.name, repo, value: mode === "off" ? null : mode }], by, { action: "merge-car-read", target: repo, details: { was, mode } });
   await wakeMergeLane(db, repo, iso(Date.now()));
