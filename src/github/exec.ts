@@ -88,17 +88,18 @@ const spawned = (cmd: string, args: string[], opts: ExecOpts, env: NodeJS.Proces
   };
   const done = (): void => { for (const t of timers) clearTimeout(t); underWay.delete(command); };
   /** Whether this part of the output is kept. The first that is too much ends the process. */
-  const fits = (d: Buffer): boolean => {
+  const fits = (d: string): boolean => {
     if (size > maxOut) return false;
-    size += d.length;
+    size += Buffer.byteLength(d);
     if (size <= maxOut) return true;
     stdout = stderr = "";
     endIn(0);
     return false;
   };
   endIn(opts.timeoutMs ?? EXEC_TIMEOUT_MS);
-  p.stdout.on("data", (d: Buffer) => { if (fits(d)) stdout += d; });
-  p.stderr.on("data", (d: Buffer) => { if (fits(d)) stderr += d; });
+  // Decoded over the whole stream: a character may lie across two chunks.
+  p.stdout.setEncoding("utf8").on("data", (d: string) => { if (fits(d)) stdout += d; });
+  p.stderr.setEncoding("utf8").on("data", (d: string) => { if (fits(d)) stderr += d; });
   p.on("error", (e) => { done(); reject(p.pid === undefined ? markUnsent(e) : e); });
   p.on("close", (code, signal) => { done(); resolve(result(code, signal)); });
   p.stdin.on("error", () => {});
