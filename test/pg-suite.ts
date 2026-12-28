@@ -120,16 +120,31 @@ async function redirect(target: string): Promise<string> {
 }
 
 /**
- * How long the drop may take before the process gives up on it and fails. Each DROP DATABASE waits for a checkpoint, which a
- * server busy with the other files' databases can take seconds to finish; the limit stays well below the file timeout of
- * scripts/test.ts (10 minutes), so a slow drop fails the file with its own message rather than as a hung file.
+ * The most the drop may take before the process gives up on it and fails. Each DROP DATABASE waits for a checkpoint, which a
+ * server busy with the other files' databases can take seconds to finish. scripts/test.ts kills the whole file process, the drop
+ * included, once the file has run its timeout (default 10 minutes; it passes it as AUTOCRAFT_TEST_FILE_TIMEOUT, in minutes, 0
+ * for none), so the drop gets DROP_TIMEOUT_MS at most, and less when the file's tests used up part of the timeout: it ends
+ * DROP_MARGIN_MS before the kill, so a slow drop fails the file with its own message rather than as a hung file.
  */
 const DROP_TIMEOUT_MS = 5 * 60_000;
+/** How long before the file timeout the drop is given up, for its message to be written first. */
+const DROP_MARGIN_MS = 10_000;
+/** The least a drop gets, however little of the file timeout is left. */
+const DROP_MIN_MS = 5_000;
+
+/** The time the drop may take: DROP_TIMEOUT_MS, or what is left of the file timeout (less the margin) when that is less. */
+function dropBudgetMs(): number {
+  const min = Number(process.env.AUTOCRAFT_TEST_FILE_TIMEOUT);
+  if (!(min > 0)) return DROP_TIMEOUT_MS;
+  // The file timeout counts from when scripts/test.ts first saw this process, a little after it started.
+  const left = min * 60_000 - process.uptime() * 1000 - DROP_MARGIN_MS;
+  return Math.min(DROP_TIMEOUT_MS, Math.max(DROP_MIN_MS, Math.floor(left)));
+}
 
 /**
  * Drops the run's databases from the owning process's 'exit' handler, in a child process it waits for. The child gets
  * neither the suite preload nor the run, so it opens nothing of its own; its stdout is not inherited, since a test file's
- * stdout carries node:test's reports to the runner. A drop that fails or does not finish within DROP_TIMEOUT_MS fails the
+ * stdout carries node:test's reports to the runner. A drop that fails or does not finish within dropBudgetMs() fails the
  * process, with how long it ran and the child's stderr: the databases would fill the server's tmpfs.
  */
 function dropRunOnExit(): void {
@@ -139,13 +154,14 @@ function dropRunOnExit(): void {
   const options = (env.NODE_OPTIONS ?? "").split(/\s+/).filter((o) => o && o !== preload).join(" ");
   if (options) env.NODE_OPTIONS = options;
   else delete env.NODE_OPTIONS;
+  const budget = dropBudgetMs();
   const start = performance.now();
   const r = spawnSync(process.execPath, ["--no-warnings", join(import.meta.dirname, "pg-drop-run.ts"), run!], {
-    env, stdio: ["ignore", "ignore", "pipe"], encoding: "utf8", timeout: DROP_TIMEOUT_MS,
+    env, stdio: ["ignore", "ignore", "pipe"], encoding: "utf8", timeout: budget,
   });
   if (r.status === 0) return;
   const why = r.error ? r.error.message : r.signal ? `killed by ${r.signal}` : `exit code ${r.status}`;
-  const took = `${((performance.now() - start) / 1000).toFixed(1)} s, at most ${DROP_TIMEOUT_MS / 1000} s`;
+  const took = `${((performance.now() - start) / 1000).toFixed(1)} s, at most ${(budget / 1000).toFixed(0)} s`;
   process.stderr.write(`test/pg-suite.ts: dropping the databases of run ${run} failed (${why}, after ${took})${r.stderr ? `:\n${r.stderr}` : ""}\n`);
   process.exitCode = 1;
 }

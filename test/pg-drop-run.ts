@@ -7,7 +7,8 @@
 // test's event loop emptied for a moment. The run's sessions are ended first, all at once. Then the databases are dropped through
 // DROPS clients at once: each DROP DATABASE waits for a checkpoint that the server forces, and drops sent together wait for the
 // same one, where drops one after another each wait for their own (on a busy server, seconds each). A drop that fails is written
-// to stderr and the others still go; the exit code is non-zero if any failed.
+// to stderr and the others still go. A client that cannot connect, or loses its connection, stops and the others take its
+// databases. The exit code is non-zero if a drop failed or a database was left that no client was left to drop.
 import pg from "pg";
 
 /** Databases dropped at once. */
@@ -19,8 +20,15 @@ if (!server) throw new Error("pg-drop-run: AUTOCRAFT_TEST_PG_URL is not set");
 if (!/^[a-z0-9]+$/.test(run)) throw new Error(`pg-drop-run: not a run id: ${JSON.stringify(run)}`);
 
 const prefix = `t_${run}_`;
+/** Clients whose connection was lost: pg emits 'error' on them, and they cannot run another query. */
+const lost = new Set<pg.Client>();
 const client = async (): Promise<pg.Client> => {
   const c = new pg.Client({ connectionString: server, application_name: "autocraft-test-suite" });
+  // Without a listener the 'error' of a lost connection would end this process and cut off the other clients' drops.
+  c.on("error", (e) => {
+    lost.add(c);
+    process.stderr.write(`pg-drop-run: connection lost: ${e.message}\n`);
+  });
   await c.connect();
   return c;
 };
@@ -42,9 +50,8 @@ await Promise.all(Array.from({ length: Math.min(DROPS, left.length) }, async () 
   try {
     d = await client();
   } catch (e) {
-    // The other clients take this one's share.
+    // The other clients take this one's share; what is left in `left` at the end fails the run.
     process.stderr.write(`pg-drop-run: cannot connect to drop databases: ${(e as Error).message}\n`);
-    failed = true;
     return;
   }
   try {
@@ -53,6 +60,11 @@ await Promise.all(Array.from({ length: Math.min(DROPS, left.length) }, async () 
         await d.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
         dropped++;
       } catch (e) {
+        if (lost.has(d)) {
+          // The connection died under this drop: it may not have run, so another client takes the name, and this one stops.
+          left.unshift(name);
+          return;
+        }
         failed = true;
         process.stderr.write(`pg-drop-run: DROP DATABASE ${name} failed: ${(e as Error).message}\n`);
       }
