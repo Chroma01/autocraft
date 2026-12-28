@@ -5,6 +5,7 @@
 import { resolutionReviewValue, SAMPLE_RESOLUTION_REVIEW } from "../src/prompts/tasks.ts";
 import { disputeProblems, pinDisputes } from "../src/train/pins.ts";
 import type { RepinTarget } from "../src/data/merge/index.ts";
+import { planRepin } from "../src/merge/train/repin.ts";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1071,6 +1072,11 @@ test("a pin both sides moved is settled from the dependency's history: the sessi
     const wrongOff = async (pin: string) => (await disputeProblems(git, up, await headAt(pin), offBranch)).length > 0;
     assert.deepEqual([await wrongOff(second), await wrongOff(unmerged)], [false, false], "a side's own pin stands");
     assert.deepEqual([await wrongOff(first), await wrongOff(both), await wrongOff(tip)], [true, true, true]);
+
+    // The train takes the settled third commit of a resolved member whose own pin is off the branch, and refuses a pin that is not settled.
+    const car = async (tipPin: string) => await planRepin(git, { base: main, tip: await headAt(tipPin), members: [{ number: 7, head: await headAt(unmerged) }], carSide: new Set(), resolved: new Set([7]) }, up);
+    assert.deepEqual([(await car(both)).uncovered, (await car(tip)).uncovered, (await car(unmerged)).uncovered], [[], [], []], "a third commit that holds main's pin, and the pull request's own pin");
+    assert.deepEqual([(await car(first)).uncovered, (await car(side)).uncovered, (await car("f".repeat(40))).uncovered, (await car(second)).uncovered], [[7], [7], [7], [7]], "an older commit, one off the first-parent history, one that does not exist, main's side");
 
     // The pull request pins one commit on the branch and one off it: a commit older than the first lacks the change the pull request's code needs.
     const newer = await make(lib, { a: "2", b: "1", d: "1", e: "1" }, [tip]);
