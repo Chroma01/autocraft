@@ -156,13 +156,14 @@ export async function mergedSeed(db: Db, task: Task, deps: Omit<CiFixDeps, "sess
   const s = { ...side, defaultHead: at };
   const m = await mergeDefault(s);
   let tree = m.state === "clean" ? m.tree : null;
-  // A head whose conflict AutoCraft resolved on its own side was tested in the batch merged with that resolution.
+  // A head whose conflict AutoCraft resolved on its own side was tested in the batch merged with that resolution. The resolution may
+  // stand on a car, whose other pull requests have not landed: only what it changes on that base is taken.
   if (m.state === "conflict") {
     const r0 = await resolutionAt(db, task.item, head);
     const resolved = r0?.commit;
     const remote = r0?.remote ? splitSlug(r0.remote) : null;
     if (resolved && ((await s.git.git(["cat-file", "-e", `${resolved}^{commit}`])).code === 0 || (remote?.owner && await s.git.fetchCommit(remote.owner, remote.name, resolved)))) {
-      const r = await s.git.mergeTreeOf(resolved, at);
+      const r = await s.git.mergeTreeOf(resolved, at, r0.base);
       if (r.clean) tree = r.tree;
     }
   }

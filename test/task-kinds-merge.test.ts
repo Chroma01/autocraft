@@ -15,7 +15,7 @@ import type { ResolutionReviewInput } from "../src/prompts/tasks.ts";
 import type { SessionDeps, TurnRequest } from "../src/task/session.ts";
 import { commitDiff, type Seed, type WorkspaceDeps } from "../src/task/workspace.ts";
 import { resolvedRef, runConflict } from "../src/task/kinds/conflict.ts";
-import { runCiFix } from "../src/task/kinds/ci-fix.ts";
+import { mergedSeed, runCiFix } from "../src/task/kinds/ci-fix.ts";
 import type { TreeReader } from "../src/task/protected.ts";
 import { cutDetail, defaultHeadOf, LINT_DETAIL_MAX, reportEnd, runUpdate, updateKind, type MergeSide, type MergeSource } from "../src/task/kinds/update.ts";
 import { TAKEOVER_BEHIND_COMMITS } from "../src/task/takeover-text.ts";
@@ -34,7 +34,7 @@ import { downloadAndExtract, SourceRefused, sourceFailure, TarError } from "../s
 import { taskStep } from "../src/runner/core-steps.ts";
 import { JobScope } from "../src/runner/job-scope.ts";
 import { ParkedError, parkJob, withParking } from "../src/runner/park.ts";
-import { carFixesAt, loadLanding, resolutionAt } from "../src/data/landing/index.ts";
+import { addResolution, carFixesAt, loadLanding, resolutionAt } from "../src/data/landing/index.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { testDatabase } from "./test-db.ts";
@@ -917,6 +917,29 @@ test("a conflict resolved for a batch passes the same gate and goes to AutoCraft
     const ruleset = async () => ({ ok: false as const, denied: true as const, detail: "GitHub refused the push of autocraft/resolved-7" });
     const ownRefused = await runConflict(db, forBatch(r.conflicting), run, { session, gate: gateSeams(checked, pushed, r.git), resolutionPush: ruleset, identity: async () => who, source: async () => r.side(r.conflicting) });
     assert.ok(ownRefused.end === "outcome" && ownRefused.outcome === "failed" && !ownRefused.cannot && !ownRefused.own);
+  } finally {
+    await t.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a repair of a pull request whose conflict was resolved on a car starts without the car's other pull requests", async () => {
+  const root = mkdtempSync(join(tmpdir(), "merge-kinds-"));
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  try {
+    const r = await repo(root);
+    const commit = async (from: string, files: Record<string, string>, parents: string[]): Promise<string> => {
+      const list = Object.entries(files).map(([path, content]) => ({ path, mode: "100644", content }));
+      return await r.git.commitMerge(await r.git.withFiles(`${from}^{tree}`, list, join(root, `index-${Math.random()}`)), parents, "c\n", who);
+    };
+    const car = await commit(r.main, { "other.txt": "from another pull request\n" }, [r.main]);
+    const resolved = await commit(car, { "a.txt": "uno\ntwo\nthree\n", "b.txt": "y\n" }, [r.conflicting, car]);
+    await addResolution(db, { ...item, head: r.conflicting }, { commit: resolved, base: car, taskId: null, at: run.claimedAt });
+    const seed = await mergedSeed(db, { ...task("ci-fix", r.conflicting), trigger: { failingChecks: ["test"], ciAt: r.main } }, { source: async () => r.side(r.conflicting), identity: async () => who });
+    assert.ok(seed);
+    assert.deepEqual((await r.git.must(["ls-tree", "--name-only", seed.commit])).trim().split("\n"), ["a.txt", "b.txt"], "nothing of the other pull request");
+    assert.equal(await r.git.must(["cat-file", "blob", `${seed.commit}:a.txt`]), "uno\ntwo\nthree\n", "the conflict is resolved");
   } finally {
     await t.close();
     rmSync(root, { recursive: true, force: true });
