@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { By, Facts, ItemEvent, ItemRow, Part, Question } from "../src/item/contract.ts";
 import { applyIntent } from "../src/item/reduce.ts";
-import { partsOf } from "../src/repair/step.ts";
+import { partsOf, waitsFor } from "../src/repair/step.ts";
 import { addInbox, ensureItemRow, removeInboxEvents, writeItemRow } from "../src/data/item/index.ts";
 import { batchRowOf } from "../src/data/repair/index.ts";
 import { testDatabase } from "./test-db.ts";
@@ -99,4 +99,16 @@ test("a member retargeted off the default branch without a new commit leaves its
   const retarget = (base: string): ItemEvent => ({ kind: "base-changed", item, at: PROCESSED, key: `b:${base}`, base });
   assert.equal(applyIntent(member(row()), retarget("release"), { facts }).row.repair ?? null, null);
   assert.equal(applyIntent(member(row()), retarget("main"), { facts }).row.repair?.kind, "member");
+});
+
+test("a pull request that waits for another that has not landed stays out of a batch, whichever way its text or head says it", () => {
+  const link = (state: "open" | "merged" | "closed" | "unknown", source: "body" | "manifest" | "after", hold?: true) =>
+    ({ item: { repo: "org/other", number: 12 }, source, state, pin: null, head: null, atHead: false, repinRan: false, ...(hold ? { hold } : {}) });
+  const facts = (...waitsOn: ReturnType<typeof link>[]) => ({ kind: "pr", item, links: { waitsOn } }) as unknown as Facts;
+  assert.match(waitsFor(facts(link("open", "body", true)))!, /org\/other#12/, "a line of its own: Depends on");
+  assert.match(waitsFor(facts(link("open", "body")))!, /org\/other#12/, "a sentence that says it needs one");
+  assert.ok(waitsFor(facts(link("closed", "manifest"))), "a pin its head has on one");
+  assert.equal(waitsFor(facts(link("merged", "body"))), null, "one that landed");
+  assert.equal(waitsFor(facts(link("unknown", "body"))), null);
+  assert.equal(waitsFor(facts()), null);
 });

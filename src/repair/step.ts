@@ -190,10 +190,14 @@ function offDefault(f: Facts | undefined): string | null {
   return f?.kind === "pr" && f.github.base && f.github.defaultBranch && f.github.base !== f.github.defaultBranch ? `it targets ${f.github.base}, not the default branch ${f.github.defaultBranch}` : null;
 }
 
-/** Why a pull request that waits for another (`Depends on #9`, `after #9`) that has not landed stays out of a batch, or null: its merge would come first. */
-function waitsFor(f: Facts | undefined): string | null {
+/**
+ * Why a pull request that waits for another that has not landed stays out of a batch, or null: its merge would come first. Every link
+ * counts that holds the ordinary merge back (holdNext, linkNext): `Depends on #9` lines, `after #9`, a sentence that says it needs
+ * another tracked repo's pull request, and a pin its head has on one.
+ */
+export function waitsFor(f: Facts | undefined): string | null {
   if (f?.kind !== "pr") return null;
-  const repo = f.item.repo, open = (f.links?.waitsOn ?? []).filter((l) => l.hold && (l.state === "open" || l.state === "closed"));
+  const repo = f.item.repo, open = (f.links?.waitsOn ?? []).filter((l) => l.state === "open" || l.state === "closed");
   return open.length ? `it waits for ${open.map((l) => (l.item.repo === repo ? `#${l.item.number}` : itemId(l.item))).join(", ")}` : null;
 }
 
