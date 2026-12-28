@@ -4,8 +4,14 @@
 //
 // test/pg-suite.ts runs it with spawnSync from the 'exit' handler of the process that owns the run. It is a process of its own
 // because an 'exit' handler cannot wait for a query, and dropping on 'beforeExit' instead removed the databases whenever a
-// test's event loop emptied for a moment. Errors go to stderr with a non-zero exit.
+// test's event loop emptied for a moment. The run's sessions are ended first, all at once. Then the databases are dropped through
+// DROPS clients at once: each DROP DATABASE waits for a checkpoint that the server forces, and drops sent together wait for the
+// same one, where drops one after another each wait for their own (on a busy server, seconds each). A drop that fails is written
+// to stderr and the others still go; the exit code is non-zero if any failed.
 import pg from "pg";
+
+/** Databases dropped at once. */
+const DROPS = 4;
 
 const server = process.env.AUTOCRAFT_TEST_PG_URL;
 const run = process.argv[2] ?? "";
@@ -13,13 +19,50 @@ if (!server) throw new Error("pg-drop-run: AUTOCRAFT_TEST_PG_URL is not set");
 if (!/^[a-z0-9]+$/.test(run)) throw new Error(`pg-drop-run: not a run id: ${JSON.stringify(run)}`);
 
 const prefix = `t_${run}_`;
-const c = new pg.Client({ connectionString: server, application_name: "autocraft-test-suite" });
-await c.connect();
+const client = async (): Promise<pg.Client> => {
+  const c = new pg.Client({ connectionString: server, application_name: "autocraft-test-suite" });
+  await c.connect();
+  return c;
+};
+
+const c = await client();
+let names: string[];
 try {
   // All at once: DROP DATABASE ... FORCE waits 100 ms for the connections of each database in turn.
   await c.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE starts_with(datname, $1)", [prefix]);
-  const rows = (await c.query("SELECT datname FROM pg_database WHERE starts_with(datname, $1)", [prefix])).rows as { datname: string }[];
-  for (const r of rows) await c.query(`DROP DATABASE IF EXISTS ${r.datname} WITH (FORCE)`);
+  names = ((await c.query("SELECT datname FROM pg_database WHERE starts_with(datname, $1)", [prefix])).rows as { datname: string }[]).map((r) => r.datname);
 } finally {
   await c.end();
+}
+
+let dropped = 0, failed = false;
+const left = [...names];
+await Promise.all(Array.from({ length: Math.min(DROPS, left.length) }, async () => {
+  let d: pg.Client;
+  try {
+    d = await client();
+  } catch (e) {
+    // The other clients take this one's share.
+    process.stderr.write(`pg-drop-run: cannot connect to drop databases: ${(e as Error).message}\n`);
+    failed = true;
+    return;
+  }
+  try {
+    for (let name = left.shift(); name !== undefined; name = left.shift()) {
+      try {
+        await d.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
+        dropped++;
+      } catch (e) {
+        failed = true;
+        process.stderr.write(`pg-drop-run: DROP DATABASE ${name} failed: ${(e as Error).message}\n`);
+      }
+    }
+  } finally {
+    await d.end().catch(() => undefined);
+  }
+}));
+if (left.length) process.stderr.write(`pg-drop-run: no connection was left to drop ${left.join(", ")}\n`);
+if (failed || left.length) {
+  process.stderr.write(`pg-drop-run: ${dropped} of the ${names.length} databases of run ${run} dropped\n`);
+  process.exitCode = 1;
 }

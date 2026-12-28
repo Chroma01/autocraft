@@ -119,14 +119,18 @@ async function redirect(target: string): Promise<string> {
   return url;
 }
 
-/** How long the drop may take before the process gives up on it and fails. */
-const DROP_TIMEOUT_MS = 60_000;
+/**
+ * How long the drop may take before the process gives up on it and fails. Each DROP DATABASE waits for a checkpoint, which a
+ * server busy with the other files' databases can take seconds to finish; the limit stays well below the file timeout of
+ * scripts/test.ts (10 minutes), so a slow drop fails the file with its own message rather than as a hung file.
+ */
+const DROP_TIMEOUT_MS = 5 * 60_000;
 
 /**
  * Drops the run's databases from the owning process's 'exit' handler, in a child process it waits for. The child gets
  * neither the suite preload nor the run, so it opens nothing of its own; its stdout is not inherited, since a test file's
- * stdout carries node:test's reports to the runner. A drop that fails fails the process: the databases would fill the
- * server's tmpfs.
+ * stdout carries node:test's reports to the runner. A drop that fails or does not finish within DROP_TIMEOUT_MS fails the
+ * process, with how long it ran and the child's stderr: the databases would fill the server's tmpfs.
  */
 function dropRunOnExit(): void {
   const preload = `--import=${join(import.meta.dirname, "suite-preload.ts")}`;
@@ -135,12 +139,14 @@ function dropRunOnExit(): void {
   const options = (env.NODE_OPTIONS ?? "").split(/\s+/).filter((o) => o && o !== preload).join(" ");
   if (options) env.NODE_OPTIONS = options;
   else delete env.NODE_OPTIONS;
+  const start = performance.now();
   const r = spawnSync(process.execPath, ["--no-warnings", join(import.meta.dirname, "pg-drop-run.ts"), run!], {
     env, stdio: ["ignore", "ignore", "pipe"], encoding: "utf8", timeout: DROP_TIMEOUT_MS,
   });
   if (r.status === 0) return;
   const why = r.error ? r.error.message : r.signal ? `killed by ${r.signal}` : `exit code ${r.status}`;
-  process.stderr.write(`test/pg-suite.ts: dropping the databases of run ${run} failed (${why})${r.stderr ? `:\n${r.stderr}` : ""}\n`);
+  const took = `${((performance.now() - start) / 1000).toFixed(1)} s, at most ${DROP_TIMEOUT_MS / 1000} s`;
+  process.stderr.write(`test/pg-suite.ts: dropping the databases of run ${run} failed (${why}, after ${took})${r.stderr ? `:\n${r.stderr}` : ""}\n`);
   process.exitCode = 1;
 }
 
