@@ -152,7 +152,7 @@ test("a source a few KiB over its limit never reads as equal to it", () => {
   assert.ok(Number(size) > Number(max), text);
   // Read back out of a failed workspace's error, the size is still over the limit.
   const parsed = parseSourceTooLargeText(`workspace 3 is failed: Seeding failed: ${text}`);
-  assert.ok(parsed !== null && parsed.bytes > limit && parsed.setting === "source_max_mib", JSON.stringify(parsed));
+  assert.ok(parsed !== null && parsed.bytes > limit, JSON.stringify(parsed));
   assert.equal(parseSourceTooLargeText("workspace 3 is failed: The workspace pod stopped (OOMKilled)"), null);
 });
 

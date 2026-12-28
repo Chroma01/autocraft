@@ -42,17 +42,17 @@ export const sourceTooLargeText = (repo: string, sha: string, bytes: number, lim
 export const isSourceTooLargeText = (text: string): boolean => /, over the [\d.]+ MiB source size limit \(setting source_max_mib/.test(text);
 
 /**
- * The refused size and the setting read back out of a source size refusal (sourceTooLargeText), wherever it sits in a longer
- * error (a failed workspace's "Seeding failed: …"). The size is the text's figure, rounded up to 0.1 MiB, so it never reads as at
- * or under the limit it was refused against. The setting is null when the text was cut before its end; null when it holds no
- * refusal.
+ * The refused size read back out of a source size refusal (sourceTooLargeText), wherever it sits in a longer error (a failed
+ * workspace's "Seeding failed: …"). The size is the text's figure, rounded up to 0.1 MiB, so it never reads as at or under the
+ * limit it was refused against; null when the text holds no refusal. The setting is not read: a caller compares the size with the
+ * current limit (sourceLimit), which is what raising the setting changes.
  */
-export function parseSourceTooLargeText(text: string): { bytes: number; setting: string | null } | null {
-  const m = /is ([\d.]+) MiB, over the [\d.]+ MiB source size limit \(setting (?:(source_max_mib[^)\s]*)\))?/.exec(text);
+export function parseSourceTooLargeText(text: string): { bytes: number } | null {
+  const m = /is ([\d.]+) MiB, over the [\d.]+ MiB source size limit/.exec(text);
   if (!m) return null;
   const size = Number(m[1]);
   if (!Number.isFinite(size)) return null;
-  return { bytes: Math.round(size * MIB), setting: m[2] ?? null };
+  return { bytes: Math.round(size * MIB) };
 }
 
 /** The repo's source size limit: its own `source_max_mib:<repo>`, else the instance's `source_max_mib`. */
