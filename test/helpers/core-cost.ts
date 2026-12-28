@@ -12,7 +12,7 @@ export type Way = "loaders" | "one";
 /** Tracked repo "app" with the item core on and open PRs 1..n against the default branch, each with an idle core row. */
 export async function setup(n: number, way: Way): Promise<World> {
   const w = await (await world()).repo();
-  installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }), oneQuery: way === "one" });
+  installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }), readHead: async () => ({ kind: "skip", why: "not read in this test" }), oneQuery: way === "one" });
   await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1')").run();
   for (let i = 1; i <= n; i++) await addPr(w, i, true);
   return w;
@@ -37,7 +37,7 @@ export const comments = (nums: number[], per: number, round: string): ItemEvent[
  */
 export async function settled(n: number, before?: (db: World["db"]) => Promise<void>, o: { ci?: "pending" | "failure" } = {}): Promise<World> {
   const w = await (await world()).repo();
-  installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }), oneQuery: true });
+  installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }), readHead: async () => ({ kind: "skip", why: "not read in this test" }), oneQuery: true });
   await before?.(w.db);
   for (let i = 1; i <= n; i++) {
     const head = `${i}`.padEnd(40, "a");

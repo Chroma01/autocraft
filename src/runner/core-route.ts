@@ -1,6 +1,7 @@
 // Task Runner routing for core tasks (design 3.1, "Where the model runs"), in one place: `runnerRoute` says what a queued
 // task of an item waits for (the facts), `routeTasks` binds queued tasks to logins in claim order (the claim), and
-// `giveBackCheck` says when a bound call's runner can no longer take it. Every task goes to a shared runner first. A person's
+// `giveBackCheck` says when a bound call's runner can no longer take it (or, for a run's first call, is full while another login
+// has room: `roomElsewhere`). Every task goes to a shared runner first. A person's
 // own `do`: a change to a runner whose user's settings take fix-up work unasked (not Manual only, repos and items fit), in one of
 // its slots, counting toward its Max calls at once; their question (a read-only `do`) to another user's free Interactive slot under
 // the same repo, item and Manual only rules (as the model reading and Discord calls), never for a quiet pull request; then to their
@@ -1229,6 +1230,19 @@ export async function loadPassRouter(db: Db, task: Task, own: string | null, pla
 
 // ---- a bound call whose runner went away ---------------------------------------------------------------------------------------
 
+/**
+ * giveBackCheck's `elsewhere` for a turn of `task` bound to `bound`: whether, over a routing view read at each call, a login other
+ * than `bound` would take the task now by the task's own route (runnerReasons, which binds as routeTasks does: opted-in runners on
+ * the task's tiers, then who asked for it, the approver or the starter, or a person's `do` by doRoute). False with no item row.
+ */
+export function roomElsewhere(db: Db, task: Task, bound: string): (nowMs: number) => Promise<boolean> {
+  return async (nowMs) => {
+    const [v, row] = await db.together(() => Promise.all([loadRouteView(db, nowMs), loadItemRow(db, task.item)]));
+    if (!row) return false;
+    return runnerReasons(v, { task, row }).some((r) => r.takes && lower(r.login) !== lower(bound));
+  };
+}
+
 /** How long a bound runner must stay unable to take its queued call before the call is given back. */
 export const GIVE_BACK_AFTER_MS = 2 * 60_000;
 /** The turn queue limit: an item session turn's give-back check's `holdMs` and, except for a sibling pass, which sets none, its caller's queue limit. */
@@ -1239,7 +1253,13 @@ const GIVE_BACK_CHECK_MS = 15_000;
  * For a turn queued for `login`'s runners: a check that returns why the call goes back (none of the login's runners can take
  * it: offline, not ready, quota-held, its harness login refreshing, not claiming, or without the turn's model; the readiness the
  * runner reports, also while it cools off, and not-ready for a cooled-off runner that reports ready) once that has
- * held for GIVE_BACK_AFTER_MS, else null. Busy runners keep the call on every lane: a slot frees (the own lane is never full). On
+ * held for GIVE_BACK_AFTER_MS, else null. Busy runners keep the call on every lane: a slot frees (the own lane is never full). With
+ * `elsewhere` (which finds room only for a run's first call, fresh and in a slot, whose harness session needs no runner of this
+ * login: src/task/session.ts rebindsWhenFull), a full runner (`busy` or `at-limit`) is a reason too while `elsewhere` finds another
+ * login that would take the task now (roomElsewhere; never with `restricted`, as only the starter's restricted Task Runner takes
+ * a restricted review's turn): that starts a GIVE_BACK_AFTER_MS wait, ended by a look that finds the
+ * runner with room or no other login with room, and the give-back counts toward no cool-off. That wait and the one for a runner
+ * unable to take calls are separate: time in one counts nothing toward the other. On
  * the interactive lane a runner that no longer runs one, or a user who set their Interactive slots to 0, gives it back. A
  * runner refreshing its login or holding for its reserve (quota-held) with a known end (heldUntil, from the login's claude runners
  * recent enough for workspaces that offer the turn's tier and did not decline the call; another runner's end does not count) keeps
@@ -1259,15 +1279,16 @@ const GIVE_BACK_CHECK_MS = 15_000;
  * quota-held, not claiming; not a missing model or a login refresh) toward their cool-off (noteDrops), so a runner that keeps
  * giving calls back stops being bound new ones.
  */
-export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, lane: ReturnType<typeof runLane> = "slots", holdMs = 0, restricted = false): GiveBack {
+export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, lane: ReturnType<typeof runLane> = "slots", holdMs = 0, restricted = false, elsewhere?: (nowMs: number) => Promise<boolean>): GiveBack {
   // `since`: when the runner's inability began that the GIVE_BACK_AFTER_MS wait counts from; `ended`: the end of the last hold the
   // call was kept for, until the runner takes calls again; `kept`: that end while the last check kept the call.
   // `allFull` and `last`: whether every look found the login full (a slot lane's slots all in use or at its Max calls at once), and
   // the last look's state ("ok" or why not; null before any look). The own lane uses no slots: it is never full, and reads "ok".
+  // `moves`: the last look found the login full while `elsewhere` found another login with room, so full is the reason.
   // `callId` and `roomSeen`: the watched call, and whether a look of this check or of an earlier run on it (its `room_seen_at`)
   // found the login not full.
   let since: number | null = null, checked = -Infinity, why: RunnerWhy | null = null, fault: CoolRunner[] = [], until: number | null = null, ended: number | null = null, kept: number | null = null;
-  let allFull = true, last: RunnerWhy | "ok" | null = null, callId: number | null = null, roomSeen = false, refusedToken: number | null = null;
+  let allFull = true, last: RunnerWhy | "ok" | null = null, callId: number | null = null, roomSeen = false, refusedToken: number | null = null, moves = false;
   const look = async (nowMs: number) => {
     checked = nowMs;
     const [snapshot, accepted, cap] = await db.together(() => Promise.all([loadRunnerSnapshot(db, nowMs), acceptedModels(db), restricted ? setting(db, RESTRICTED_CAP_KEY) : Promise.resolve(undefined)]));
@@ -1284,10 +1305,14 @@ export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, l
       await noteRoomSeen(db, callId, nowMs).then(() => { roomSeen = true; }, (e: Error) => console.error(`the room seen on remote call ${callId} is not stored: ${e.message}`));
     }
     last = st.ok || (slotsFull && lane === "own") ? "ok" : st.why;
-    why = st.ok || full(st.why) ? null : st.why;
+    const moved = moves;
+    moves = !restricted && !st.ok && (st.why === "busy" || st.why === "at-limit") && lane === "slots" && elsewhere !== undefined && await elsewhere(nowMs);
+    why = st.ok || (full(st.why) && !moves) ? null : st.why;
     fault = !st.ok && st.fault ? st.fault : [];
     until = why === "login-refresh" || why === "quota-held" ? heldUntil(snapshot, login, nowMs, { tier, accepted, workspace: true, refusedToken }) : null;
-    if (why === null) { since = null; ended = null; }
+    if (why === null || moves !== moved) since = null;
+    // A full runner takes calls again, so a hold before it is over.
+    if (why === null || moves) ended = null;
   };
   return Object.assign(async (nowMs: number, queuedMs = 0) => {
     if (nowMs - checked >= GIVE_BACK_CHECK_MS) await look(nowMs);
@@ -1303,7 +1328,7 @@ export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, l
     if (why === null) return null;
     // A runner that stopped taking calls (paused, offline) during a hold is unable from now; one still in a hold whose end passed, from that end.
     since ??= holds && ended !== null && ended < nowMs ? ended : nowMs;
-    const reason = `${login}'s Task Runner can no longer take it (${why})`;
+    const reason = moves ? `${login}'s Task Runner is full (${why}) and another Task Runner has room` : `${login}'s Task Runner can no longer take it (${why})`;
     // A call kept for a hold goes back at the limit instead of ending as a wait limit.
     if (holds && ended !== null && holdMs > 0 && queuedMs >= holdMs) return reason;
     return nowMs - since >= GIVE_BACK_AFTER_MS ? reason : null;

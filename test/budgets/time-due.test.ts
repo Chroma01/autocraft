@@ -17,7 +17,7 @@ const at = (ms: number) => new Date(Date.parse(T0) + ms).toISOString();
 test("the time-due re-check at an hourly mark costs nothing per infra wait on a layer whose check fails", async () => {
   await expectBudget("time-due pass", async (k) => {
     const w = await (await world()).repo();
-    installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
+    installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }), readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
     const health = { releasedFor: [codeVersion()], layers: { runner: { healthy: false, at: at(INFRA_RECHECK_MS) } }, releases: [] };
     await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1'), ('core_health', ?), ('core_due_at', ?)").run(JSON.stringify(health), at(INFRA_RECHECK_MS / 2));
     for (let i = 1; i <= k; i++) {

@@ -2,6 +2,8 @@
 // its author can finish.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { reviewBeforeRun, type ReviewContextDeps } from "../src/task/review/context.ts";
 import { cachedOrGit } from "../src/task/review/own-diffs.ts";
 import { reviewPrompt } from "../src/task/review/prompts.ts";
@@ -15,10 +17,13 @@ import { ensureItemRow, insertEventLine } from "../src/data/item/index.ts";
 import { loadTrips, tripStage } from "../src/data/control/index.ts";
 import { redMainBranch, redMainIntentKey } from "../src/item/red-main.ts";
 import { endRun, insertRun, insertTask, moveTask, triesAt } from "../src/data/task/index.ts";
-import { runTask, TaskStoppedError, type SessionDeps } from "../src/task/session.ts";
+import { inputDeps, runTask, TaskStoppedError, type SessionDeps } from "../src/task/session.ts";
 import { changeOf, findingsOf, reviewKind } from "../src/task/kinds/review.ts";
 import { loadOwners } from "../src/owners.ts";
 import { testDatabase } from "./test-db.ts";
+import { SCRATCH } from "./scratch.ts";
+import { entry, seedItems } from "./data/mirror-fixture.ts";
+import { applyLocal, loadItemReads, loadItems, refKey, saveItems } from "../src/data/mirror/index.ts";
 import { causeHolds, next, queuedHold, UNCOVERED_REASON } from "../src/item/next.ts";
 import { applyIntent } from "../src/item/reduce.ts";
 import { applyCommands } from "../src/commands/apply.ts";
@@ -258,9 +263,75 @@ test("a diff read GitHub's rate limit refused is a github infra failure, not an 
 test("a PR diff read whose head moved since the task started throws HeadMovedError instead of ending as unread", async () => {
   // GitHub's read at a head the PR has left, through the cached git fallback the review reads with: no git read, and the move stays marked.
   const ghMoved = async () => ({ ok: false as const, tooLarge: false, error: `head moved to ${HEAD.slice(0, 7)} since ${LATER.slice(0, 7)}`, moved: HEAD });
-  const prDiff = async () => await cachedOrGit(REPO, 7, LATER, ghMoved, async () => { throw new Error("git is not read for a moved head"); });
+  const prDiff = async () => await cachedOrGit(REPO, 7, LATER, "main", ghMoved, async () => { throw new Error("git is not read for a moved head"); });
   // No RunEnd comes back, so nothing adds to tries.unread and no `cannot` question is asked.
   await assert.rejects(reviewBeforeRun({} as Db, task(), deps({ prDiff })), (e: unknown) => e instanceof HeadMovedError && e.from === LATER && e.head === HEAD);
+});
+
+test("a review of a PR GitHub shows on another base than the mirror holds takes the live base and reads the diff again, once a run", async () => {
+  const bin = mkdtempSync(join(SCRATCH, "gh-base-")), reads = join(bin, "reads"), flaps = join(bin, "flaps"), path = process.env.PATH;
+  writeFileSync(reads, "0");
+  writeFileSync(join(bin, "gh"), `#!/bin/sh
+case "$*" in
+  *pulls/7*) n=$(($(cat ${reads}) + 1)); echo $n > ${reads}; if [ -f ${flaps} ]; then b=branch-$n; else b=main; fi; echo "${LATER} $b open ${HEAD}";;
+  *--jq*) echo "${HEAD} 1 1";;
+  *) echo "diff --git a/a.ts b/a.ts";;
+esac
+`, { mode: 0o755 });
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  loadOwners(() => ({ rows: [{ name: "demo", owner: "acme" }], home: "acme" }));
+  const review = task({ item: { repo: "demo", number: 7 } });
+  const base = async () => (await loadItems(db, [review.item], "pr")).get(refKey("demo", 7))?.base_ref;
+  const before = () => reviewKind.beforeRun!(db, review, inputDeps, { begun: false });
+  await seedItems(db, "demo", [7], { kind: "pr", base_ref: "dev", head_oid: LATER });
+  process.env.PATH = `${bin}:${path}`;
+  try {
+    assert.ok("task" in await before(), "the review runs, with no end that counts and no question");
+    assert.equal(await base(), "main");
+
+    // A base that is another one at every read ends the run after its second read, as a github failure the retry rule bounds.
+    writeFileSync(flaps, "");
+    await applyLocal(db, [{ kind: "base", repo: "demo", number: 7, baseRef: "dev", head: LATER }]);
+    const earlier = Number(readFileSync(reads, "utf8"));
+    await assert.rejects(before(), (e: unknown) => e instanceof InfraError && e.layer === "github");
+    assert.equal(Number(readFileSync(reads, "utf8")) - earlier, 2);
+  } finally {
+    process.env.PATH = path;
+    await t.close();
+  }
+});
+
+test("a sync read that started before a review found the live base, and is saved after it, does not bring the old base back", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  try {
+    const review = task({ item: { repo: "demo", number: 7 } });
+    const pull = (base: string, title: string) => entry("demo", 7, { base_ref: base, head_oid: LATER, title });
+    const stored = async () => { const i = await db.get(db.k.selectFrom("main.items").select(["base_ref", "title"]).where("repo", "=", "demo").where("number", "=", 7)); return [i!.base_ref, i!.title] as const; };
+    const readAt = async () => Date.parse((await loadItemReads(db, [review.item])).get(refKey("demo", 7))!);
+    const start = Date.now(), iso = (ms: number) => new Date(ms).toISOString();
+    await saveItems(db, [pull("dev", "first")], { readAt: iso(start - 60_000) });
+    const live = "main";
+    const prDiff = async () => {
+      const [held] = await stored();
+      return held === live ? { ok: true as const, text: "" } : { ok: false as const, tooLarge: false, error: "another base", retargeted: { from: held!, to: live } };
+    };
+    await reviewBeforeRun(db, review, deps({ prDiff }));
+    assert.deepEqual(await stored(), ["main", "first"]);
+    const at = await readAt();
+    assert.ok(at > start - 60_000 && at <= Date.now(), "the read time is that of the live read");
+
+    await saveItems(db, [pull("dev", "older")], { readAt: iso(start - 5_000) });
+    assert.deepEqual(await stored(), ["main", "first"], "the older read is dropped");
+    await saveItems(db, [pull("dev", "newer")], { readAt: iso(start + 60_000) });
+    assert.deepEqual(await stored(), ["dev", "newer"], "a later one counts");
+
+    await reviewBeforeRun(db, review, deps({ prDiff }));
+    assert.equal(await readAt(), start + 60_000, "a live read never sets the read time back");
+  } finally {
+    await t.close();
+  }
 });
 
 test("a review whose head moved is stopped with no try when its task was cancelled, and otherwise ends as a github infra failure that cancels it instead of retrying at the stale head", async () => {
@@ -440,6 +511,66 @@ test("a post-merge review of a head the pre-merge review covered reads only what
   assert.equal(unread.diff, resolved);
 });
 
+test("a post-merge review reads the reviewed head's diff against the base branch that review read, so a PR moved to another base since is reviewed whole", async () => {
+  const db = {} as Db;
+  const pm = (trigger: Task["trigger"]) => task({ scope: "post-merge", headAtStart: LATER, trigger });
+  const asked: (string | undefined)[] = [];
+  const moved = deps({ baseRef: async () => "release", prDiffAt: async (_repo, _number, _head, base) => { asked.push(base); return { ok: true, text: small }; } });
+  await reviewBeforeRun(db, pm({ reviewed: HEAD, reviewedBase: "main" }), moved);
+  await reviewBeforeRun(db, pm({ reviewed: HEAD }), moved);
+  assert.deepEqual(asked, ["main", "release"], "the review's base, else the one the mirror holds");
+  // GitHub shows the PR on another branch than the one the review read: no diff of what it read, so all of what landed is reviewed.
+  const resolved = small + fileDiff("src/merge.rs", "fn resolved() {}");
+  const retargeted = deps({ merged: async () => ({ ok: true, sha: null, text: resolved }), baseRef: async () => "release",
+    prDiffAt: async (_repo, _number, _head, base) => (base === "main" ? { ok: false, tooLarge: false, error: "the base branch is release, not main", retargeted: { from: "main", to: "release" } } : { ok: true, text: small }) });
+  assert.ok("task" in await reviewBeforeRun(db, pm({ reviewed: HEAD, reviewedBase: "main" }), retargeted), "it runs: nothing is skipped");
+  assert.equal((await reviewKind.context(db, pm({ reviewed: HEAD, reviewedBase: "main" }), retargeted)).diff, resolved);
+});
+
+test("a review records the base branch its diff was read against, a post-merge review none", async () => {
+  const db = {} as Db;
+  const run = await reviewBeforeRun(db, task({ scope: "pre-merge" }), deps({ baseRef: async () => { throw new Error("the mirror is not looked at again"); }, prDiff: async () => ({ ok: true, text: small, base: "release/1" }) }));
+  assert.ok("task" in run && run.task.trigger.diffBase === "release/1");
+  const silent = await reviewBeforeRun(db, task({ scope: "pre-merge" }), deps({}));
+  assert.ok("task" in silent && silent.task.trigger.diffBase === undefined, "a read that does not say records none");
+  const end = reviewKind.end(run.task, { outcome: "replied", summary: "ok" });
+  assert.ok(end.end === "outcome" && end.outcome === "replied" && end.result.base === "release/1", JSON.stringify(end));
+  const post = await reviewBeforeRun(db, task({ scope: "post-merge" }), deps({}));
+  assert.ok("task" in post && post.task.trigger.diffBase === undefined);
+});
+
+test("a fix's check of a reviewed file reads the review's diff against the base branch that review read, none when the PR is on another", async () => {
+  const bin = mkdtempSync(join(SCRATCH, "gh-reviewed-")), path = process.env.PATH;
+  // GitHub: PR 7 is at `HEAD` on the branch `release`, open; its diff against it is `small`.
+  writeFileSync(join(bin, "diff"), small);
+  writeFileSync(join(bin, "gh"), `#!/bin/sh
+case "$*" in
+  *pulls/7*) echo "${HEAD} release open ${LATER}";;
+  *vnd.github.diff*) cat ${bin}/diff;;
+  *--jq*) echo "${LATER} 1 1";;
+  *) exit 1;;
+esac
+`, { mode: 0o755 });
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  loadOwners(() => ({ rows: [{ name: "demo", owner: "acme" }], home: "acme" }));
+  const item = { repo: "demo", number: 7 };
+  await seedItems(db, "demo", [7], { kind: "pr", base_ref: "release", head_oid: HEAD });
+  const reviewOf = async (result: { summary: string; base?: string }) => {
+    const review = await insertTask(db, { item, kind: "review", scope: "pre-merge", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, NOW);
+    await moveTask(db, review.id, ["queued"], { state: "done", at: NOW, outcome: "replied", result });
+    return review.id;
+  };
+  process.env.PATH = `${bin}:${path}`;
+  try {
+    assert.ok((await inputDeps.reviewedDiff(db, await reviewOf({ summary: "s", base: "release" })))?.includes("src/lib.rs"), "the review read the branch the PR is on");
+    assert.equal(await inputDeps.reviewedDiff(db, await reviewOf({ summary: "s", base: "main" })), null, "the review read another branch: its diff is not this one");
+  } finally {
+    process.env.PATH = path;
+    await t.close();
+  }
+});
+
 test("a pre-merge review marks its non-blocking findings in the PR's files and posts only with findings; a fix-up check keeps only blocking ones", () => {
   const input = (t: Task): SessionInput => ({
     task: t, item: { title: "Guard empty rows", body: "", comments: [] }, diff: small, ciLogs: [], instruction: "", parts: [], ownerStatements: [], earlier: null, context: null,
@@ -479,4 +610,29 @@ test("a pre-merge review marks its non-blocking findings in the PR's files and p
   ] })), targeted);
   assert.ok(restated.end === "outcome" && restated.outcome === "replied");
   assert.deepEqual(restated.result?.findings?.map((f) => f.title), ["Name unclear"]);
+});
+
+test("a session other than a review gets the diff against the base branch GitHub shows when the mirror still holds the old one", async () => {
+  const bin = mkdtempSync(join(SCRATCH, "gh-retarget-")), path = process.env.PATH;
+  writeFileSync(join(bin, "gh"), `#!/bin/sh
+case "$*" in
+  *pulls/7*) echo "${HEAD} release open ${LATER}";;
+  *vnd.github.diff*) echo "diff --git a/src/lib.rs b/src/lib.rs";;
+  *--jq*) echo "${LATER} 1 1";;
+  *) exit 1;;
+esac
+`, { mode: 0o755 });
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  loadOwners(() => ({ rows: [{ name: "demo", owner: "acme" }], home: "acme" }));
+  await seedItems(db, "demo", [7], { kind: "pr", base_ref: "main", head_oid: HEAD });
+  process.env.PATH = `${bin}:${path}`;
+  try {
+    const r = await inputDeps.prDiff(db, task({ kind: "fix", item: { repo: "demo", number: 7 }, headAtStart: HEAD }));
+    assert.ok(r?.ok, JSON.stringify(r));
+    assert.equal((await loadItems(db, [{ repo: "demo", number: 7 }], "pr")).get(refKey("demo", 7))?.base_ref, "main", "the mirror is the sync's to correct");
+  } finally {
+    process.env.PATH = path;
+    await t.close();
+  }
 });

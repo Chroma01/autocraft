@@ -68,6 +68,9 @@ test("the pre-merge review is due after AutoCraft's change, and covers the head 
   assert.equal(at("c", [full, fix, fixChecked, pre, conflict("auto")])?.covered, true);
   assert.equal(at("c", [full, fix, fixChecked, pre, conflict("auto", "Keep both sides.")])?.covered, false);
   assert.equal(reviewFacts(row(), "b", [full, fix, fixChecked], ownEdges([], [full, fix, fixChecked]), null, true).preMerge, undefined);
+  // The base branch the newest covering review read its diff against comes with the cover.
+  const read = (id: number, base: string) => task(id, { scope: "pre-merge", headAtStart: "b", state: "done", outcome: "replied", result: { summary: "", base } });
+  assert.deepEqual(at("b", [full, fix, fixChecked, read(4, "main"), read(9, "release")]), { due: true, covered: true, base: "release" });
 });
 
 test("CI reads transient only when every failing check timed out or was cancelled, and optional checks do not count", () => {
@@ -194,7 +197,7 @@ test("loadFacts populates ci.tests from parsed head logs and keeps check:<name> 
   const w = await (await world()).repo();
   const head = "1562".padEnd(40, "a");
   try {
-    installFactsDeps({ sensitive: async () => [] });
+    installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }) });
     await w.pr(1, { head, ci: "failure" });
     await w.db.prepare("UPDATE items SET base_ref = 'main' WHERE repo = 'app' AND number = 1").run();
     await w.db.prepare("UPDATE pr_checks SET checks = ? WHERE repo = 'app' AND number = 1").run(
@@ -248,7 +251,7 @@ async function draftAfterRead(checksDraft: number, itemDraft: number, readDraft:
   const w = await (await world()).repo();
   const head = "2194".padEnd(40, "a");
   try {
-    installFactsDeps({ sensitive: async () => [] });
+    installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }) });
     await w.pr(1, { head });
     await w.db.prepare("UPDATE items SET base_ref = 'main', is_draft = ? WHERE repo = 'app' AND number = 1").run(itemDraft);
     await w.db.prepare("UPDATE pr_checks SET is_draft = ? WHERE repo = 'app' AND number = 1").run(checksDraft);

@@ -14,7 +14,7 @@ afterEach(() => { installFactsDeps({}); });
 /** PRs of `app` that wait on `kind` and `ref`, with the core on. */
 async function waiting(prs: readonly { n: number; kind: string; ref: string; detail: unknown }[]): Promise<World> {
   const w = await (await world()).repo();
-  installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
+  installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }), readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
   await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1')").run();
   for (const p of prs) {
     await w.pr(p.n, { head: `${p.n}`.padEnd(40, "a"), author: `dev${p.n}` });

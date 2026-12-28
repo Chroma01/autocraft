@@ -1338,9 +1338,10 @@ export type ReviewFacts = {
    * The pre-merge review (scope `pre-merge`): `due`, the merge of this approved, not quiet PR waits for one (the automatic rule
    * approved it, or AutoCraft pushed a change other than an update or a conflict merge after the approval); `covered`, a done one
    * read a head the current head is reached from through AutoCraft's updates, conflict merges and checked fix-ups alone, so the
-   * merge goes on and the post-merge review reads only what the merge lands beyond it (src/item/reduce.ts).
+   * merge goes on and the post-merge review reads only what the merge lands beyond it (src/item/reduce.ts). `base`: the base branch the
+   * newest such review read its diff against (TaskResult.base), when it recorded one.
    */
-  preMerge?: { due: boolean; covered: boolean };
+  preMerge?: { due: boolean; covered: boolean; base?: string };
   /**
    * AutoCraft's own fix-up on the way to the head that no fix-check has read yet: the fix task and the parts it targeted. next() checks
    * it. Also a push `do` that answered a recommendation (TaskTrigger.questionId): `doHead` is the head it pushed, and `parts` the

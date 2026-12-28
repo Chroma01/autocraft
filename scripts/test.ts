@@ -42,6 +42,8 @@ if (!Number.isInteger(concurrency) || concurrency < 1) throw new Error("--concur
 const slowest = Number(values.slowest ?? 15);
 const fileTimeoutMin = Number(values["file-timeout"] ?? process.env.AUTOCRAFT_TEST_FILE_TIMEOUT ?? 10);
 if (!(fileTimeoutMin >= 0)) throw new Error("--file-timeout needs a number of minutes (0 for none)");
+// The test files read it back: test/pg-suite.ts gives the drop of a file's databases at its exit only the time left before this.
+process.env.AUTOCRAFT_TEST_FILE_TIMEOUT = String(fileTimeoutMin);
 
 const CACHE = join(ROOT, ".test-cache");
 /** The most of the failing-tests section a failed run prints. */

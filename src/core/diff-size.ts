@@ -1,7 +1,9 @@
-// The automatic merge rule's size and churn limits on a PR's diff. Lines are compared with all whitespace removed, so a change of
+// The automatic merge rule's size and churn limits on a PR's diff: its size S to L, from the diff's added and removed lines (every
+// file's, whitespace counted), and its cap on changed lines. For the cap, lines are compared with all whitespace removed, so a change of
 // indentation or line endings counts as no change (as `git diff -w` reads it), and blank lines count for nothing. Lockfiles are
-// left out of the count: the lockfile check (lockfiles.ts) reads them.
+// left out of the cap's count: the lockfile check (lockfiles.ts) reads them.
 import { isLockfile, splitDiff, type FileDiff } from "../task/review/diff.ts";
+import { sizeOf } from "./rules.ts";
 
 /** Over this many changed lines, ignoring whitespace and line endings, the rule leaves the PR to a person. */
 export const RULE_LINE_CAP = 400;
@@ -9,6 +11,7 @@ export const RULE_LINE_CAP = 400;
 export const CHURN_MIN_LINES = 50;
 
 export const sizeReason = (lines: number, atLeast = false): string => `changes ${atLeast ? "at least " : ""}${lines.toLocaleString("en")} lines, ignoring whitespace and line endings, over the automatic rule's cap of ${RULE_LINE_CAP}`;
+export const sizeClassReason = (lines: number): string => `changes ${lines.toLocaleString("en")} lines, a size above the automatic rule's S and M`;
 export const churnReason = (paths: readonly string[]): string => {
   const named = paths.slice(0, 3).join(", "), more = paths.length - 3;
   return `rewrites the line endings or formatting of whole files (${named}${more > 0 ? ` and ${more} more` : ""})`;
@@ -99,8 +102,18 @@ export function diffSize(diff: string): { lines: number; churn: string[]; atLeas
   return atLeast ? { lines, churn, atLeast } : { lines, churn };
 }
 
-/** The rule's reasons from the diff's size: over the cap, and whole-file rewrites (checked whatever the size). */
+/**
+ * The diff's added and removed lines, every file's and whitespace counted: the PR's size (S to L, core/rules.ts sizeOf) from the
+ * diff against the merge base with the live base branch, as GitHub counts a PR's additions and deletions.
+ */
+export const diffLines = (diff: string): number => splitDiff(diff).reduce((n, f) => n + f.lines, 0);
+
+/** The rule's reasons from the diff's size: a size over the rule's S and M, over the cap, and whole-file rewrites (checked whatever the size). */
 export function sizeReasons(diff: string): string[] {
   const { lines, churn, atLeast } = diffSize(diff);
-  return [...(lines > RULE_LINE_CAP ? [sizeReason(lines, atLeast)] : []), ...(churn.length ? [churnReason(churn)] : [])];
+  const changed = diffLines(diff);
+  return [
+    ...(sizeOf(changed) === "L" ? [sizeClassReason(changed)] : []),
+    ...(lines > RULE_LINE_CAP ? [sizeReason(lines, atLeast)] : []), ...(churn.length ? [churnReason(churn)] : []),
+  ];
 }

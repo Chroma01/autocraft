@@ -64,7 +64,7 @@ afterEach(() => { for (const w of current) w.close(); current = []; installFacts
 async function setup(n: number, way: "loaders" | "one"): Promise<World> {
   const w = await (await world()).repo();
   current.push(w);
-  installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }), oneQuery: way === "one" });
+  installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }), readHead: async () => ({ kind: "skip", why: "not read in this test" }), oneQuery: way === "one" });
   const run = (sql: string, ...args: (string | number | null)[]) => w.db.prepare(sql).run(...args);
   for (let i = 1; i <= n; i++) {
     const head = `${i}`.padEnd(40, "a"), author = `dev${i}`, red = i % 5 === 0;

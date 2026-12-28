@@ -29,7 +29,7 @@ const parked = (e: unknown): string => { if (e instanceof ParkedError) return "p
 async function setup(n: number): Promise<{ w: World; task: number; login: string }> {
   const w = await (await world()).repo();
   current.push(w);
-  installFactsDeps({ sensitive: async () => [] });
+  installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }) });
   await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1')").run();
   await reportingTaskRunner(w.db, "maint", 8, "maintainer");
   await createEnv(w.db, { id: "pods", label: "Pods", kind: "kubernetes", slots: 2, settings: { workspaceSlots: 2 } }, "op");

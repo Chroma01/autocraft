@@ -60,6 +60,7 @@ const ALLOWED: Record<string, string> = {
   "build/workspace-relay.ts:boundIds": KEYED,
   "classify/run.ts:runner": TEST,
   "classify/run.ts:workspaceOf": TEST,
+  "core/sensitive-read.ts:defaults": CACHE,
   "core/sensitive-read.ts:listings": CACHE,
   "core/sensitive-read.ts:rules": CACHE,
   "dash/api/visible.ts:memo": KEYED,

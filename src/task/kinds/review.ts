@@ -615,6 +615,7 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
     summary, ...(checked && { checked }), ...(findings.length && { findings }), ...(scope === "delta" && accepted !== undefined && { accepted }), ...(conflicts.length && { conflicts }), ...(uncovered.length && { uncovered }),
     ...(breaks.length && { breaks }), ...(verifiedClear.length && { verifiedClear }), ...(TYPED_SCOPES.includes(scope) && { change: changeOf(raw.change) }),
     ...(input?.standing?.fixesOff && !ofIssue && { suggestions: true as const }),
+    ...(task.trigger.diffBase && !ofIssue && { base: task.trigger.diffBase }),
   };
   if (scope === "full" || scope === "issue") {
     const rec = recommendationOf(raw.recommendation, repo, scope);
