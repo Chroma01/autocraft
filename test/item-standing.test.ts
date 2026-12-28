@@ -87,8 +87,10 @@ test("a question that comes back reaches a person: the same kind once, any kind 
 
 test("a conflict merge that ran on an option AutoCraft took is reviewed before the merge", () => {
   const merged = { pushes: true, kind: "conflict" as const, state: "done" as const, pushedHead: "h2", createdAt: NOW, endedAt: NOW };
-  assert.equal(changedSinceApproval({ approved: MIRA }, [{ ...merged, requestedBy: { login: AUTO_RULE, at: NOW, via: "auto" } }]), true);
-  assert.equal(changedSinceApproval({ approved: MIRA }, [{ ...merged, requestedBy: MIRA }]), false);
+  const own = { login: AUTO_RULE, at: NOW, via: "auto" as const };
+  assert.equal(changedSinceApproval({ approved: MIRA }, [{ ...merged, requestedBy: own, trigger: { chose: "Keep both sides." } }]), true);
+  assert.equal(changedSinceApproval({ approved: MIRA }, [{ ...merged, requestedBy: own, trigger: { update: "k" } }]), false, "a plain update it took changes nothing");
+  assert.equal(changedSinceApproval({ approved: MIRA }, [{ ...merged, requestedBy: MIRA, trigger: { chose: "x" } }]), false);
 });
 
 test("the pass answers through the core: the part is planned, the approval and the head its person saw stay as they were, and a second pass sends nothing", async () => {
@@ -168,6 +170,7 @@ test("the pass answers through the core: the part is planned, the approval and t
       { question: question({ kind: "failed-twice", task: "do" } as Partial<Cause>, [tryAgain]), asker: rerunning, head: "h1", live: { pushing: null, readOnly: [] }, author: "lee" } as unknown as Parameters<typeof applyCommands>[3]);
     const task = [...again2.tasks, ...again2.row.requests][0];
     assert.deepEqual([task?.kind, task?.instruction?.startsWith("rename it"), task?.trigger.chose], ["do", true, "Keep both sides."], `the retry keeps the task's own instruction: ${login}`);
+    assert.doesNotMatch(again2.line, /automatic merge rule/, `the history names AutoCraft for its own answer: ${login}`);
   }
   assert.deepEqual([row.approved?.login, row.approved?.head, row.seenHead], ["mira", "h0", "h0"], "nobody saw a newer head");
   const lines = await w.rows("SELECT actor, line FROM item_events WHERE number = 1 AND kind = 'answer'") as { actor: string | null; line: string }[];

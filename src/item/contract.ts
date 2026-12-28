@@ -1474,19 +1474,22 @@ export const mergeApproved = (row: Pick<ItemRow, "kind" | "goal"> & { approved: 
 export const onMergePath = (task: Pick<Task, "kind" | "scope" | "pushes">, row: Pick<ItemRow, "kind" | "goal"> & { approved: object | null }): boolean =>
   mergeApproved(row) && (task.pushes || (task.kind === "review" && task.scope !== "post-merge"));
 
+/** A conflict merge that ran again on an option AutoCraft took for itself (src/item/standing.ts): its trigger carries the option's words. A plain update it took is not. */
+export const tookOption = (t: Pick<Task, "kind" | "requestedBy" | "trigger">): boolean => t.kind === "conflict" && t.requestedBy?.via === "auto" && t.trigger.chose !== undefined;
+
 /**
  * Whether an approved item's code changed under AutoCraft after the approval, so its merge gets the post-merge review's check
  * (before the merge: ReviewFacts.preMerge; after it, when no pre-merge review covered the merged head: src/effects/followups.ts
  * postMergeReviewDue): the automatic merge rule approved it, or a pushing task other than an `update` or a `conflict` ended with a
  * push at or after the approval. An update (a merge of the default branch) and a conflict merge change nothing of the PR's own diff:
  * the gate refuses a conflict push whose own change differs (task/contract.ts scope sentence). A conflict merge that ran again with
- * an option AutoCraft took for itself (src/item/standing.ts) may change that diff as the option says, and no person read it: it counts.
+ * an option AutoCraft took for itself (tookOption) may change that diff as the option says, and no person read it: it counts.
  */
-export function changedSinceApproval(row: Pick<ItemRow, "approved">, tasks: readonly Pick<Task, "pushes" | "kind" | "state" | "pushedHead" | "endedAt" | "createdAt" | "requestedBy">[]): boolean {
+export function changedSinceApproval(row: Pick<ItemRow, "approved">, tasks: readonly Pick<Task, "pushes" | "kind" | "state" | "pushedHead" | "endedAt" | "createdAt" | "requestedBy" | "trigger">[]): boolean {
   if (!row.approved) return false;
   if (row.approved.login === AUTO_RULE) return true;
   const since = Date.parse(row.approved.at);
-  return tasks.some((t) => t.pushes && t.kind !== "update" && (t.kind !== "conflict" || t.requestedBy?.via === "auto") && t.state === "done" && t.pushedHead !== null && Date.parse(t.endedAt ?? t.createdAt) >= since);
+  return tasks.some((t) => t.pushes && t.kind !== "update" && (t.kind !== "conflict" || tookOption(t)) && t.state === "done" && t.pushedHead !== null && Date.parse(t.endedAt ?? t.createdAt) >= since);
 }
 
 /** The person who approved the item, else the person who started it; null when only the automatic merge rule did, or nobody. */

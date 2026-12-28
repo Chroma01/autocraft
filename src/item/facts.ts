@@ -7,7 +7,7 @@ import { MERGE_LIMIT_DEFAULTS } from "../merge/day-limit.ts";
 import { isDeepStrictEqual } from "node:util";
 import type { Db } from "../db/index.ts";
 import {
-  AUTO_RULE, SENSITIVE_ASK_MS, askedByPerson, automatic, changedSinceApproval, startedByPerson, BUILD_CHECK_NAME, ciSettleBoundMs, forkApprovalKey, fruitlessRestart, isStuckRestartKey, itemId, noCheckReported, refs, runsAs, type AfterUpdate, type BuildCheck, type MergeStarted, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
+  AUTO_RULE, SENSITIVE_ASK_MS, askedByPerson, automatic, changedSinceApproval, startedByPerson, tookOption, BUILD_CHECK_NAME, ciSettleBoundMs, forkApprovalKey, fruitlessRestart, isStuckRestartKey, itemId, noCheckReported, refs, runsAs, type AfterUpdate, type BuildCheck, type MergeStarted, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
   type Ignored, type Landing, type LinkFacts, type OffDefaultPin, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type By, type RunnerFacts, type CloseRefused, type PacedEffect, type Question, type UnbuildableBase, type Wait,
 } from "./contract.ts";
 import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, isIssueReview, OUTSIDE_READ_PREFIX, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
@@ -690,7 +690,7 @@ function preMergeOf(row: ItemRow, head: string, tasks: readonly Task[], edges: r
   const checked = fixesChecked(tasks);
   const keeps = (e: OwnEdge): boolean => {
     const t = pusherOf(tasks, e);
-    return !!t && (t.kind === "update" || (t.kind === "conflict" && t.requestedBy?.via !== "auto") || (owesCheck(row, t) && checked.has(t.id)));
+    return !!t && (t.kind === "update" || (t.kind === "conflict" && !tookOption(t)) || (owesCheck(row, t) && checked.has(t.id)));
   };
   const covered = tasks.some((t) => readCode(t) && t.scope === "pre-merge" && (() => { const h = coveredHead(t); return h !== null && reachedThrough(edges, h, head, keeps); })());
   return due || covered ? { due, covered } : undefined;

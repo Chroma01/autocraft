@@ -808,7 +808,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           },
           requestedBy: by, headAtStart: o.head,
         };
-        const what = t("{kind} again with the answer of {login}", { kind: again.kind, login: by.login });
+        const what = t("{kind} again with the answer of {login}", { kind: again.kind, login: by.login === AUTO_RULE ? "AutoCraft" : by.login });
         if (spec.pushes) placePushing(spec, what);
         else {
           tasks.push(spec);
