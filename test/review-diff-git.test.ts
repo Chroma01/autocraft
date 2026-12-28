@@ -201,6 +201,39 @@ esac
   }
 });
 
+test("a head read again costs GitHub the check of its merge base only: its files and the default branch's name are kept", async () => {
+  loadOwners(() => ({ rows: [{ name: "demo", owner: "acme" }], home: "acme" }));
+  const head = "9".repeat(40), root = "8".repeat(40);
+  const bin = join(SCRATCH, `gh-reread-${process.pid}`), path = process.env.PATH;
+  mkdirSync(bin, { recursive: true });
+  const log = join(bin, "log");
+  writeFileSync(log, "");
+  writeFileSync(join(bin, "own.diff"), "diff --git a/package.json b/package.json\n--- a/package.json\n+++ b/package.json\n@@ -1 +1 @@\n-{}\n+{\"a\":1}\ndiff --git a/deploy.sh b/deploy.sh\n--- a/deploy.sh\n+++ b/deploy.sh\n@@ -1 +1 @@\n-a\n+b\n");
+  writeFileSync(join(bin, "gh"), `#!/bin/sh
+case "$*" in
+  *pulls/12*) echo "${head} main open ${root}";;
+  *contents/package.json*) echo file >> ${log}; echo '{"a":1}';;
+  *contents/.github/workflows*) ;;
+  *default_branch*) echo branch >> ${log}; echo main;;
+  *vnd.github.diff*) cat ${bin}/own.diff;;
+  *compare/main...*) echo compare >> ${log}; echo "${root} 2 4";;
+  *) exit 1;;
+esac
+`, { mode: 0o755 });
+  process.env.PATH = `${bin}:${path}`;
+  const reads = (what: string) => readFileSync(log, "utf8").split("\n").filter((l) => l === what).length;
+  try {
+    const first = await sensitiveReader()("demo", 12, head, "main");
+    assert.ok("reasons" in first, JSON.stringify(first));
+    assert.deepEqual([reads("file"), reads("branch")], [1, 1]);
+    assert.deepEqual(await sensitiveReader()("demo", 12, head, "main"), first, "the same answer");
+    assert.deepEqual([reads("file"), reads("branch")], [1, 1], "no read of the head's files or the default branch's name again");
+    assert.equal(reads("compare"), 2, "the merge base is checked at each read");
+  } finally {
+    process.env.PATH = path;
+  }
+});
+
 test("a base branch name outside the conflict merge's allowlist is read from git, and one git would refuse is not", () => {
   for (const ok of ["main", "release+ci", "feature/a_b-1.x", "v1.0"]) assert.ok(isRefBranch(ok), ok);
   for (const bad of ["", "a..b", "a b", "a:b", "-x/..", "x/.hidden", "x.lock", "a//b", "/a", "a/", "a.", "a@{b", "a~1", "a^", "a?", "a*", "a[", "a\\b", "@"]) assert.ok(!isRefBranch(bad), bad);
