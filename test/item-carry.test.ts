@@ -765,3 +765,30 @@ test("a head AutoCraft's own pushes reached from the approved one is carried wit
   const rule = { login: AUTO_RULE, at: T0, via: "auto" as const, head: BEFORE };
   assert.equal(end({ ...row, started: rule, approved: rule }, [push(BEFORE, HEAD)]), null);
 });
+
+test("a yes with a weight to dropped work nothing is recommended for runs nothing and says so, as a bare yes does", () => {
+  const outsider = updateRefusedOn(approvedBefore({ acceptedHead: BEFORE }));
+  const plain = askedFor(outsider);
+  assert.deepEqual(plain.recommendation, []);
+  for (const commands of [[{ word: "yes" }], [{ word: "yes" }, { word: "weight", weight: 8 }]] as Command[][]) {
+    const out = reply12(outsider, plain, { commands });
+    assert.match(out.reply ?? "", /a yes runs nothing here/);
+    assert.ok(out.row.droppedWork?.length, "the merge still waits for the work");
+    assert.equal(out.row.weight, outsider.weight, "the refused answer changes nothing");
+  }
+});
+
+test("a carry of several dropped works that ends without a carrying PR takes every one of them out of the requests", () => {
+  const refusal = { head: HEAD, taskId: 9, why: "push-denied" as const, detail: "the fork does not allow edits by maintainers" };
+  const dropped = ["rework it", "rename it"].map((words) => ({ by: "mira", words, why: "it was dropped before it ran", at: T0, refused: refusal }));
+  const start = approvedBefore({ requests: [], droppedWork: dropped });
+  const f = factsOf(start, null, { maintainerCanModify: false });
+  const q = askedFor(start, f);
+  const carried = reply12(start, q, { f }).row;
+  assert.equal(carried.carry?.head, HEAD, "the yes carries the PR");
+  assert.deepEqual(carried.requests.map((s) => s.kind), ["do", "do"], "both works go to the carrying PR");
+  assert.equal(carried.carry?.sent?.length, 2);
+  const ev: ItemEvent = { item: key(7), at: T0, kind: "carry-ended", key: carryEndedKey(key(7), HEAD, carried.carry!.at), head: HEAD, since: carried.carry!.at, why: "refused" };
+  const after = applyIntent(carried, ev, { facts: factsOf(carried, null, { maintainerCanModify: false }) });
+  assert.deepEqual(after.row.requests, [], "neither work is left to run at the refused head");
+});

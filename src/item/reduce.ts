@@ -866,7 +866,7 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
       if (!q || q.id !== event.questionId) return { ...it, row: row0, refused: `${event.by.login} answered a question that is not open: ${event.text}` };
       if (event.commands === null) return { ...it, row: row0, refused: `${event.by.login} answered: ${event.text} (not clear; nothing runs)`, ...(event.yes ? {} : newerMessage(q, event.by.login)) };
       // A bare yes to dropped work nothing is recommended for: it would only ask the same question again.
-      if (q.cause.kind === "decision" && q.cause.rule === "dropped-work" && !q.recommendation.length && event.commands.length && event.commands.every((c) => c.word === "yes")) {
+      if (q.cause.kind === "decision" && q.cause.rule === "dropped-work" && !q.recommendation.length && saysYes(event.commands)) {
         const nothing = `${event.by.login} answered: ${event.text} (a yes runs nothing here: push to the branch, or reply merge or hold)`;
         return { ...it, row: row0, refused: nothing, reply: `${nothing}.` };
       }
@@ -1478,7 +1478,7 @@ function carryDropped(it: Intent, f: Facts | null, q: Question | null | undefine
     : { kind: "cannot", rule: refused.why === "fork-workflows" ? "fork-workflows" : "cannot-push", detail: refused.detail, triesLeft: false };
   const why = refusal.kind === "update" ? landingWhy(refusal.landing) : refused.detail;
   row.requests = [...sent, ...row.requests.filter((r) => known.some((k) => sameSpec(k, r)))];
-  row.carry = { head: refused.head, at, why, task: { id: refused.taskId, kind: first.kind, trigger: first.trigger, requeued: true }, refusal };
+  row.carry = { head: refused.head, at, why, task: { id: refused.taskId, kind: first.kind, trigger: first.trigger, requeued: true }, sent: sent.map((s) => ({ kind: s.kind, trigger: s.trigger })), refusal };
   return told({ ...it, row, tasks: [], line: `${it.line ? `${it.line}; ` : ""}${carryLine(why)}` });
 }
 
@@ -1502,16 +1502,24 @@ function carryOut(it: Intent, task: Task, why: string, at: string, refusal: Carr
 }
 
 /**
- * A carry that ended without a carrying PR (ItemEvent `carry-ended`): the refused task put back for the carrying PR is taken out,
+ * A carry that ended without a carrying PR (ItemEvent `carry-ended`): the refused task put back for the carrying PR is taken out
+ * (with every other request a yes to dropped work put back with it, Carry.sent),
  * and its refusal is asked (`cannot`) or answered (a refused update) as it would have been without the carry, saying why it was not
  * carried.
  */
 function carryRefused(it: Intent, c: Carry, why: string): void {
   const row = it.row;
   if (c.task.requeued) {
-    const same = JSON.stringify(c.task.trigger);
-    const i = row.requests.findIndex((s) => s.kind === c.task.kind && JSON.stringify(s.trigger) === same);
-    if (i >= 0) row.requests = row.requests.filter((_, j) => j !== i);
+    // Every request the carry took over goes, not only the refused task's: each would run at the head GitHub refuses.
+    const gone = c.sent ?? [{ kind: c.task.kind, trigger: c.task.trigger }];
+    for (const g of gone) {
+      const same = JSON.stringify(g.trigger);
+      const i = row.requests.findIndex((s) => s.kind === g.kind && JSON.stringify(s.trigger) === same);
+      if (i >= 0) row.requests = row.requests.filter((_, j) => j !== i);
+    }
+    // The work asked for after another of the updates among them needs that update's merge too (the first's is updateRefused's).
+    const updates = new Set(gone.map((g) => g.trigger.update).filter((u) => u !== undefined && u !== c.task.trigger.update));
+    if (updates.size) row.requests = row.requests.filter((s) => s.trigger.afterUpdate === undefined || !updates.has(s.trigger.afterUpdate));
   }
   const refused = c.refusal.kind === "update" ? c.refusal.landing : { why: c.refusal.rule === "fork-workflows" ? "fork-workflows" as const : "push-denied" as const, detail: c.refusal.detail };
   it.dropRefusal = { head: c.head, taskId: c.task.id, why: refused.why, detail: refused.detail };

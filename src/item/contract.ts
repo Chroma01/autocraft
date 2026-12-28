@@ -825,7 +825,8 @@ export type ResolutionConflict = { main: string; commit: string | null };
  * (`why`), a person accepted that head, and work a person started or approved needs the push. AutoCraft opens a pull request
  * from its own branch in the base repository at that head, which keeps the author's commits, moves the item's work there
  * (`Carried`) and closes this one. `task`: the refused task, and whether it was put back first among the requests to run on the
- * carrying PR. `refusal`: what the refused task's end would have asked or answered without a carry (its `cannot` end, or the
+ * carrying PR. `sent`: every request a yes to dropped work put back for the carrying PR (`task` is the first of them), all of which
+ * go again when the carry ends without a carrying PR; absent when only `task` was put back. `refusal`: what the refused task's end would have asked or answered without a carry (its `cannot` end, or the
  * refused update's landing), which the reducer asks or answers when the carry ends without a carrying PR (ItemEvent
  * `carry-ended`). `off`: why it ended so; it stays at `head`, so that head is not carried again, and a new head clears it.
  * A `cannot` refusal's `onHead`: the refused ci-fix's change could not go onto the fork's own head (CannotBlock `onHead`).
@@ -835,6 +836,7 @@ export type Carry = {
   at: string;
   why: string;
   task: { id: number; kind: TaskKind; trigger: TaskTrigger; requeued: boolean };
+  sent?: { kind: TaskKind; trigger: TaskTrigger }[];
   refusal:
     | { kind: "cannot"; rule: "fork-workflows" | "cannot-push"; detail: string; triesLeft: boolean; onHead?: true }
     | { kind: "update"; landing: { why: "fork-workflows" | "push-denied"; detail: string }; model: string | null };
