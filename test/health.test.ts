@@ -27,6 +27,34 @@ test("healthz answers while the process is up; readyz follows the database", asy
   }
 });
 
+test("the core check fails when no pass over every swept item ended within the hour, though sweeps ran", async () => {
+  const { computeChecks } = await import("../src/health-checks.ts");
+  const { saveSettings, SETTINGS } = await import("../src/data/control/index.ts");
+  const { saveSweepMark } = await import("../src/data/jobs/index.ts");
+  const t = await testDatabase("", "sqlite");
+  try {
+    const db = await t.open({ app: true });
+    await saveSettings(db, [{ key: SETTINGS.coreV2.name, value: "1" }], "test");
+    const now = Date.parse("2026-12-03T12:00:00Z");
+    const ago = (min: number) => new Date(now - min * 60_000).toISOString();
+    const core = async () => (await computeChecks(db, now)).find((c) => c.id === "core")!;
+    const mark = { at: ago(5), checked: 20, corrected: [], violations: [] };
+
+    await saveSweepMark(db, { ...mark, full: { since: ago(100), at: ago(90) }, resumeAfter: { repo: "app", number: 3 } });
+    const old = await core();
+    assert.equal(old.state, "fail");
+    assert.match(old.text, /no full sweep since 10:30 UTC/);
+    assert.doesNotMatch(old.text, /no sweep since/, "the sweeps themselves are recent");
+
+    await saveSweepMark(db, { ...mark, full: { since: ago(40), at: ago(30) } });
+    assert.equal((await core()).state, "ok", "a pass ended within the hour");
+    await saveSweepMark(db, mark);
+    assert.equal((await core()).state, "ok", "a mark from before passes were recorded");
+  } finally {
+    await t.close();
+  }
+});
+
 test("the workspace-start check's since is when the current run of start-deadline failures began", async () => {
   const t = await testDatabase();
   const db = await t.open({ app: true });

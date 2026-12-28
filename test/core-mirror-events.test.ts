@@ -286,6 +286,36 @@ test("the sweep step saves where its re-runs stopped and runs its later passes; 
   }
 });
 
+test("the sweep record notes the pass over every swept item that ended: from the sweep that began it at the first item to the one that reached the last", async () => {
+  const t = await testDatabase("", "sqlite");
+  useRoundSize(1);
+  try {
+    const db = await world(t, {
+      1: { github: "OPEN", row: { state: "working", goal: "review", started: by } },
+      2: { github: "OPEN", row: { state: "working", goal: "review", started: by } },
+      3: { github: "OPEN", row: { state: "working", goal: "review", started: by } },
+    });
+    await sweepStep(db, at(10), undefined, { timeUp: async () => true });
+    const began = await loadSweepMark(db);
+    assert.ok(began?.resumeAfter, "the first sweep stopped at its slice");
+    assert.equal(began.full, undefined, "no pass ended yet");
+    assert.equal(began.passSince, at(10), "the pass began at the first item");
+
+    await sweepStep(db, at(20));
+    const ended = await loadSweepMark(db);
+    assert.equal(ended?.resumeAfter, null);
+    assert.deepEqual(ended?.full, { since: at(10), at: at(20) }, "the sweep that reached the last item ended it");
+    assert.equal(ended?.passSince, undefined);
+
+    await sweepStep(db, at(30), undefined, { timeUp: async () => true });
+    const next = await loadSweepMark(db);
+    assert.deepEqual(next?.full, { since: at(10), at: at(20) }, "the last whole pass stays until another ends");
+    assert.equal(next?.passSince, at(30));
+  } finally {
+    await t.close();
+  }
+});
+
 test("the sweep record keeps the faults an earlier part found until the part covering their item checks it again, or the item leaves the swept states", async () => {
   const t = await testDatabase("", "sqlite");
   const t2 = await testDatabase("", "sqlite");
