@@ -893,7 +893,7 @@ const MERGE_CAR_READ: ClaudePrompt = {
   id: "merge.car-read",
   stage: "Merge queue",
   runner: "claude",
-  purpose: "Says why a car of the merge train failed its CI, for all of its failures in one call: the cause (a pull request, a commit of the train itself, two changes that do not fit together, the default branch, chance) with its evidence, and the next step that gets the train going again. Its answers are stored and logged; the train does not act on them.",
+  purpose: "Says why a car of the merge train failed its CI, for all of its failures in one call: the cause (a pull request, a commit of the train itself, two changes that do not fit together, the default branch, chance) with its evidence, and the next step that gets the train going again. Its answers are stored and logged; in a repo whose car read is `on` they decide which pull requests leave the car.",
   models: ["opus"],
   effort: "medium",
   placeholders: {
@@ -945,7 +945,7 @@ Reply with ONLY one JSON object, no Markdown:
   output: `One JSON object: {"causes": [{"failures", "cause", "prs", "commits", "why", "evidence": [{"at", "shows"}], "confidence", "next_step": {"action", "pr", "instruction"}, "step_confidence", "missing"}]}.`,
   validation: `${CLAUDE_RESULT} The reply must be exactly one JSON object with a list of causes (src/merge/train/car-read-ask.ts). A cause that names a failure, a pull request or a commit that the call was not shown, that names no failure, that blames a pull request of the train and names none of its own, or that has no kind of the list or no confidence from 0 to 1, counts as unknown; no other pull request takes the place of a wrong one.`,
   limits: { perCall: 1, attempts: 2, timeoutSeconds: 600 },
-  extra: [{ label: "Run", value: "Queued by the merge train, once per car whose CI ended with failures, in a repo whose car read is on (merge car-read); the train does not wait for it; on any Task Runner that takes it; no tools" }],
+  extra: [{ label: "Run", value: "Queued by the merge train, once per car whose CI ended with failures, in a repo with the car read (merge car-read); with `on` the car waits for it for up to 15 minutes; on any Task Runner that takes it; no tools" }],
 };
 
 const MERGE_LINE_LOOK: ClaudePrompt = {

@@ -155,7 +155,7 @@ export type Train = {
   depth: number; carSize: number; expected: { name: string; app: string; usualMs: number; maySkip?: boolean; paths?: string[] }[]; strict: Answer<boolean>; dailyLimit: number | null;
   /** Whether cars are checked in the build pods too (car-check-rules.ts). `watch`: what it finds is only logged. Missing: they are not. */
   carCheck?: "watch" | "on";
-  /** Whether a model says why a red car failed (car-read.ts). Nothing here reads its answer. Missing: it is not asked. */
+  /** Whether a model says why a red car failed (car-read.ts). `on`: it decides who goes out (car-read-verdicts.ts); `watch`: its answer is only stored. Missing: it is not asked. */
   carRead?: "watch" | "on";
   /** Whether a model looks at the whole line when a car fails or landings slow down (line-look.ts). Nothing here reads its answer. Missing: it does not. */
   lineLook?: "watch";

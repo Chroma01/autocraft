@@ -9,7 +9,7 @@ import type { Reach } from "../src/train/ask.ts";
 import type { Rows } from "../src/train/io.ts";
 import { Running } from "../src/train/running.ts";
 import type { Action, Answer, Attempt, CarRead, Commit, Job, Snapshot, Verdict } from "../src/train/types.ts";
-import { parseCarRead, type CarReadAsk } from "../src/merge/train/car-read-ask.ts";
+import { parseCarRead, type CarReadAsk, type CarReadCause } from "../src/merge/train/car-read-ask.ts";
 import { world, type World } from "./world-db.ts";
 
 let current: World | null = null;
@@ -46,7 +46,7 @@ test("a cause that names what the call was not shown is unknown, and what it was
 });
 
 /** A car of two entries, whose check failed or is running. */
-function snapshot(state: "running" | "red" | "unread" | "named", carRead?: "watch"): Snapshot {
+function snapshot(state: "running" | "red" | "unread" | "named", carRead?: "watch" | "on"): Snapshot {
   const attempt: Attempt = state === "running" ? { n: 1, state, startedAt: NOW - 9 * MIN, endedAt: null, failure: null }
     : { n: 1, state: "failed", startedAt: NOW - 9 * MIN, endedAt: NOW - MIN, failure: state === "unread" ? { is: "unknown", why: "timeout" } : known({ stage: "tests", tests: ["a::t1"], complete: true }) };
   const verdict: Verdict = { sha: TIP, signature: "test\na::t1", cause: "entry", entries: [1], confidence: 0.9, reason: "it", source: "model", at: NOW };
@@ -78,9 +78,32 @@ test("a red car is read once, when its logs are, and the train does nothing else
   }
 });
 
+test("with `on` a red car waits for its read, and what the read is sure of takes the place of the verdict on the single check", () => {
+  const red = (more: Partial<Snapshot> = {}) => decide({ ...snapshot("named", "on"), ...more }, NOW).filter((act) => act.do !== "answered");
+  const [asked] = red().filter(isRead);
+  assert.deepEqual(red().map((act) => act.do), ["job", "job"], "only the questions: nobody goes out and nothing runs again");
+  const { members, related, commits, failures } = ASK;
+  const read = (minutes: number, causes?: (Pick<CarReadCause, "cause" | "prs"> & Partial<CarReadCause>)[]): Job => ({
+    ...asked!.job, requestedAt: NOW - minutes * MIN, input: { sha: TIP, asked: { call: 1, members, related, commits, failures } },
+    result: causes ? { call: 1, failures, answer: { causes: causes.map((one) => ({ failures: ["F1"], commits: [], why: "it", evidence: [], confidence: 0.9, step: null, stepConfidence: 0.9, missing: "", ...one })) } } : null,
+  });
+  const outs = (job: Job) => red({ jobs: [job] }).flatMap((act) => (act.do === "out" ? [act.entry] : []));
+  assert.deepEqual([outs(read(5)), outs(read(20))], [[], [1]]);
+  const repair = (pr: number) => ({ action: "repair_pr" as const, pr, instruction: "add the field" });
+  assert.deepEqual(outs(read(5, [{ cause: "car_pr", prs: [102] }])), [2]);
+  assert.deepEqual(outs(read(5, [{ cause: "incompatible_changes", prs: [101, 102], step: repair(102) }])), [2], "only the one that has to give way");
+  assert.deepEqual(outs(read(5, [{ cause: "train_commit", prs: [], step: repair(101) }])), []);
+  assert.deepEqual(outs(read(5, [{ cause: "random", prs: [] }])), []);
+  // When it is not sure, both have to mean the same.
+  assert.deepEqual(outs(read(5, [{ cause: "car_pr", prs: [101], confidence: 0.6 }])), [1]);
+  assert.deepEqual(outs(read(5, [{ cause: "unknown", prs: [], confidence: 0.3 }])), [1]);
+  assert.deepEqual(outs(read(5, [{ cause: "car_pr", prs: [102], confidence: 0.6 }])), []);
+  const [out] = red({ jobs: [read(5, [{ cause: "car_pr", prs: [102], step: repair(102) }])] }).filter((act) => act.do === "out");
+  assert.match(out!.why, /add the field/);
+});
+
 test("the read of a car that is gone goes on, and its answer is stored and logged", async () => {
   const w = (current = await (await world()).repo());
-  await assert.rejects(setCarRead(w.db, "app", "on", "test"), /yet/);
   assert.equal(await carReadOf(w.db, "app"), "off");
   await setCarRead(w.db, "app", "watch", "test");
   const at = Date.now(), rows = async () => (await load(w.db, "app", at))!;
