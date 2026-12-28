@@ -91,3 +91,10 @@ test("a batch's pull request whose row holds no batch is told from one whose `re
     await t.close();
   }
 });
+
+test("a member retargeted off the default branch without a new commit leaves its batch; a retarget onto it does not", () => {
+  const facts = { kind: "pr", item, github: { head: null, defaultBranch: "main" }, review: {}, links: {}, merge: {}, live: { pushing: null, readOnly: [] } } as unknown as Facts;
+  const retarget = (base: string): ItemEvent => ({ kind: "base-changed", item, at: PROCESSED, key: `b:${base}`, base });
+  assert.equal(applyIntent(member(row()), retarget("release"), { facts }).row.repair ?? null, null);
+  assert.equal(applyIntent(member(row()), retarget("main"), { facts }).row.repair?.kind, "member");
+});

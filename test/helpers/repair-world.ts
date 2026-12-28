@@ -60,6 +60,8 @@ export type Plan = {
   then?: { at: number; act: (w: RepairWorld) => Promise<void> }[];
   /** The members that conflict with the default branch itself: their conflict is resolved for the batch even when no other member is merged. */
   baseConflicts?: number[];
+  /** Deleting a batch's branch fails once with a passing GitHub trouble. */
+  dropFailsOnce?: true;
   /** GitHub refuses to close the batch's pull request, for good. */
   closeRefused?: true;
   /** Right after the first push of a batch's branch, before the batch has stored it. */
@@ -86,7 +88,7 @@ export async function repairWorld(plan: Plan, check: (w: RepairWorld, r: SimRepo
       row: async (n) => (await loadItemRow(db, at(n)))!,
       question: async (n) => (await q.get(q.k.selectFrom("main.questions").select("text").where("repo", "=", "app").where("number", "=", n).where("state", "=", "open")))?.text ?? null,
     };
-    let writes = 0, pushed = 0;
+    let writes = 0, pushed = 0, dropTried = 0;
     /** Counts a write that is done, and dies after the one the plan names. */
     const done = (): void => { if (++writes === plan.dieAfter) throw new InfraError("github", DIED); };
     const conflicts = (tip: string, n: number): boolean => [...holdsOf(state, tip)].some((id) => state.textual.has(pairKey(id, itemId(at(n)))));
@@ -128,7 +130,7 @@ export async function repairWorld(plan: Plan, check: (w: RepairWorld, r: SimRepo
         return { number: pr.number, url: "" };
       },
       closeOwn: async (_db, pr) => { if (plan.closeRefused) throw new Error("HTTP 403: Resource not accessible by integration"); if (gh.item(pr).state === "open") { await gh.close(pr, SIM_APP); done(); } },
-      dropBranch: async (_db, _repo, id) => { deleted.push(`autocraft/repair-${id}`); branches.delete(`autocraft/repair-${id}`); },
+      dropBranch: async (_db, _repo, id) => { if (plan.dropFailsOnce && !dropTried++) throw new InfraError("github", "GitHub is not answering"); deleted.push(`autocraft/repair-${id}`); branches.delete(`autocraft/repair-${id}`); },
       blame: async (_db, _repo, o) => plan.blame?.(o.members.map((m) => m.number)) ?? new Map(),
     };
     const facts = async (on: Db, items: ItemKey[], now: string) => {

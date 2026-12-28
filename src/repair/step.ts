@@ -216,20 +216,26 @@ async function build(db: Db, b: RepairBatch, seen: Seen[], prs: Awaited<ReturnTy
   if (inTip.length) {
     return await end(without(b, `${list(inTip.map((s) => s.m.number))} left it`, gone.map((s) => ({ number: s.m.number, why: s.why || "it is merged" })), seen.filter((s) => s.state === "in").map((s) => s.m.number)));
   }
-  /** Takes members out that the branch does not hold: the batch goes on without them. */
+  /**
+   * Takes members out that the branch does not hold: the batch goes on without them. When none is left, the branch goes first: the
+   * members it is deleted under are those still stored, so a retry after a failed delete finds them.
+   */
   const drop = async (outs: { m: BatchMember; why: string }[]): Promise<void> => {
     if (!outs.length) return;
-    await save({ members: b.members.filter((m) => !outs.some((o) => o.m.number === m.number)) }, outs.map((o) => gaveBack(repo, o.m, b.id, o.why, now, String(b.id))));
+    const left = b.members.filter((m) => !outs.some((o) => o.m.number === m.number));
+    if (!left.length) await dropBranch(db, b, b.members, d);
+    await save({ members: left }, outs.map((o) => gaveBack(repo, o.m, b.id, o.why, now, String(b.id))));
   };
-  await drop(gone.map((s) => ({ m: s.m, why: s.why || "it is merged" })));
-  // A job that stopped after it pushed a member's merge and before it stored it left the branch with that member's commits. While the
-  // batch holds merged members, the branch is put back at its tip, so the next push's lease on the tip holds and the pull request opens
-  // with its members only. While it holds none, the next member's push expects no branch: the branch is deleted (one that is not there
-  // counts as deleted).
-  if (gone.length && b.tip !== null && b.members.length) {
-    if (b.merged.length) await gh.push(db, { item: { repo, number: b.members[0]!.number }, id: b.id, sha: b.tip, expect: "first", moveOnly: true });
-    else await gh.dropBranch(db, repo, b.id, b.members.map(keyOfIn(repo)));
+  // A job that stopped after it pushed a member's merge and before it stored it left the branch with that member's commits. It is put
+  // right before the members are stored as gone, so a retry that finds them gone has nothing left to do here. While the batch holds merged
+  // members, the branch is put back at its tip, so the next push's lease on the tip holds and the pull request opens with its members
+  // only. While it holds none, the next member's push expects no branch: the branch is deleted (one that is not there counts as deleted).
+  const stay = b.members.filter((m) => !gone.some((s) => s.m.number === m.number));
+  if (gone.length && b.tip !== null && stay.length) {
+    if (b.merged.length) await gh.push(db, { item: { repo, number: stay[0]!.number }, id: b.id, sha: b.tip, expect: "first", moveOnly: true });
+    else await gh.dropBranch(db, repo, b.id, stay.map(keyOfIn(repo)));
   }
+  await drop(gone.map((s) => ({ m: s.m, why: s.why || "it is merged" })));
   // Work a member's `batch and fix` cancelled may still be stopping; it can push no more, but its row says so only once it ended.
   if (b.tip === null && seen.some((s) => s.state === "in" && s.row?.state === "working")) {
     await save({ nextAt: later(now, BUILD_POLL_MS) });
@@ -290,8 +296,7 @@ async function build(db: Db, b: RepairBatch, seen: Seen[], prs: Awaited<ReturnTy
     return `the conflict of #${m.number} is resolved onto ${short(tip)}`;
   }
   if (!b.members.length) {
-    // Every member left after the branch was pushed: no pull request will hold it.
-    await dropBranch(db, b, seen.map((s) => s.m), d);
+    // Every member left (the branch was deleted before the last one was stored: drop).
     await save({ state: "ended", why: "no pull request was left in it" });
     return "no pull request was left in it";
   }

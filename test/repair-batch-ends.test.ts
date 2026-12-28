@@ -144,3 +144,18 @@ test("a member merged by hand while its batch is open files the blocker the batc
     assert.ok(filed.some((e) => (JSON.parse(String(e.payload)) as { part?: number }).part === 1), `the blocker is filed: ${told(r)}`);
   });
 });
+
+test("the last member of a batch leaves after its resolved merge was pushed: its branch is deleted before the member is stored as gone, so a failed delete is tried again", async () => {
+  await repairWorld({
+    prs: 1, settle: 120, baseConflicts: [1], dropFailsOnce: true,
+    afterPush: async (w) => {
+      await w.world.github.comment(at(1), WHO, `${SIM_MENTION} hold`);
+      throw new InfraError("github", DIED);
+    },
+  }, async (w, r) => {
+    sound(r);
+    assert.deepEqual(w.deleted, ["autocraft/repair-1"], told(r));
+    assert.equal(await live(w), 0);
+    assert.equal(stateOf(r, 1), "parked", told(r));
+  });
+});

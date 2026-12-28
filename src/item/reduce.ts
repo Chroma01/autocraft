@@ -688,6 +688,8 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
     // A refusal for a draft or another base clears once the PR is marked ready or retargeted.
     case "draft-changed": case "base-changed":
       if (event.kind === "draft-changed" && !event.draft && row.kind === "pr") row.readyAt = event.at;
+      // A repair batch merges only into the default branch: a member retargeted without a new commit leaves it, and the batch's pull request stops.
+      if (event.kind === "base-changed" && row.repair?.kind === "member" && f?.kind === "pr" && f.github.defaultBranch && event.base !== f.github.defaultBranch) row.repair = null;
       clearable();
       break;
     case "head-moved": {
