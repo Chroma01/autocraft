@@ -825,6 +825,34 @@ test("an approved PR does not merge without the work a person asked for: it asks
   }
 });
 
+test("a person's dropped work AutoCraft sent again holds the merge again, in their name, when a push cancels the retry or it fails", async () => {
+  const db = await migratedDb();
+  try {
+    const by = { login: "mira", at: T0, via: "github" as const };
+    const dropped = [{ by: "mira", words: "rework the parser", why: "it failed", at: T0 }, { by: "mira", words: "rename the flag", why: "it failed", at: T0 }];
+    const question = { id: 9, item: key(1), kind: "decision", state: "open", recommendation: [], options: [], cause: { kind: "decision", head: null, taskId: null, rule: "dropped-work" } } as unknown as Question;
+    const applied = applyCommands(rowOf(1, { goal: "merge", started: by, approved: by, acceptedHead: "h1", droppedWork: dropped }),
+      dropped.map((d) => ({ word: "do" as const, instructions: d.words, form: "push" as const, chosen: true as const })), { login: AUTO_RULE, at: at(1), via: "auto" }, { question, head: "h1", live: { pushing: null, readOnly: [] } });
+    assert.ok(!applied.row.droppedWork, "the retry runs first");
+    for (const how of ["pushed", "failed"] as const) {
+      const { s, deps } = world([applied.row], next);
+      const retry = await deps.insertTask!(db, applied.tasks[0]!, at(1));
+      if (how === "pushed") {
+        s.head = "h2";
+        await reduceItem(db, { item: key(1), at: at(2), kind: "head-moved", head: "h2", own: false, pusher: "lee" }, { ...deps, droppedPushes: async () => null, reviewStartsUnder: async () => new Set(), stopTasks: async () => {} });
+        assert.equal(s.tasks.get(retry.id)!.state, "cancelled");
+      } else {
+        Object.assign(s.tasks.get(retry.id)!, { state: "running", tries: 1 });
+        s.runs.set(50, { id: 50, taskId: retry.id, try: 2, runner: { login: "mira", helper: null }, callId: null, workspaceId: null, claimedAt: at(2), endedAt: at(3), gate: [], turns: 0, cost: 0, transcript: null, end: { end: "outcome", outcome: "failed", why: "it failed" } });
+        await reduceItem(db, { item: key(1), at: at(3), kind: "run-ended", taskId: retry.id, runId: 50 }, { ...deps, retryRule: () => ({ type: "failed-twice", tries: 2, why: "it failed" }) });
+      }
+      assert.ok(s.rows.get(itemId(key(1)))!.droppedWork?.some((d) => d.by === "mira" && d.words === "rework the parser"), `${how}: also with more of AutoCraft's retries queued`);
+    }
+  } finally {
+    await db.close();
+  }
+});
+
 test("work asked after an update waits on the question the update's conflict asked, and runs once the answer's merge lands", () => {
   const by = { login: "mira", at: at(1), via: "github" as const };
   const applied = applyCommands(rowOf(5), [{ word: "update" }, { word: "do", instructions: "rework it", form: "push" }], by, { question: null, head: "h1", live: { pushing: null, readOnly: [] } });
@@ -1026,7 +1054,8 @@ test("a part a person's answer leaves out is dropped: no fix-up makes it and no 
   assert.deepEqual([four?.state, four?.droppedBy], ["dropped", "mira"]);
   assert.equal(answered.row.parts.find((p) => p.n === 5)?.state, "planned", "a part the person's words do not name is not dropped");
   // A session no person asked for drops nothing.
-  assert.equal(applyIntent(row, ended, { facts: null, task: { ...fix, requestedBy: null }, end }).row.parts.find((p) => p.n === 4)?.state, "planned");
+  for (const requestedBy of [null, { login: AUTO_RULE, at: at(1), via: "auto" as const }])
+    assert.equal(applyIntent(row, ended, { facts: null, task: { ...fix, requestedBy }, end }).row.parts.find((p) => p.n === 4)?.state, "planned");
 
   // A later fix-check that still finds part 4 missing neither plans it again nor counts it as a failure.
   const check: Task = { ...base, id: 10, kind: "review", scope: "fix-check", pushes: false, instruction: null, requestedBy: null, trigger: { fixTask: 8, parts: [4, 5] }, headAtStart: "h3" };
@@ -1309,11 +1338,37 @@ test("Try again on a failed-twice review of an issue started with review, implem
   assert.ok(n.type === "start-task" && n.task.kind === "review" && n.task.scope === "issue", `the review runs again: ${JSON.stringify(n)}`);
 });
 
+test("the core takes a standing answer only at the head and under the approval it was judged with, and leaves the question open otherwise", () => {
+  const by = { login: "mira", at: T0, via: "github" as const };
+  const approved = rowOf(1, { state: "asking", goal: "merge", started: by, approved: by, acceptedHead: "h1" });
+  const question = { id: 9, item: key(1), kind: "decision", state: "open", recommendation: [], options: [], cause: { kind: "decision", head: null, taskId: null, rule: "dropped-work" } };
+  const refused = (over: Partial<ItemRow>, head = "h1", merge: object = { approverCanWrite: true, approverWriteKnown: true }, github: object = {}) => {
+    const row = { ...approved, ...over };
+    const f = { kind: "pr", item: key(1), row, question, github: { head, state: "open", author: "lee", ...github }, live: { pushing: null, readOnly: [] }, ci: {}, review: {}, merge, tries: {} } as unknown as Facts;
+    const event: ItemEvent = { item: key(1), at: at(3), kind: "answer", by: { login: AUTO_RULE, at: at(3), via: "auto", head: "h1" }, questionId: 9, text: "", commands: [{ word: "hold" }] };
+    return applyIntent(row, event, { facts: f, fns: { applyCommands, retryRule: () => ({ type: "failed-twice" as const, tries: 2, why: "" }) } }).refused;
+  };
+  assert.equal(refused({}), null);
+  assert.ok(refused({}, "h2"), "the author pushed");
+  assert.ok(refused({}, "h1", { approverCanWrite: true }), "the stored check of the approver's access is gone");
+  assert.ok(refused({ acceptedHead: "h0" }), "the head is not accepted");
+  assert.ok(refused({ goal: null, approved: null }), "the approval was taken back");
+  assert.ok(refused({ parked: { kind: "hold", by: "mira", at: at(2) } }), "a person held it");
+  assert.ok(refused({}, "h1", undefined, { draft: true }), "the author made it a draft");
+  assert.ok(refused({}, "h1", undefined, { state: "closed" }), "it was closed");
+});
+
 test("Try again on a failed-twice do or plan task carries the instruction it reruns with, and a task with none carries a yes", () => {
   const base = { scope: "push" as const, trigger: {}, headAtStart: "fff0000" };
   const doAsk = failedTwiceAsk({ ...base, kind: "do", instruction: "rename foo to bar" }, 7);
   assert.deepEqual(doAsk.options?.[0]?.commands, doAsk.recommendation, "a do's Try again is its own command");
   assert.ok(doAsk.recommendation.some((c) => c.word === "do" && c.instructions === "rename foo to bar"));
+  const choseAsk = failedTwiceAsk({ ...base, kind: "do", instruction: "mira chose the recommended option of the open question.", trigger: { chose: "keep both sides" } }, 7);
+  assert.ok(choseAsk.options?.[0]?.commands.some((c) => c.word === "do" && c.instructions === "keep both sides" && c.chosen), "work a chosen option described is what runs again, still marked as a model's words");
+  // A task an answer ran again with the option keeps its own instruction beside the choice: its Try again runs it as it was.
+  const rerunAsk = failedTwiceAsk({ ...base, kind: "do", instruction: "rename foo to bar\n\nmira chose the recommended option of the open question.", trigger: { chose: "keep both sides", asked: "Which side?" } }, 7);
+  assert.deepEqual(rerunAsk.options?.[0]?.commands, [{ word: "answer", instructions: "keep both sides", chosen: true }], "an answer runs the task again with its instruction and the option beside it");
+  assert.ok(!rerunAsk.recommendation.some((c) => c.word === "do"), "no `do` of the option's words alone");
   const planAsk = failedTwiceAsk({ ...base, kind: "plan", instruction: "split it in two" }, 8);
   assert.deepEqual(planAsk.options?.[0]?.commands, planAsk.recommendation, "a plan's Try again is its own command");
   assert.deepEqual(failedTwiceAsk({ ...base, kind: "review", instruction: null }, 9).options?.[0]?.commands, [{ word: "yes" }]);

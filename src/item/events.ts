@@ -369,7 +369,9 @@ export function eventKeyOf(event: ItemEvent): string | null {
 /** The person or thing that caused an event, for item_events.actor. */
 export function actorOf(event: ItemEvent): string | null {
   switch (event.kind) {
-    case "command": case "answer": case "message": case "note": case "proposal": case "withdraw": return event.by.login;
+    // A standing yes (src/item/standing.ts) is AutoCraft's own act.
+    case "answer": return event.by.via === "auto" ? null : event.by.login;
+    case "command": case "message": case "note": case "proposal": case "withdraw": return event.by.login;
     case "head-moved": return event.own ? null : event.pusher;
     case "comment": return event.author;
     case "review-submitted": return event.reviewer;

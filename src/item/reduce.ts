@@ -1,7 +1,7 @@
 // The reducer (design 2.6): for one item, in one transaction, lock the row, load its facts, apply the event, call next(),
 // write the state, the event line and the effects. Idempotent. T1.3.
 import type { Db } from "../db/index.ts";
-import { AUTO_RULE, askedByPerson, automatic, itemId, JUDGING_HOLD_MS, proposalOf, sameApproval, startedByPerson, TERMINAL_STATES, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
+import { approverConfirmed, AUTO_RULE, askedByPerson, askedWork, automatic, droppedOf, itemId, JUDGING_HOLD_MS, proposalOf, sameApproval, startedByPerson, TERMINAL_STATES, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
 import { t } from "../i18n/index.ts";
 import type { Command } from "../commands/contract.ts";
 import { acceptedOnYes, carries, carriesOnYes, carryCtx, carryOffered, refusalLasts, refusedHere, type CarryCtx } from "./carry-accept.ts";
@@ -863,15 +863,20 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
     }
     case "answer": {
       const q = f?.question ?? null;
-      if (!q || q.id !== event.questionId) return { ...it, row: row0, refused: `${event.by.login} answered a question that is not open: ${event.text}` };
-      if (event.commands === null) return { ...it, row: row0, refused: `${event.by.login} answered: ${event.text} (not clear; nothing runs)`, ...(event.yes ? {} : newerMessage(q, event.by.login)) };
+      if (!q || q.id !== event.questionId) return { ...it, row: row0, refused: `${answerer(event.by)} answered a question that is not open: ${event.text}` };
+      // A standing yes holds only at the head and under the approval it was judged with, on an open pull request nobody holds or made a
+      // draft (standingAnswer): a push, a release, a hold, a close or the approver's lost access may come before it is applied.
+      if (event.by.via === "auto" && !(f?.kind === "pr" && event.by.head === f.github.head && row.acceptedHead === f.github.head && f.github.state === "open" && !f.github.draft && !row.parked && row.goal === "merge" && row.approved && row.approved.login !== AUTO_RULE && approverConfirmed(f.merge))) {
+        return { ...it, row: row0, refused: "AutoCraft did not take its recommendation: the pull request, its approval or the approver's access changed" };
+      }
+      if (event.commands === null) return { ...it, row: row0, refused: `${answerer(event.by)} answered: ${event.text} (not clear; nothing runs)`, ...(event.yes ? {} : newerMessage(q, event.by.login)) };
       // A bare yes to dropped work nothing is recommended for: it would only ask the same question again.
       if (q.cause.kind === "decision" && q.cause.rule === "dropped-work" && !q.recommendation.length && saysYes(event.commands)) {
-        const nothing = `${event.by.login} answered: ${event.text} (a yes runs nothing here: push to the branch, or reply merge or hold)`;
+        const nothing = `${answerer(event.by)} answered: ${event.text} (a yes runs nothing here: push to the branch, or reply merge or hold)`;
         return { ...it, row: row0, refused: nothing, reply: `${nothing}.` };
       }
       const applied = commandsAt(fns, row, event.commands, event.by, f, { question: q, seenHead: f?.kind === "pr" ? event.head ?? null : null, tracked: ctx.tracked, said: eventKeyOf(event), reason: event.text });
-      const out = ownReviewTaken(carryDropped(carryOnYes(commandIntent(it, applied, event.at, `${event.by.login} answered: ${applied.line}`, true), f, q, ctx.causeTask ?? f?.asker, event.commands, event.at, event.by), f, q, event.commands, event.at, event.by), f);
+      const out = ownReviewTaken(carryDropped(carryOnYes(commandIntent(it, applied, event.at, event.by.via === "auto" ? applied.line : `${event.by.login} answered: ${applied.line}`, true), f, q, ctx.causeTask ?? f?.asker, event.commands, event.at, event.by), f, q, event.commands, event.at, event.by), f);
       // A yes (or merge) on a failed-twice question of a ci-fix for a batch the PR failed alone in: batch it again, since the
       // same ci-fix at the same head would find the same nothing.
       const batch = q.kind === "failed-twice" && q.cause.kind === "failed-twice" && q.cause.task === "ci-fix" && ctx.causeTask?.id === q.cause.taskId ? ctx.causeTask.trigger.failedBatch : undefined;
@@ -879,7 +884,7 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
       // A yes on a merge refusal only a person can clear: they cleared it, so the merge is tried again.
       if (yes && q.cause.kind === "cannot" && (q.cause.rule === "human-review" || q.cause.rule === "repin-failed") && out.row.mergeRefused && !out.row.mergeRefused.canClear) out.row = { ...out.row, mergeRefused: null };
       if (batch && yes && f?.kind === "pr" && f.merge.ejected?.car === batch.id) {
-        out.release = { batch: batch.id, head: f.github.head, by: event.by.login, why: `${event.by.login} answered: ${event.text}` };
+        out.release = { batch: batch.id, head: f.github.head, by: event.by.login, why: `${answerer(event.by)} answered: ${event.text}` };
       }
       return out;
     }
@@ -1463,7 +1468,7 @@ function carryDropped(it: Intent, f: Facts | null, q: Question | null | undefine
   // Still refused there: nothing the answer queued is sent, and the merge goes on waiting for the work.
   const not = (why: string): Intent => told({
     ...it, tasks: [], cancel: [], row: { ...it.row, requests: f.row.requests, droppedWork: f.row.droppedWork ?? null },
-    line: `${by.login} answered, but the pull request was not carried: ${why}. The work was not sent, as GitHub would refuse it again, and the merge still waits for it`,
+    line: `${answerer(by)} answered, but the pull request was not carried: ${why}. The work was not sent, as GitHub would refuse it again, and the merge still waits for it`,
   });
   const row = acceptedOnYes(it.row, refused.head, c?.reviewed ?? [], by);
   if (!row) return not("no person accepted that head (approved the merge at it, or started the work at it and a full review read it)");
@@ -1794,7 +1799,7 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd | 
 function personDrops(row: ItemRow, task: Task, result: TaskResult | undefined, at: string): void {
   const asked = result?.droppedParts;
   const by = task.requestedBy;
-  if (!asked?.length || !by || task.trigger.preset !== undefined || !(task.kind === "fix" || (task.kind === "do" && task.scope === "push"))) return;
+  if (!asked?.length || !by || by.login === AUTO_RULE || task.trigger.preset !== undefined || !(task.kind === "fix" || (task.kind === "do" && task.scope === "push"))) return;
   const words = `${task.instruction ?? ""}\n${task.trigger.chose ?? ""}`;
   const named = new Set(asked.filter((n) => new RegExp(`\\b${n}\\b`).test(words)));
   if (!named.size) return;
@@ -2246,17 +2251,8 @@ function sameRow(a: ItemRow, b: ItemRow): boolean {
   return JSON.stringify(strip(a)) === JSON.stringify(strip(b));
 }
 
-/**
- * Work a person asked for in their own words (DroppedWork): a pushing task or request of theirs with instructions, or asked after
- * an update. An autorepin is a preset, not their words.
- */
-function askedWork(s: Pick<TaskSpec, "pushes" | "requestedBy" | "instruction" | "trigger">): boolean {
-  return s.pushes && s.requestedBy !== null && s.requestedBy.login !== AUTO_RULE && !s.trigger.preset && (s.instruction !== null || s.trigger.afterUpdate !== undefined);
-}
-
-function droppedOf(s: Pick<TaskSpec, "requestedBy" | "instruction" | "trigger">, why: string, at: string, refused: DroppedRefusal | null = null): DroppedWork {
-  return { by: s.requestedBy!.login, words: s.trigger.chose ?? s.instruction ?? "", why, at, ...(s.trigger.afterUpdate !== undefined ? { afterUpdate: true as const } : {}), ...(refused && { refused }) };
-}
+/** Who the history names for an answer: AutoCraft for its own (src/item/standing.ts). */
+const answerer = (by: By): string => (by.via === "auto" ? "AutoCraft" : by.login);
 
 /** The row with `drops` recorded, on an item approved for merge only (the row itself when nothing is recorded). */
 function withDropped(row: ItemRow, drops: readonly DroppedWork[]): ItemRow {
@@ -2312,7 +2308,8 @@ function dropWhyOf(event: ItemEvent | null): string {
 }
 
 const sameSpec = (a: TaskSpec, b: TaskSpec) =>
-  a.kind === b.kind && a.scope === b.scope && a.instruction === b.instruction && a.requestedBy?.login === b.requestedBy?.login && a.requestedBy?.at === b.requestedBy?.at;
+  a.kind === b.kind && a.scope === b.scope && a.instruction === b.instruction && a.requestedBy?.login === b.requestedBy?.login && a.requestedBy?.at === b.requestedBy?.at
+  && a.trigger.chose === b.trigger.chose;
 
 /**
  * A person's command or withdraw on a PR spends its automatic review (ItemRow.autoReview), taken or not: what they asked for, or
@@ -2727,7 +2724,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     if (event?.kind === "answer" && !it.refused) {
       const answered = await d.answer(db, event.questionId, event.by, event.text, event.commands ?? []);
       if (answered) { wrote = true; plan.questions.push(answered); }
-      else it = { ...blank(original), refused: `${event.by.login} answered a question that was answered already: ${event.text}` };
+      else it = { ...blank(original), refused: `${answerer(event.by)} answered a question that was answered already: ${event.text}` };
     }
     const notes: string[] = [];
     // Low-severity findings and follow-ups of the merge or the post-merge review: noted in the history line, never filed.

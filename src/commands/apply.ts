@@ -5,7 +5,7 @@ import { parsePinRef, parsePrRef, repinTarget } from "../task/kinds/repin-manife
 import { trackedDep } from "../owners.ts";
 import { commentPieces, GITHUB_COMMENT_MAX } from "../github/note.ts";
 import { scrub } from "../runner/scrub.ts";
-import { ANSWERS_KEPT, AUTO_RULE, itemId, proposalOf, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN, sameApproval, type By, type DroppedRefusal, type DroppedWork, type Facts, type Goal, type ItemKey, type ItemRow, type LiveTasks, type OffDefaultPin, type Part, type Question, type Recommendation } from "../item/contract.ts";
+import { ANSWERS_KEPT, askedWork, AUTO_RULE, droppedOf, itemId, proposalOf, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN, sameApproval, type By, type DroppedRefusal, type DroppedWork, type Facts, type Goal, type ItemKey, type ItemRow, type LiveTasks, type OffDefaultPin, type Part, type Question, type Recommendation } from "../item/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import { writtenRepo } from "../owners.ts";
 import { isIssueReview, pushesOf, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
@@ -201,7 +201,9 @@ function chosen(c: Command): Command {
 }
 
 /** The instruction of a task a chosen command runs: the person's choice, never the option's words (TaskTrigger.chose). */
-export const choiceLine = (login: string): string => `${login} chose the recommended option of the open question.`;
+export const choiceLine = (by: Pick<By, "login">, approver: string | null = null): string => (by.login === AUTO_RULE
+  ? `AutoCraft took the recommended option of its question; ${approver ?? "the approver"} approved the merge and did not read the option.`
+  : `${by.login} chose the recommended option of the open question.`);
 
 /** Task kinds whose decision or failed-twice question a person answers in their own words: the same task runs again with them. */
 export const ANSWERED_KINDS: ReadonlySet<TaskKind> = new Set<TaskKind>(["fix", "ci-fix", "conflict", "implement", "plan", "do"]);
@@ -246,7 +248,7 @@ const withLine = (given: string | null, line: string): string => (given?.trim() 
  * (facts.ts updateHeld).
  */
 function againTrigger(trigger: TaskTrigger): TaskTrigger {
-  const { said: _said, replyTo: _replyTo, questionId: _q, asked: _asked, chose: _chose, afterUpdate: _after, routeAs: _route, answers: _answers, ...kept } = trigger;
+  const { said: _said, replyTo: _replyTo, questionId: _q, asked: _asked, chose: _chose, afterUpdate: _after, routeAs: _route, answers: _answers, owed: _owed, ...kept } = trigger;
   // A resolution for a car is judged by its own faults and its tests by the file it leaves, also when the task that asked was from before those rules.
   return kept.batchResolve && kept.base !== undefined ? { ...kept, ownFaults: true, testsByFile: true } : kept;
 }
@@ -393,7 +395,8 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   // wait an earlier `after` set; a hold, backlog, weight, take or question leaves it. The reply names only the items that still
   // hold (ApplyContext.holds): one that has landed no longer held anything, so it leaves the row silently.
   const afterCmd = list.find((c): c is Extract<Command, { word: "after" }> => c.word === "after");
-  const clearsAfter = !afterCmd && !!r.after?.length && list.some((c) => CLEARS_AFTER.has(c.word) || (c.word === "do" && c.form === "push") || c.word === "answer");
+  // Only a person's work ends the wait a person set: AutoCraft's own answer (src/item/standing.ts) queues its work behind it.
+  const clearsAfter = !afterCmd && by.login !== AUTO_RULE && !!r.after?.length && list.some((c) => CLEARS_AFTER.has(c.word) || (c.word === "do" && c.form === "push") || c.word === "answer");
   if (clearsAfter) {
     const waiting = (r.after ?? []).filter((k) => (o.holds ?? []).some((h) => h.source === "after" && itemId(h.item) === itemId(k)));
     if (waiting.length) lines.push(t("No longer waits for {items}.", { items: waiting.map(itemId).join(", ") }));
@@ -406,7 +409,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   // The head a person's start, answer or `do` was written at; check 14 approves fork runs only there.
   const seen = by.login !== AUTO_RULE && r.kind === "pr" ? o.seenHead ?? o.head : null;
   if (seen && ((o.question && answersQuestion(commands)) || list.some((c) => c.word === "do"))) r.seenHead = seen;
-  if (o.question && answersQuestion(commands)) lines.push(t("Answered by {login}.", who));
+  if (o.question && answersQuestion(commands)) lines.push(by.login === AUTO_RULE ? t("AutoCraft took its recommendation: {login} approved the merge.", { login: row.approved?.login ?? t("nobody") }) : t("Answered by {login}.", who));
   if (!o.question && row.parked && commands.some((c) => c.word === "yes")) list.unshift({ word: "resume" });
   // A person's next command lifts the hold of goal work whose update did not reach the head; an update in it ties that work again.
   const heldFirst = r.updateFirst?.why !== undefined || (r.updateFirst !== null && r.updateFirst !== undefined && o.updateDropped === true);
@@ -486,12 +489,40 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   const replyTo = { via: by.via, ...(o.replyRef ? { ref: o.replyRef } : {}) };
   /** A command's words as a task takes them: the person's as its instruction, a chosen option's on the trigger only (TaskTrigger.chose). */
   const wordsOf = (c: { instructions: string; chosen?: true }): { instruction: string; chose?: string } =>
-    c.chosen ? { instruction: choiceLine(by.login), chose: c.instructions } : { instruction: c.instructions };
+    c.chosen ? { instruction: choiceLine(by, row.approved?.login), chose: c.instructions } : { instruction: c.instructions };
+  // A `do` AutoCraft's own answer makes is AutoCraft's work: it routes as a fix-up on the runners opted in to those, not only to the
+  // approver's (TaskTrigger.routeAs).
+  const ownRoute: TaskTrigger = by.login === AUTO_RULE ? { routeAs: "fix" } : {};
   const doSpec = (instruction: string | null, form: "push" | "read-only", preset?: "autorepin", chose?: string, extra: TaskTrigger = {}): TaskSpec => ({
     item: row.item, kind: "do", scope: form, pushes: pushesOf("do", form), instruction,
-    trigger: { ...(preset ? { preset, ...repinOf(instruction, o.tracked) } : {}), replyTo, ...(o.said ? { said: o.said } : {}), ...(chose !== undefined ? { chose } : {}), ...extra },
+    trigger: { ...(preset ? { preset, ...repinOf(instruction, o.tracked) } : {}), ...ownRoute, replyTo, ...(o.said ? { said: o.said } : {}), ...(chose !== undefined ? { chose } : {}), ...extra },
     requestedBy: by, headAtStart: o.head,
   });
+  /**
+   * The person's work AutoCraft's own answer goes on with (TaskTrigger.owed), so the hold comes back when the task ends without running
+   * it: the work of the task that asked, whatever the option's words, owed by the answer's first task alone; else the dropped work with
+   * these words (null: none). A record of it on the row moves to the task.
+   */
+  let askersWork = by.login === AUTO_RULE ? taskAgain(o.question, o.asker) : null;
+  const owedFor = (words: string | null): TaskTrigger => {
+    if (by.login !== AUTO_RULE) return {};
+    const asked = askersWork && askedWork(askersWork) ? droppedOf(askersWork, "", by.at) : undefined;
+    askersWork = null;
+    const kept = r.droppedWork?.find((d) => d.words === (asked?.words ?? words));
+    if (kept) r.droppedWork = r.droppedWork!.filter((d) => d !== kept);
+    const owed = kept ?? asked;
+    return owed ? { owed } : {};
+  };
+  /**
+   * Work AutoCraft's own answer does not run again (an update beside a fix): the asker's work stays on the row as work that did not
+   * run, so the merge keeps waiting for it. A task that ended by asking left no such record, so it is made here.
+   */
+  const keepAsked = (): void => {
+    if (by.login !== AUTO_RULE) return;
+    const asked = askersWork && askedWork(askersWork) ? droppedOf(askersWork, t("the answer to its question ran an update and a fix instead"), by.at) : undefined;
+    askersWork = null;
+    if (asked && !r.droppedWork?.some((d) => d.words === asked.words)) r.droppedWork = [...(r.droppedWork ?? []), asked];
+  };
   /**
    * A push `do` (or free words that become one) that answers a review's recommendation on a PR, in place of it: the question and the
    * parts that recommendation names for fixing that are still open (every listed and planned part for a fix-up). Its push owes a
@@ -697,8 +728,8 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           if (!named.includes(p.n)) continue;
           if (p.state === "fixed") { done.push(p.n); continue; }
           p.state = "planned";
-          // A person who names an outside part takes it in, whoever raised it.
-          if (p.outside && c.parts && !p.outside.access) {
+          // A person who names an outside part takes it in, whoever raised it; AutoCraft's own answer (src/item/standing.ts) is no person.
+          if (p.outside && c.parts && !p.outside.access && by.login !== AUTO_RULE) {
             const { unconfirmed: _u, ...from } = p.outside;
             p.outside = { ...from, access: "asked" };
           }
@@ -764,7 +795,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
       }
       case "do": {
         const words = wordsOf(c);
-        const spec = doSpec(words.instruction, c.form, undefined, words.chose, c.form === "push" ? answeredParts() : {});
+        const spec = doSpec(words.instruction, c.form, undefined, words.chose, c.form === "push" ? { ...answeredParts(), ...owedFor(c.instructions) } : {});
         if (c.form === "read-only") {
           tasks.push(spec);
           lines.push(t("Asked: {what}", { what: c.instructions }));
@@ -789,10 +820,12 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           trigger: {
             ...againTrigger(again.trigger), replyTo, ...(o.question ? { questionId: o.question.id, asked: o.question.text } : {}), ...(o.said ? { said: o.said } : {}),
             ...(words.chose !== undefined ? { chose: words.chose } : {}),
+            ...(again.kind === "do" ? ownRoute : {}),
+            ...owedFor(c.instructions),
           },
           requestedBy: by, headAtStart: o.head,
         };
-        const what = t("{kind} again with the answer of {login}", { kind: again.kind, login: by.login });
+        const what = t("{kind} again with the answer of {login}", { kind: again.kind, login: by.login === AUTO_RULE ? "AutoCraft" : by.login });
         if (spec.pushes) placePushing(spec, what);
         else {
           tasks.push(spec);
@@ -804,7 +837,13 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         // The conflict kind is the whole merge of the default branch: nothing to do when the branch holds it, a clean merge pushed
         // with no model, or conflicts a model resolves. Its key ties the work after it to this update, not to another message's.
         const key = `${by.via}:${by.login}:${by.at}:${++updates}`;
-        placePushing({ item: row.item, kind: "conflict", scope: null, pushes: pushesOf("conflict", null), instruction: null, trigger: { replyTo, update: key }, requestedBy: by, headAtStart: o.head },
+        // Work after the update in the same answer owes the asker's work itself. A fix beside it does not run that work, and the update
+        // would end the hold without it: the record stays on the row (made there when the question left none), and the hold with it.
+        const runsAsked = list.some((x) => x.word === "answer" || (x.word === "do" && x.form === "push"));
+        const holds = !runsAsked && list.some((x) => x.word === "fix");
+        if (holds) keepAsked();
+        const owed = runsAsked || holds ? {} : owedFor(null);
+        placePushing({ item: row.item, kind: "conflict", scope: null, pushes: pushesOf("conflict", null), instruction: null, trigger: { replyTo, update: key, ...owed }, requestedBy: by, headAtStart: o.head },
           t("update {ref} with its default branch", { ref: refText(row) }));
         updating = key;
         if (heldFirst) r.updateFirst = { key, by: by.login };
@@ -909,6 +948,15 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         r.ignored = r.ignored.filter((x) => !(x.item && on.some((k) => itemId(k) === itemId(x.item!))));
         // The tasks AutoCraft queued for the work and no run took wait too: next() queues them again once the items have landed.
         for (const x of [o.live.pushing, ...o.live.readOnly]) if (x && !x.claimed && x.task.requestedBy === null && !replaced.includes(x.task.id)) replaced.push(x.task.id);
+        // So do those AutoCraft's own answer queued (src/item/standing.ts): next() does not start them again, so they go back to the
+        // requests, which it starts once the items have landed. A person's own queued work goes on.
+        for (const x of [o.live.pushing, ...o.live.readOnly]) {
+          const q = x?.task.requestedBy;
+          if (!x || x.claimed || !q || q.login !== AUTO_RULE || q.via !== "auto" || replaced.includes(x.task.id)) continue;
+          replaced.push(x.task.id);
+          const { item, kind, scope, pushes, instruction, trigger } = x.task;
+          r.requests = [...r.requests, { item, kind, scope, pushes, instruction, trigger, requestedBy: q, headAtStart: null }];
+        }
         lines.push(t("Waits for {items} to land before the work starts.", { items: on.map(itemId).join(", ") }));
         break;
       }
@@ -928,11 +976,14 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   }
   // Work a person asked for that did not run holds the merge (ItemRow.droppedWork) until a person merges, sends work, or answers
   // its question. A yes that runs nothing (the question recommended nothing), alone or with a weight, ends no hold.
+  // AutoCraft's own answer (src/item/standing.ts) moves the record to the task that runs the work again (owedFor), or leaves it on
+  // the row when no task does (keepAsked).
   const answersDropped = o.question?.cause.kind === "decision" && o.question.cause.rule === "dropped-work" && answersQuestion(list);
-  if (r.droppedWork?.length && by.login !== AUTO_RULE && (answersDropped || list.some(endsDropped))) {
+  const ended = by.login === AUTO_RULE ? r.droppedWork?.length === 0 : r.droppedWork?.length && (answersDropped || list.some(endsDropped));
+  if (ended) {
     // A yes to a question that offers no carry sends only the work no refused push stopped: the refused work still holds the merge.
-    const cause = answersDropped && o.question?.cause.kind === "decision" ? o.question.cause : null;
-    const kept = cause && cause.head !== null && !cause.carry && commands.some((c) => c.word === "yes") && !list.some((c) => c.word === "merge") ? unsent(r.droppedWork, list, o.refused ?? []) : [];
+    const cause = by.login !== AUTO_RULE && answersDropped && o.question?.cause.kind === "decision" ? o.question.cause : null;
+    const kept = cause && cause.head !== null && !cause.carry && commands.some((c) => c.word === "yes") && !list.some((c) => c.word === "merge") ? unsent(r.droppedWork!, list, o.refused ?? []) : [];
     r.droppedWork = kept.length ? kept : null;
     lines.push(kept.length ? t("The merge still waits for the work whose push GitHub refused.") : t("The merge no longer waits for the work that did not run."));
   }

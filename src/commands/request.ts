@@ -617,7 +617,7 @@ const refused = (code: RefusedCode, line: string): RequestResult => ({ kind: "re
 async function questionRefusal(db: Db, s: RequestStore, req: Request, f: Facts, commands: Command[]): Promise<{ code: RefusedCode; line: string } | null> {
   const open = f.question?.state === "open" ? f.question : null;
   const gone = (q: Question): { code: RefusedCode; line: string } | null => {
-    if (q.state === "answered" && q.answer) return { code: "already-answered", line: t("{login} answered this question already. Send hold to stop the work on {ref}.", { login: q.answer.by.login, ref: refOf(f.item) }) };
+    if (q.state === "answered" && q.answer) return { code: "already-answered", line: t("{login} answered this question already. Send hold to stop the work on {ref}.", { login: q.answer.by.via === "auto" ? "AutoCraft" : q.answer.by.login, ref: refOf(f.item) }) };
     if (q.state === "withdrawn") return { code: "not-applicable", line: t("That question on {ref} was withdrawn: {why}.", { ref: refOf(f.item), why: q.withdrawn?.why ?? "" }) };
     return null;
   };

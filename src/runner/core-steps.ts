@@ -40,6 +40,7 @@ import { NewerStateError } from "./saved-state.ts";
 import { codeVersion, coreHealthOf, loadCoreHealth, released, releasedIn, releaseFaults, storeLayerHealth, type CoreHealth } from "./core-health.ts";
 import { emitAutoEligible, type IdleCache } from "../item/auto-rule.ts";
 import { emitAutoReview } from "../item/auto-review.ts";
+import { emitStandingAnswers } from "../item/standing.ts";
 import { probedLayers, probeLayers } from "../effects/infra.ts";
 import { anyItemChangedSince, infraWaitLayers, itemsInStates, loadItemRow, loadItemRows, waitsDue } from "../data/item/index.ts";
 import { overdueNotices } from "../item/notices.ts";
@@ -1210,6 +1211,8 @@ async function sweepRound(db: Db, now: string, o: StepOptions): Promise<StepRepo
   const idle: IdleCache = new Map();
   const eligible = await emitAutoEligible(db, now, { idle }).catch((e) => (log(`automatic rule: ${e instanceof Error ? e.message : String(e)}`), 0));
   await emitAutoReview(db, now, { idle }).catch((e) => (log(`automatic review: ${e instanceof Error ? e.message : String(e)}`), 0));
+  // Questions a person's merge approval already answers (src/item/standing.ts).
+  const standing = await emitStandingAnswers(db, now, { asking: r.asking }).catch((e) => (log(`standing answers: ${e instanceof Error ? e.message : String(e)}`), 0));
   // Status comments whose state line changed without a row change (CI counts, a runner's state): open started items, and rows
   // changed since their comment's last write that a status pass missed.
   await queueStatusEffects(db, now, { sweep: true }).catch((e) => log(`status comments: ${e instanceof Error ? e.message : String(e)}`));
@@ -1226,7 +1229,7 @@ async function sweepRound(db: Db, now: string, o: StepOptions): Promise<StepRepo
   await pruneStages(db, now).catch((e) => log(`task run stages: ${e instanceof Error ? e.message : String(e)}`));
   for (const c of r.corrected) log(`sweep: ${itemId(c.item)} changed (a missed event${c.waitKind ? `, wait ${c.waitKind}` : ""})`);
   for (const v of r.violations) log(`sweep: ${itemId(v.item)} ${v.invariant}: ${v.detail}`);
-  return { did: r.corrected.length + eligible, note: `${r.checked} items checked${left ? ` (${left})` : ""}, ${r.corrected.length} corrected, ${r.violations.length} invariant faults${kept.length ? ` (${kept.length} more kept from earlier parts)` : ""}, ${eligible} taken up by the automatic rule, ${notices} overdue notices, ${sessions} item sessions ended, ${orphans} orphan build tasks cancelled, ${lost} lost readings answered` };
+  return { did: r.corrected.length + eligible + standing, note: `${r.checked} items checked${left ? ` (${left})` : ""}, ${r.corrected.length} corrected, ${r.violations.length} invariant faults${kept.length ? ` (${kept.length} more kept from earlier parts)` : ""}, ${eligible} taken up by the automatic rule, ${standing} questions answered under a merge approval, ${notices} overdue notices, ${sessions} item sessions ended, ${orphans} orphan build tasks cancelled, ${lost} lost readings answered` };
 }
 
 type StoredFault = SweepMark["violations"][number];

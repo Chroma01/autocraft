@@ -283,7 +283,7 @@ function droppedWorkAsk(f: Facts): Ask | null {
     return line.length > 160 ? `${line.slice(0, 159)}…` : line;
   };
   const said = (ds: readonly DroppedWork[]): string => ds.map((d) => `The work ${d.by} asked for did not run ("${quote(d.words)}"): ${d.why}.`).join(" ");
-  const send = (ds: readonly DroppedWork[]): Command[] => ds.flatMap((d): Command[] => [...(d.afterUpdate ? [{ word: "update" } as Command] : []), { word: "do", instructions: d.words, form: "push" }]);
+  const send = (ds: readonly DroppedWork[]): Command[] => ds.flatMap((d): Command[] => [...(d.afterUpdate ? [{ word: "update" } as Command] : []), { word: "do", instructions: d.words, form: "push", ...(d.chosen ? { chosen: true as const } : {}) }]);
   const inbox = [...new Set(dropped.map((d) => d.by))];
   const others: QuestionOption[] = [{ label: "Merge without it", commands: [{ word: "merge", fullReview: f.row.fullReview }] }, { label: "Hold", commands: [{ word: "hold" }] }];
   const refusals = refusedHere(f);
@@ -2132,14 +2132,21 @@ export const KIND_WORDS: Record<TaskKind, string> = {
 /**
  * The failed-twice question (design 3.5), asked by next() before a third try and by the reducer when a task's second try
  * fails: a yes tries once more (an answer resets the counts); a do task's yes sends its instruction again, and a plan task's its
- * changes to the plan. Its Try again (Batch again) option is that yes (a do or plan task's own command), so the goal, approval and weight stay. `own`: every try
+ * changes to the plan; a task a chosen answer ran again is run again by an answer with the option, which keeps its instruction. Its Try again (Batch again) option is that yes (a do or plan task's own command), so the goal, approval and weight stay. `own`: every try
  * failed for AutoCraft's own fault, so the question also ends when new code is deployed (Tries.own).
  */
 export function failedTwiceAsk(task: Pick<Task, "kind" | "scope" | "instruction" | "trigger" | "headAtStart">, taskId: number, why?: string, own = false, checked = false): Ask {
-  const again: Command[] = !task.instruction ? []
-    : task.kind === "do" ? [{ word: "do", instructions: task.instruction, form: task.scope === "push" ? "push" : "read-only" }]
-    : task.kind === "plan" ? [{ word: "plan", instructions: task.instruction }]
-    : [];
+  // A `do` made from a chosen option has its work there; its instruction only says who chose it (TaskTrigger.chose). A task a chosen
+  // answer ran again (`asked`) has its own instruction beside the choice: a `do` of the option's words would lose it, so its Try again
+  // is an answer with the option, which runs the same task again with that instruction and the option beside it (apply.ts taskAgain).
+  const rerun = task.trigger.chose !== undefined && task.trigger.asked !== undefined;
+  const words = task.trigger.chose ?? task.instruction;
+  const chosen = task.trigger.chose !== undefined ? { chosen: true as const } : {};
+  const again: Command[] = !words ? []
+    : task.kind !== "do" && task.kind !== "plan" ? []
+    : rerun ? [{ word: "answer", instructions: words, chosen: true }]
+    : task.kind === "do" ? [{ word: "do", instructions: words, form: task.scope === "push" ? "push" : "read-only", ...chosen }]
+    : [{ word: "plan", instructions: words, ...chosen }];
   const what = `${KIND_WORDS[task.kind]}${task.kind === "review" && task.scope ? ` (${task.scope})` : ""}`;
   const checks = task.trigger.failingChecks;
   // A ci-fix for a batch the PR failed alone in: a yes sets that batch aside and the queue tests the PR again (reduce.ts).

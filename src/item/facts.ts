@@ -7,7 +7,7 @@ import { MERGE_LIMIT_DEFAULTS } from "../merge/day-limit.ts";
 import { isDeepStrictEqual } from "node:util";
 import type { Db } from "../db/index.ts";
 import {
-  AUTO_RULE, SENSITIVE_ASK_MS, askedByPerson, automatic, changedSinceApproval, startedByPerson, BUILD_CHECK_NAME, ciSettleBoundMs, forkApprovalKey, fruitlessRestart, isStuckRestartKey, itemId, noCheckReported, refs, runsAs, type AfterUpdate, type BuildCheck, type MergeStarted, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
+  AUTO_RULE, SENSITIVE_ASK_MS, askedByPerson, automatic, changedSinceApproval, startedByPerson, tookOption, BUILD_CHECK_NAME, ciSettleBoundMs, forkApprovalKey, fruitlessRestart, isStuckRestartKey, itemId, noCheckReported, refs, runsAs, type AfterUpdate, type BuildCheck, type MergeStarted, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
   type Ignored, type Landing, type LinkFacts, type OffDefaultPin, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type By, type RunnerFacts, type CloseRefused, type PacedEffect, type Question, type UnbuildableBase, type Wait,
 } from "./contract.ts";
 import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, isIssueReview, OUTSIDE_READ_PREFIX, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
@@ -30,8 +30,8 @@ import { mergeBreakerKey } from "./merge-breaker.ts";
 import { ejectionReleased, loadFlakes, loadBatches, loadBatchMembership, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRequiredCheckNames, loadRunApprovals, loadMainCiViews, notWaitingKey, RUNS_DENIED, runsSig, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
 import type { CarPlace } from "../merge/train/events.ts";
 import type { EjectSource } from "../merge/train/types.ts";
-import { loadPermissions, ownLoginsOf, permKey } from "../data/access/index.ts";
-import { lastAnswer, refusedByOperator, type RepoLevel } from "../permissions/model.ts";
+import { HOLD_MAX, loadPermissions, ownLoginsOf, permKey } from "../data/access/index.ts";
+import { answerOf, lastAnswer, refusedByOperator, type RepoLevel } from "../permissions/model.ts";
 import { BUILD_CHECK_STEP, ciRunKey, liveBoundCalls, loadCiRunsAt, type CiRunRow, loadEnvs, loadTasks, loadStepTasks, reviewWorkspaceJob, type EnvRecord, type TaskRecord, type WorkspaceRow } from "../data/build/index.ts";
 import { readBuildTest, readKnownBuild, type BuildTestRead, type KnownBuildRead } from "../task/build-check.ts";
 import { buildManifestOf, repoToolchain } from "../build/toolchain-choice.ts";
@@ -565,7 +565,7 @@ export function unseenBase(row: ItemRow, head: string, edges: readonly OwnEdge[]
   const person = (b: { login: string } | null | undefined): boolean => !!b && b.login !== AUTO_RULE;
   const seenAt = maxIso(
     person(row.started) ? row.started!.at : null, person(row.approved) ? row.approved!.at : null,
-    ...tasks.filter((t) => person(t.requestedBy)).map((t) => t.createdAt),
+    ...tasks.filter((t) => person(t.requestedBy) && t.requestedBy!.via !== "auto").map((t) => t.createdAt),
   );
   const deltas = tasks.filter((t) => t.kind === "review" && t.scope === "delta" && t.state === "done" && t.result?.accepted === true
     && coveredHead(t) !== null && (seenAt === null || (t.endedAt ?? t.createdAt) > seenAt));
@@ -682,14 +682,15 @@ export function checkedOwnPath(row: ItemRow, edges: readonly OwnEdge[], tasks: r
 /**
  * ReviewFacts.preMerge: due on a PR approved for merge that is not quiet once the automatic rule approved it or AutoCraft changed its
  * code after the approval (changedSinceApproval); covered once a done pre-merge review read a head the current head is reached from
- * through AutoCraft's updates, conflict merges and checked fix-ups alone. A CI fix or a person's change after it owes a new one.
+ * through AutoCraft's updates, conflict merges and checked fix-ups alone. A CI fix, a person's change, or a conflict merge that ran on an
+ * option AutoCraft took for itself (changedSinceApproval) after it owes a new one.
  */
 function preMergeOf(row: ItemRow, head: string, tasks: readonly Task[], edges: readonly OwnEdge[], quiet: boolean): ReviewFacts["preMerge"] {
   const due = row.goal === "merge" && row.approved !== null && !quiet && changedSinceApproval(row, tasks);
   const checked = fixesChecked(tasks);
   const keeps = (e: OwnEdge): boolean => {
     const t = pusherOf(tasks, e);
-    return !!t && (t.kind === "update" || t.kind === "conflict" || (owesCheck(row, t) && checked.has(t.id)));
+    return !!t && (t.kind === "update" || (t.kind === "conflict" && !tookOption(t)) || (owesCheck(row, t) && checked.has(t.id)));
   };
   const covered = tasks.some((t) => readCode(t) && t.scope === "pre-merge" && (() => { const h = coveredHead(t); return h !== null && reachedThrough(edges, h, head, keeps); })());
   return due || covered ? { due, covered } : undefined;
@@ -2746,6 +2747,8 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
       refused: r ? { reason: r.reason, canClear: r.canClear, at: r.at, ...(r.retryAt ? { retryAt: r.retryAt } : {}), ...(r.main !== undefined ? { main: r.main } : {}), ...(r.conflict ? { conflict: r.conflict } : {}), ...(r.batch !== undefined ? { batch: r.batch } : {}), ...(r.repin ? { repin: true as const } : {}) } : null,
       // A permission not yet read counts as kept, unless an operator took it away: the landing reads it live before its push (src/merge/train/land.ts landBlocks).
       approverCanWrite: as === null || lastAnswer(perm, "act") !== "no",
+      // Only a recent yes: an old one may be of an approver whose access went since (the pipeline reads it again before HOLD_MAX).
+      ...(as !== null && answerOf(perm, "act", { yesMs: HOLD_MAX, noMs: HOLD_MAX, now: nowMs }) === "yes" ? { approverWriteKnown: true as const } : {}),
       approverUnread: approverUnreadOf(gates.get(key), row, perm),
       humanRule: defaultBranch && it.base_ref && it.base_ref !== defaultBranch ? "base-not-default" : r && !r.canClear ? (r.repin ? "repin-failed" : "human-review") : null,
       ejected: ejectedOf.get(key) ?? null,

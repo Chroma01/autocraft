@@ -6,7 +6,7 @@
 // the same repo, item and Manual only rules (as the model reading and Discord calls), never for a quiet pull request; then to their
 // own runner, in its own lane. Any other
 // task goes first to a runner whose user opted in for the repo, the task kind and the item; a task a person asked for, started or
-// approved goes, when no such runner has room, to the runner of who asked for it, else the approver's or starter's; never to a runner that did not opt in. A task next() starts with a `routeAs` kind (the automatic autorepin, a `do`) counts as that kind for the opt-in. A login takes a task only through a runner of a maintainer or operator that reports ready, is claiming (a live lease or
+// approved goes, when no such runner has room, to the runner of who asked for it, else the approver's or starter's; never to a runner that did not opt in. A task next() starts with a `routeAs` kind (the automatic autorepin, a `do`; a `do` AutoCraft's own answer under a merge approval starts) counts as that kind for the opt-in. A login takes a task only through a runner of a maintainer or operator that reports ready, is claiming (a live lease or
 // a recent empty claim), runs the claude harness (every turn is a workspace session) in a helper new enough for workspace sessions,
 // offers the models the task needs and whose harness login is not about to refresh; and only while its free slots, less every
 // lease it holds and the runs bound to it that are about to make a call, leave room. `runnerReasons` says, from the same rules, why
@@ -676,7 +676,8 @@ const personsTask = (task: Task, row: RouteRow): boolean => person(task.requeste
  * has none and routes as a fix-up; drop that fallback after the next deploy after 2026-12-07.
  */
 function routeAsOf(task: Task): Exclude<TaskKind, "do"> | undefined {
-  if (task.requestedBy !== null) return undefined;
+  // AutoCraft's own answer under a person's merge approval (src/item/standing.ts) asks as AUTO_RULE: its work is AutoCraft's, not that person's.
+  if (task.requestedBy !== null && !(task.requestedBy.login === AUTO_RULE && task.requestedBy.via === "auto")) return undefined;
   return task.trigger.routeAs ?? (task.kind === "do" && task.trigger.preset === "autorepin" ? "fix" : undefined);
 }
 
