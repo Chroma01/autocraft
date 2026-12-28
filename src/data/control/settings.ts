@@ -314,7 +314,7 @@ export const REPO_SETTINGS = {
   mergeExpected: reg<ExpectedCheck[]>("merge_expected", "json", [], { owner: "merge", scope: "repo" }, expectedChecks),
   /** Whether the new train checks its cars in the build pods too: `watch` only logs what that finds, `on` takes out whom it is blamed on (src/train/car-check-rules.ts). */
   mergeCarCheck: reg<"off" | "watch" | "on">("merge_car_check", "text", "off", { owner: "merge", scope: "repo" }, (r) => (r === "watch" || r === "on" ? r : "off")),
-  /** Whether a model says why a red car of the new train failed: `watch` stores and logs its answer, and the train does not use it. `on` is not built yet and counts as `watch`. */
+  /** Whether a model says why a red car of the new train failed: `watch` stores and logs its answer, and the train does not use it. `on`: the answer also decides which PRs leave a red car (src/train/car-read-verdicts.ts). */
   mergeCarRead: reg<"off" | "watch" | "on">("merge_car_read", "text", "off", { owner: "merge", scope: "repo" }, (r) => (r === "watch" || r === "on" ? r : "off")),
   /** Whether a model looks at the repo's whole merge line when a car of the new train fails or landings slow down: `watch` stores its answer, and nothing uses it. */
   mergeLineLook: reg<"off" | "watch">("merge_line_look", "text", "off", { owner: "merge", scope: "repo" }, (r) => (r === "watch" ? r : "off")),

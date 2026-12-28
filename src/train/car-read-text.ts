@@ -370,7 +370,7 @@ export async function layout(facts: Facts, rank: Rank): Promise<{ information: s
     ...(one.pr?.body && leaders.has(i) ? [`description:\n${quoted(cut(described(one.pr.body), DESCRIPTION, "text"))}`] : []),
   ].join("\n"));
   const title = `===== COMMITS OF THE TRAIN, in order, the lowest car first =====${facts.resolved ? "" : "\nWhich merges had conflicts: not available."}${facts.contained.length ? `\nTheir commits came with those of others: ${facts.contained.map((pr) => `#${pr}`).join(", ")}.` : ""}`;
-  const others = carReadFailures({ ref: "", repo: "", sha: "", failures: facts.failures, members: [], related: [], commits: [], information: "" }).length + [head, failures, code, last, main, upstream, related, title, ...heads].reduce((sum, part) => sum + part.length + 2, 0);
+  const others = carReadFailures({ ref: "", repo: "", sha: "", failures: facts.failures, members: [], related: [], commits: [], information: "", nonPublic: false }).length + [head, failures, code, last, main, upstream, related, title, ...heads].reduce((sum, part) => sum + part.length + 2, 0);
   const diffs = await select(changes, rank, Math.min(DIFFS[1], Math.max(DIFFS[0], TOTAL - others)), OF_CAR);
   const train = [title, ...heads.map((one, i) => (diffs[i] ? `${one}\n${diffs[i]}` : one))].join("\n\n");
   return { information: [head, failures, code, last, train, upstream, main, related].join("\n\n"), commits: [...commits], landed: [...landed] };
