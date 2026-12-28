@@ -141,6 +141,33 @@ test("an answer with reasons takes the PR out of its car, also after a time unre
   assert.equal(await lands(), false);
 });
 
+test("an answer with reasons is read again after a sweep's interval, so a reason that is gone stops counting; an older answer with none does not stand in for it", async () => {
+  const { w, github, recheck } = await ruleCar();
+  const other = { repo: "app", number: 2 }, head = "2".padEnd(40, "a");
+  assert.equal((await recheck(1)).mergeQueued?.head, HEAD);
+  // Another process reads both heads later and finds reasons; this one still has its own answer with none of the first in memory.
+  const later = { base: "main", mergeBase: MERGE_BASE, rules: sensitiveRules(), reasons: README, at: at(2) };
+  await saveSensitive(w.db, [{ item: ITEM, answer: { ...later, head: HEAD } }, { item: other, answer: { ...later, head } }]);
+  const rule = async (min: number) => {
+    let reads = 0;
+    const reasons = await sensitiveReasonsOf([{ item: ITEM, head: HEAD, base: "main" }], await loadSensitive(w.db, [ITEM]), async () => { reads++; return found([]); }, at(min), []);
+    return { reads, reasons: reasons.get("app#1") };
+  };
+  assert.deepEqual(await rule(11), { reads: 0, reasons: README });
+
+  github.says = LIMITED;
+  assert.equal((await recheck(13)).state, "asking", "the reasons hold while the head cannot be read again");
+  assert.equal(github.reads, 2);
+
+  // As after the parent of a stacked PR landed: the same head and base branch, and nothing to look at any more.
+  assert.deepEqual(await rule(13), { reads: 1, reasons: [] });
+  github.says = { reasons: [], mergeBase: MERGE_BASE };
+  const freed = await recheck(13, 2);
+  assert.deepEqual([freed.state === "asking", freed.mergeQueued?.head], [false, head], "nobody is asked about a reason that is gone");
+  await recheck(30, 2);
+  assert.equal(github.reads, 3, "an answer with no reasons holds longer");
+});
+
 test("an answer of earlier rules keeps a PR in its car until the head is read again, and lets none into one", async () => {
   const { w, github, recheck, lands } = await ruleCar();
   const earlier = { head: HEAD, base: "main", mergeBase: MERGE_BASE, rules: "earlier", reasons: [] as string[], at: at(0) };

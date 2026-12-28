@@ -198,8 +198,9 @@ function sensitiveAt(item: ItemKey, head: string, base: string, stored: Omit<Sen
   const newest = <T extends { head: string; base: string; at: string }>(xs: (T | null | undefined)[]): T | undefined =>
     xs.filter((x): x is T => x?.head === head && x.base === base).sort((x, y) => (x.at < y.at ? 1 : -1))[0];
   const answers = both.map((x) => (x?.answer && answerIsOf(x.answer, head, base, recorded) ? x.answer : null));
-  const answer = newest(answers), holds = newest(answers.map((a) => (a && answerHolds(a, now) ? a : null)));
-  if (holds) return { reasons: holds.reasons };
+  // Of the answers of these rules the newest decides: an older one with no reasons holds longer than a newer one with reasons.
+  const answer = newest(answers), ours = newest(answers.map((a) => (a?.rules === sensitiveRules() ? a : null)));
+  if (ours && answerHolds(ours, now)) return { reasons: ours.reasons };
   const unread = newest(both.map((x) => x?.unread));
   const counts = unread && !(triesSince !== null && triesSince > unread.at) && !(answer && answer.at > unread.at);
   return { ...(answer ? { earlier: answer.reasons } : {}), ...(counts ? { unread } : {}) };
@@ -274,10 +275,14 @@ export async function prefetchSensitive(db: Db, item: ItemKey, o: { ruleMayAppro
   if (unread && ((unread.asks && !unread.beside) || now < unread.retryAt)) return;
   const read = await readLogged({ ...realDeps(), ...o.deps }.sensitive, item.repo, item.number, head, base);
   // The read may have recorded another merge base with the diff: what it gave is kept under the one that is looked up from now on.
-  const key = sensitiveKey(item, head, base, recordedMergeBase(item.repo, item.number, head, base));
+  const recorded = recordedMergeBase(item.repo, item.number, head, base);
+  const key = sensitiveKey(item, head, base, recorded);
   const keep = (x: { answer: SensitiveAnswer } | { unread: SensitiveUnread }): void => {
     if (sensitiveCache.size >= SENSITIVE_CACHE_MAX) { const oldest = sensitiveCache.keys().next().value; if (oldest !== undefined) sensitiveCache.delete(oldest); }
-    sensitiveCache.set(key, { answer: sensitiveCache.get(key)?.answer ?? null, unread: null, ...x });
+    // Beside a failed read, the newest answer: this process's or the stored one another gave since, as facts brought up to date from
+    // this memory alone (readSensitiveAgain) go on from it.
+    const had = [sensitiveCache.get(key)?.answer, mirror?.sensitive.answer].filter((a): a is SensitiveAnswer => !!a && answerIsOf(a, head, base, recorded)).sort((a, b) => (a.at < b.at ? 1 : -1));
+    sensitiveCache.set(key, { answer: had[0] ?? null, unread: null, ...x });
   };
   let got: { answer: SensitiveAnswer } | { unread: SensitiveUnread };
   if ("reasons" in read) got = { answer: { head, base, mergeBase: read.mergeBase, rules: sensitiveRules(), reasons: read.reasons, at: now } };

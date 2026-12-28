@@ -1,8 +1,8 @@
 // What the automatic merge rule reads beside a PR's labels: the sensitive-content reasons of its diff at one head
 // (src/core/sensitive.ts), with the whole files and the default branch's workflow steps the check reads beside the diff.
 // Reads GitHub through gh. An answer is stored with the version of the rules that gave it (src/data/item/sensitive.ts), so a head is
-// read once, whatever process asks, until the rules change, the answer is SENSITIVE_ANSWER_MS old
-// or the head's diff has another merge base.
+// read once, whatever process asks, until the rules change, the answer is SENSITIVE_ANSWER_MS old (one with reasons:
+// SENSITIVE_REASONS_MS) or the head's diff has another merge base.
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
@@ -33,6 +33,13 @@ const LISTING_TTL_MS = 10 * 60_000;
  * the head does not.
  */
 export const SENSITIVE_ANSWER_MS = 24 * 60 * 60_000;
+/**
+ * How long an answer with reasons holds: the sweep's interval. Its reasons are those of the diff against the head's merge base, which
+ * moves while the head and the branch's name stay (a stacked PR whose parent lands), and nothing else may read that diff again. So the
+ * head is read again, which checks the merge base of its cached diff (cachedDiff), before a reason that may be gone goes on keeping the
+ * PR from the rule.
+ */
+export const SENSITIVE_REASONS_MS = 10 * 60_000;
 
 const listings = new Map<string, { at: number; entries: [string, string][] }>();
 
@@ -59,9 +66,9 @@ export function sensitiveRules(): string {
   return rules;
 }
 
-/** Whether an answer still holds: given by the rules this process runs, and not SENSITIVE_ANSWER_MS old. */
-export const answerHolds = (a: { rules: string; at: string }, now: string): boolean =>
-  a.rules === sensitiveRules() && Date.parse(now) - Date.parse(a.at) < SENSITIVE_ANSWER_MS;
+/** Whether an answer still holds: given by the rules this process runs, and not SENSITIVE_ANSWER_MS old (with reasons: SENSITIVE_REASONS_MS). */
+export const answerHolds = (a: { rules: string; at: string; reasons: readonly string[] }, now: string): boolean =>
+  a.rules === sensitiveRules() && Date.parse(now) - Date.parse(a.at) < (a.reasons.length ? SENSITIVE_REASONS_MS : SENSITIVE_ANSWER_MS);
 
 /**
  * Whether a stored answer is of `head` against the branch `base` and of the diff that is valid now: `recorded` is the merge base recorded
