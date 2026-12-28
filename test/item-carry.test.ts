@@ -701,6 +701,12 @@ test("of two refusals at one head, the one that ended neither hides the carry no
   // With no carry to offer, a yes sends the work whose refusal ended, and only the other goes on holding the merge.
   const plain = both(updateRefusedOn(approvedBefore({ acceptedHead: BEFORE })));
   assert.deepEqual(reply12(plain, askedFor(plain)).row.droppedWork?.map((d) => d.by), ["mira"]);
+  // Also when both ask for the same thing in the same words, in either order.
+  const same = plain.droppedWork!.map((d) => ({ ...d, words: "rework it" }));
+  for (const droppedWork of [same, [...same].reverse()]) {
+    const r = { ...plain, droppedWork };
+    assert.deepEqual(reply12(r, askedFor(r)).row.droppedWork?.map((d) => d.by), ["mira"]);
+  }
 });
 
 test("a carry of dropped work the writer refuses for the author's workflow changes is not offered again, nor is a plain resend", async () => {

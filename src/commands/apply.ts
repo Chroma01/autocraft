@@ -5,7 +5,7 @@ import { parsePinRef, parsePrRef, repinTarget } from "../task/kinds/repin-manife
 import { trackedDep } from "../owners.ts";
 import { commentPieces, GITHUB_COMMENT_MAX } from "../github/note.ts";
 import { scrub } from "../runner/scrub.ts";
-import { ANSWERS_KEPT, AUTO_RULE, itemId, proposalOf, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN, sameApproval, type By, type Facts, type Goal, type ItemKey, type ItemRow, type LiveTasks, type OffDefaultPin, type Part, type Question, type Recommendation } from "../item/contract.ts";
+import { ANSWERS_KEPT, AUTO_RULE, itemId, proposalOf, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN, sameApproval, type By, type DroppedRefusal, type DroppedWork, type Facts, type Goal, type ItemKey, type ItemRow, type LiveTasks, type OffDefaultPin, type Part, type Question, type Recommendation } from "../item/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import { writtenRepo } from "../owners.ts";
 import { isIssueReview, pushesOf, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
@@ -68,6 +68,8 @@ export type ApplyContext = {
   updateDropped?: boolean;
   /** The PR's merge waits because its approver's write access cannot be read (approverUnreadOn): a merge command approves it in its sender's name. */
   approverUnread?: boolean;
+  /** The refused pushes that still hold dropped work (src/item/carry-accept.ts refusedHere): a yes that sends the rest keeps their work. */
+  refused?: readonly DroppedRefusal[];
   /** The task whose end asked the open question (Facts.asker): what an `answer` runs again. */
   asker?: Task | null;
   /**
@@ -142,6 +144,20 @@ export function seenHeadOf(x: object): string | null {
 }
 
 /** Commands after which the merge no longer waits for asked work that did not run: a merge, or new work in the person's words. */
+/**
+ * The dropped work `list` does not send again. Each `do` stands for one entry; of entries with the same words, for one no refused
+ * push still holds, since the question recommends only those.
+ */
+function unsent(dropped: readonly DroppedWork[], list: readonly Command[], refused: readonly DroppedRefusal[]): DroppedWork[] {
+  const holds = (d: DroppedWork): boolean => refused.some((x) => x.taskId === d.refused?.taskId && x.head === d.refused.head && x.why === d.refused.why);
+  const left = [...dropped.filter((d) => !holds(d)), ...dropped.filter(holds)];
+  for (const c of list) {
+    const i = c.word === "do" ? left.findIndex((d) => d.words === c.instructions) : -1;
+    if (i >= 0) left.splice(i, 1);
+  }
+  return dropped.filter((d) => left.includes(d));
+}
+
 const endsDropped = (c: Command): boolean => c.word === "merge" || c.word === "answer" || c.word === "implement" || (c.word === "do" && c.form === "push");
 
 /** Goal work a command sets: without an `after` beside it, it clears the `after` an earlier command set (ItemRow.after). */
@@ -915,7 +931,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   if (r.droppedWork?.length && by.login !== AUTO_RULE && (answersDropped || list.some(endsDropped))) {
     // A yes to a question that offers no carry sends only the work no refused push stopped: the refused work still holds the merge.
     const cause = answersDropped && o.question?.cause.kind === "decision" ? o.question.cause : null;
-    const kept = cause && cause.head !== null && !cause.carry && commands.some((c) => c.word === "yes") && !list.some((c) => c.word === "merge") ? r.droppedWork.filter((d) => !list.some((c) => c.word === "do" && c.instructions === d.words)) : [];
+    const kept = cause && cause.head !== null && !cause.carry && commands.some((c) => c.word === "yes") && !list.some((c) => c.word === "merge") ? unsent(r.droppedWork, list, o.refused ?? []) : [];
     r.droppedWork = kept.length ? kept : null;
     lines.push(kept.length ? t("The merge still waits for the work whose push GitHub refused.") : t("The merge no longer waits for the work that did not run."));
   }
