@@ -16,7 +16,7 @@ const { enqueue, getJob, jobDetail } = await import("../src/runner/jobs.ts");
 const { Runner, deadlineError, noProgressError } = await import("../src/runner/runner.ts");
 const { ackDeadline, deadlineStops, isDraining, isEnabled, setEnabled } = await import("../src/runner/autopilot.ts");
 const { failureBackoff, DEADLINE_BACKOFF_MS } = await import("../src/runner/autopilot.ts");
-const { STEP_PLANS, stepBoundMin, stepDeadlineMin } = await import("../src/runner/deadlines.ts");
+const { STEP_PLANS, stepBoundMin, stepDeadlineMin, stepNoProgressMin } = await import("../src/runner/deadlines.ts");
 const { loadSteps } = await import("../src/runner/steps.ts");
 const { guardRepo } = await import("../src/github/guard.ts");
 
@@ -109,4 +109,8 @@ test("the sweep's deadline follows its recent run times: never under its floor, 
   const slower = stepDeadlineMin("sweep", undefined, limits(runs(20, 10 * floor)));
   assert.ok(slower >= slow && slower * 60_000 < 3 * SWEEP_EVERY_MS, "up to a ceiling inside the staleness window");
   assert.equal(stepDeadlineMin("effects", undefined, limits(runs(20, 10 * floor))), stepDeadlineMin("effects"), "other steps do not follow the sweep's runs");
+  for (const sweepMs of [[], runs(2, 10 * floor), runs(20, floor), runs(20, 10 * floor)]) {
+    assert.equal(stepNoProgressMin("sweep", limits(sweepMs)), stepDeadlineMin("sweep", undefined, limits(sweepMs)), "a sweep may be silent as long as its deadline");
+  }
+  assert.equal(stepNoProgressMin("sweep"), floor, "without history, the floor");
 });

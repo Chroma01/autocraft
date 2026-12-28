@@ -118,8 +118,13 @@ export function longestCallMin(step: string): number | null {
   return plan ? Math.max(...plan.calls.map(callMin)) : null;
 }
 
-/** Minutes a job of `step` may show no progress (no new job log line): its longest single call plus 10; the registry floor for a step with no model call. */
+/**
+ * Minutes a job of `step` may show no progress (no new job log line): its longest single call plus 10; the registry floor for a step
+ * with no model call. The sweep's is its deadline (sweepDeadlineMin): it logs only as its batches and passes end, and may log nothing
+ * before its end when it needs no slice.
+ */
 export function stepNoProgressMin(step: string, limits: DeadlineLimits = DEFAULT_LIMITS): number {
+  if (step === "sweep") return sweepDeadlineMin(limits.sweepMs);
   const core = CORE_BOUNDS[step];
   const call = core ? core(limits).longest : longestCallMin(step);
   return call === null ? stepMaxMin(step) : Math.ceil(call) + 10;
