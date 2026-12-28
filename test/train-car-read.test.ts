@@ -193,6 +193,8 @@ test("what the read says of a failure is not undone by a cause that goes against
     assert.deepEqual(sure({ ...base, jobs: [read([cause({ cause: other, prs: [101], confidence: 0.6 }), unsure])] }), [["test\na::t2", [1, 2]]], other);
   // Sure of a PR and of chance for the same failure: nobody goes out for it.
   assert.deepEqual(sure({ ...base, jobs: [read([cause({ cause: "car_pr", prs: [101] }), cause({ cause: "random" }), unsure])] }), [["test\na::t2", [1, 2]]]);
+  // What nobody contests stays: the failure that only the cause of the PR covers.
+  assert.deepEqual(sure({ ...base, jobs: [read([cause({ cause: "car_pr", prs: [101], failures: ["F1", "F3"] }), cause({ cause: "random" })])] }), [["test\na::t2", [1]]]);
   // PR 102 is suspected for the first test only, not sure: PR 101 keeps the second with it, and is not left alone with it.
   assert.deepEqual(sure({ ...base, jobs: [read([cause({ cause: "car_pr", prs: [102], confidence: 0.6 }), unsure])] }), [["test\na::t1", [2]], ["test\na::t2", [1, 2]]]);
 });
@@ -216,6 +218,20 @@ test("with `on` the time for the rerun that checks a PR counts from the end of t
   assert.equal(rerunOf("test\na::t1", checks, train, NOW, [], end), "to start");
   assert.equal(rerunOf("test\na::t1", checks, train, NOW + 8 * MIN, [], end), null, "but not for ever");
   assert.equal(readWaitEnd({ train: { ...train, carRead: "watch" }, jobs: [pending(TIP, 20)] }, TIP), null, "with `watch` nothing waits");
+  // An answer that comes later than the wait starts the time for the rerun again.
+  const late = { ...pending(TIP, 40), result: { call: 1, at: NOW - 2 * MIN, failures: [], answer: null, why: "x" } };
+  assert.equal(readWaitEnd({ train, jobs: [late] }, TIP), NOW - 2 * MIN);
+  assert.equal(rerunOf("test\na::t1", checks, train, NOW, [], readWaitEnd({ train, jobs: [late] }, TIP)), "to start");
+  assert.equal(readWaitEnd({ train, jobs: [{ ...late, result: { ...late.result, at: undefined } }] }, TIP), NOW - 25 * MIN, "one without the time of its answer counts from the end of the wait");
+});
+
+test("with `on` the rerun for a PR that went out waits for the read of a commit whose car is gone", () => {
+  const out: Entry = { id: 3, pr: 103, sha: "sha3", seq: 3, rode: true, admittedAt: NOW - 60 * MIN, approval: { by: "ann", at: NOW - 60 * MIN, how: "merge" }, needsPin: null, state: "out", carId: null, cleared: [],
+    out: { reason: "culprit", evidence: "x", failure: { sha: TIP, signature: "test\na::t1", source: "model" } } };
+  const s = (jobs: Job[]): Snapshot => ({ ...snapshot("red", "on"), cars: [], entries: [], culprits: [out], jobs });
+  const reruns = (one: Snapshot) => decide(one, NOW).filter((act) => act.do === "rerun");
+  assert.deepEqual(reruns(s([pending(TIP, 5)])), []);
+  assert.ok(reruns(s([pending(TIP, 20)])).length > 0, "after the wait it runs again");
 });
 
 test("with `on` the step after the end of the wait for a read is planned, whatever else happens", () => {

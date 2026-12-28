@@ -42,12 +42,13 @@ export const readIsComing = (s: Pick<Snapshot, "train" | "jobs">, sha: string, n
   s.train.carRead === "on" && s.jobs.some((job) => isReadOf(sha)(job) && isOpen(job, now));
 
 /**
- * When the wait for the read of this commit ends. A PR that went out on a verdict of the commit went out then at the earliest, so the
- * window for the rerun that checks it (rerunOf) counts from there, not from the end of the check.
+ * When the wait for the read of this commit ended, or the answer came if that was later. A PR that went out on a verdict of the commit
+ * or of the read went out then at the earliest, so the window for the rerun that checks it (rerunOf) counts from there, not from the end
+ * of the check. A result without the time of its answer counts from the end of the wait.
  */
 export const readWaitEnd = (s: Pick<Snapshot, "train" | "jobs">, sha: string): number | null => {
   const job = s.train.carRead === "on" ? s.jobs.find(isReadOf(sha)) : undefined;
-  return job ? job.requestedAt + READ_WAIT_MS : null;
+  return job ? Math.max(job.requestedAt + READ_WAIT_MS, job.result?.at ?? 0) : null;
 };
 
 /** When the open reads stop being waited for: the train must take a step then, whether or not anything else happens. */
@@ -146,16 +147,17 @@ function checksWith({ tips, train }: Snapshot, sha: string, shown: string, test:
   return [...new Set([shown, ...more])];
 }
 
-/** Whether the answer is sure in another cause of one of these failures that nobody of the train gives way for: it does not name a PR then. */
-const contested = (read: Answered, cause: CarReadCause): boolean =>
-  read.causes.some((other) => other !== cause && NOBODY.includes(other.cause) && settles(read, other) && other.failures.some((id) => cause.failures.includes(id)));
+/** Whether the answer is sure in another cause of this failure that nobody of the train gives way for: no cause names a PR for it then. */
+const contested = (read: Answered, cause: CarReadCause, failure: string): boolean =>
+  read.causes.some((other) => other !== cause && NOBODY.includes(other.cause) && settles(read, other) && other.failures.includes(failure));
 
 /** One for each check that shows failures of the cause. */
 function verdictsOf(s: Snapshot, read: Answered, cause: CarReadCause): Verdict[] {
-  if (!settles(read, cause) || contested(read, cause)) return [];
+  if (!settles(read, cause)) return [];
   const inCar = membersOf(s, read.sha), named = givesWay(read, cause).flatMap((pr) => s.entries.find((entry: Entry) => entry.pr === pr && inCar.has(entry.id))?.id ?? []);
   if (!named.length) return [];
-  const failures = cause.failures.flatMap((id) => read.failures.get(id) ?? []), reason = [cause.why, ...(cause.step ? [`To repair: ${cause.step.instruction}`] : [])].join("\n");
+  // What is contested is left out, not the failures of the cause that nobody contests.
+  const failures = cause.failures.filter((id) => !contested(read, cause, id)).flatMap((id) => read.failures.get(id) ?? []), reason = [cause.why, ...(cause.step ? [`To repair: ${cause.step.instruction}`] : [])].join("\n");
   const shown = failures.flatMap(({ check, test }) => (test === null ? [] : checksWith(s, read.sha, check, test).map((one) => ({ check: one, test }))));
   return [...Map.groupBy(shown, ({ check }) => check)].map(([check, all]) => ({
     sha: read.sha, signature: [check, ...new Set(all.map(({ test }) => test).toSorted())].join("\n"), cause: "entry", entries: named, confidence: cause.confidence, reason, source: "model", at: read.at,

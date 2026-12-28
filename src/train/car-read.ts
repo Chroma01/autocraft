@@ -40,7 +40,7 @@ export async function readCar(reach: Reach, rows: Rows, job: Extract<Job, { kind
     if (result.answer === null) say(`no answer: ${result.why}`);
     else if (!result.answer.causes.length) say("it names no cause");
     else for (const cause of result.answer.causes) say(carReadLine(cause));
-    return known([{ is: "job", key: job.key, result }]);
+    return known([{ is: "job", key: job.key, result: { ...result, at: Date.now() } }]);
   };
   const none = (why: string, call: number | null = null, failures: CarRead["failures"] = []) => end({ call, failures, answer: null, why });
   if (Date.now() >= stop) return none("it could not be asked in time");

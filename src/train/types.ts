@@ -125,9 +125,10 @@ export type CarChecked = {
 export type CarReadCall = { call: number } & CarReadNames;
 /**
  * What the read of a red car came to (car-read.ts). `failures`: what the ids in the answer stand for. `answer` null: there is none, for the
- * reason in `why`. `call`: the model call (remote_calls.id), null when none was made.
+ * reason in `why`. `call`: the model call (remote_calls.id), null when none was made. `at`: when it came to this; missing in a result that was
+ * stored before it was written down.
  */
-export type CarRead = { call: number | null; failures: Pick<CarReadFailure, "id" | "check" | "test">[] } & ({ answer: CarReadAnswer } | { answer: null; why: string });
+export type CarRead = { call: number | null; at?: number; failures: Pick<CarReadFailure, "id" | "check" | "test">[] } & ({ answer: CarReadAnswer } | { answer: null; why: string });
 
 /** What a look at the whole line is about (line-look-rules.ts). The key names what happened, so that it is asked about once. */
 export type LineEvent = { key: string; at: number } & (
