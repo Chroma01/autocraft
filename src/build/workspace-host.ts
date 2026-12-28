@@ -402,7 +402,9 @@ export function startWorkspaceHost(db: Db, signal: AbortSignal, o: HostOptions):
           ms = HOST_RETRY_MS;
         }
         if (!sub?.listening()) ms = Math.min(ms, allocation.pollMs);
-        if (again) continue;
+        // An abort during the pass fired its event while no wait was set: stop now, not after the wait.
+        if (again && !signal.aborted) continue;
+        if (signal.aborted) break;
         await new Promise<void>((resolve) => {
           const t = setTimeout(done, ms);
           function done(): void { clearTimeout(t); wake = null; resolve(); }

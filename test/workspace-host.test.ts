@@ -175,6 +175,32 @@ describe("workspace tool host", async () => {
     }
   });
 
+  test("a host stopped while a pass runs stops when that pass ends, not after the wait behind it", { timeout: 120_000 }, async () => {
+    const s = await session();
+    const ran: { row: number; tool: string; by: string }[] = [];
+    let asked = false;
+    let open = (): void => {};
+    const gate = new Promise<void>((r) => { open = r; });
+    const ac = new AbortController();
+    await db.run(db.k.insertInto("workspace_calls").values({ workspace_id: s.ws, run_id: s.runId, tool: "read", args: "{}", state: "queued", created_at: new Date().toISOString() }));
+    // The first pass finds the queued call's workspace free and waits for the host to be allowed to take it.
+    const host = startWorkspaceHost(withLocalNotify(db), ac.signal, { holder: `${hostname()}:${process.pid}-ab`, sessionOf: () => recording(ran, "ab"), accepting: async () => { asked = true; await gate; return true; } });
+    try {
+      for (let i = 0; i < 1_000 && !asked; i++) await new Promise((r) => setTimeout(r, 10));
+      assert.ok(asked, "the first pass is under way");
+      // The abort comes while that pass runs: no wait is set for it to end.
+      ac.abort();
+      open();
+      for (let i = 0; i < 500 && (host.held.length || !ran.length); i++) await new Promise((r) => setTimeout(r, 10));
+      assert.equal(ran.length, 1, "the pass served the call");
+      assert.deepEqual(host.held, [], "the stopped host holds nothing");
+    } finally {
+      ac.abort();
+      open();
+      await submitCall(db, s.secret, { ok: true, text: "done", model: "claude-opus-4-5", usage: { inputTokens: 1, outputTokens: 1 }, durationMs: 1 });
+    }
+  });
+
   test("a release that comes while a pass reads the leases is not forgotten", { timeout: 120_000 }, async () => {
     const s = await session();
     const ran: { row: number; tool: string; by: string }[] = [];

@@ -731,6 +731,7 @@ lib-docs = { git = "https://github.com/acme/lib", rev = "${OLD}" }
   assert.equal(await highestNeeded(g, c3, [c1, c2]), c2, "on one line: the newest");
   assert.equal(await highestNeeded(g, c3, [c3, c1]), c3);
   assert.equal(await highestNeeded(g, c3, [c2, s1]), m, "on two sides of a merge: the merge that joins them");
+  assert.equal(await highestNeeded(g, c3, [c1, s1]), s1, "beside the main line, one that holds the others: not the merge, which brings c2 along");
   assert.equal(await highestNeeded(g, c3, [c2, loose]), null, "a commit off the default branch is not the train's to move");
   // A commit made after the clone (as one on a fork or a branch the cache never fetched): git cannot place it, and nothing is thrown.
   const absent = commit("absent");
