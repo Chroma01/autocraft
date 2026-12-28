@@ -10,7 +10,7 @@ import { carReadOf, setCarRead } from "../src/train/engine.ts";
 import type { Reach } from "../src/train/ask.ts";
 import type { Rows } from "../src/train/io.ts";
 import { Running } from "../src/train/running.ts";
-import type { Action, Answer, Attempt, CarRead, Commit, Job, Snapshot, Verdict } from "../src/train/types.ts";
+import type { Action, Answer, Attempt, CarRead, Commit, Entry, Job, Snapshot, Verdict } from "../src/train/types.ts";
 import { parseCarRead, type CarReadAsk, type CarReadCause } from "../src/merge/train/car-read-ask.ts";
 import { world, type World } from "./world-db.ts";
 
@@ -151,6 +151,33 @@ test("a test that fails in several checks is taken from the read for each of the
   const s = { ...withChecks(snapshot("red", "on"), [["test", failedWith("a::t1")], ["test-mac", failedWith("a::t1", "a::t2")]]), jobs: [read] };
   const signatures = withReads(s).verdicts.filter(({ source }) => source === "model").map(({ signature }) => signature).toSorted();
   assert.deepEqual(signatures, ["test\na::t1", "test-mac\na::t1"]);
+});
+
+test("a verdict on several tests stays with a PR only for the tests that the read does not object to for it", () => {
+  const failures = [{ id: "F1", check: "test", test: "a::t1" }, { id: "F3", check: "test", test: "a::t2" }];
+  const cause = (more: Partial<CarReadCause>): CarReadCause => ({ failures: ["F1"], cause: "unknown", prs: [], commits: [], why: "it", evidence: [], confidence: 0.9, step: null, stepConfidence: 0.9, missing: "", ...more });
+  const read = (causes: CarReadCause[]): Job => ({ ...pending(TIP, 5), input: { sha: TIP, asked: { call: 1, members: [101, 102], related: [], commits: [TIP], failures } }, result: { call: 1, failures, answer: { causes } } });
+  const base = { ...withChecks(snapshot("named", "on"), [["test", failedWith("a::t1", "a::t2")]]), verdicts: [{ sha: TIP, signature: "test\na::t1\na::t2", cause: "entry", entries: [1, 2], confidence: 0.9, reason: "it", source: "model", at: NOW } as Verdict] };
+  const named = (causes: CarReadCause[]) => withReads({ ...base, jobs: [read(causes)] }).verdicts.filter(({ confidence }) => confidence >= 0.8).map(({ signature, entries }) => [signature, entries]);
+  // Chance for the first test, and nothing said of the second: nobody goes out for the first.
+  assert.deepEqual(named([cause({ cause: "random" }), cause({ failures: ["F3"], cause: "unknown", confidence: 0.3 })]), [["test\na::t2", [1, 2]]]);
+  // PR 101 is blamed for the first test by the read itself: the single check keeps both for the second test alone.
+  assert.deepEqual(named([cause({ cause: "car_pr", prs: [101] }), cause({ failures: ["F3"], cause: "unknown", confidence: 0.3 })]).toSorted(), [["test\na::t1", [1]], ["test\na::t2", [1, 2]]]);
+  // The read says nothing against either: the verdict is as it was.
+  assert.deepEqual(named([cause({ failures: ["F3"], cause: "unknown", confidence: 0.3 })]), [["test\na::t1\na::t2", [1, 2]]]);
+  // The question of the single check stays answered under its own signature.
+  const all = withReads({ ...base, jobs: [read([cause({ cause: "random" })])] }).verdicts;
+  assert.ok(all.some(({ signature, source }) => signature === "test\na::t1\na::t2" && source === "model"));
+});
+
+test("with `on` the rerun that checks a PR which went out earlier waits for the read of the car too", () => {
+  const out: Entry = { id: 3, pr: 103, sha: "sha3", seq: 3, rode: true, admittedAt: NOW - 60 * MIN, approval: { by: "ann", at: NOW - 60 * MIN, how: "merge" }, needsPin: null, state: "out", carId: null, cleared: [],
+    out: { reason: "culprit", evidence: "x", failure: { sha: TIP, signature: "test\na::t1", source: "model" } } };
+  const s = (carRead: "watch" | "on", jobs: Job[]): Snapshot => ({ ...snapshot("red", carRead), culprits: [out], jobs });
+  const reruns = (one: Snapshot) => decide(one, NOW).filter((act) => act.do === "rerun");
+  assert.deepEqual(reruns(s("on", [pending(TIP, 5)])), []);
+  assert.ok(reruns(s("on", [pending(TIP, 20)])).length > 0, "after the wait it runs again");
+  assert.ok(reruns(s("watch", [])).length > 0, "with `watch` nothing waits");
 });
 
 test("with `on` the step after the end of the wait for a read is planned, whatever else happens", () => {

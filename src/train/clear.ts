@@ -2,6 +2,7 @@
 import type { Entry } from "./types.ts";
 import { asCarCheck, checkedFailures, code, crateless, isAmong } from "./car-check-rules.ts";
 import { failedOnce, failuresIn, goneSince, lastIsOwn, namedIn, rerunOf, testsOwnCode, type Failed } from "./checks.ts";
+import { readMayStillCome } from "./car-read-verdicts.ts";
 import { baseTrees, isLive, proof, rerun, tell, type View } from "./view.ts";
 
 /**
@@ -47,7 +48,9 @@ export function clearByRerun(v: View): void {
     const again = rerunOf(failure.signature, tip.checks.value, v.s.train, v.now, v.summaries);
     // While the commit is a car's, the rerun names what hangs, and nothing else that blocks it. Later the clean-up cancels the run first.
     const hangs = v.line.some(({ car, reading }) => car.tip.sha === tip.sha && reading?.stuck.length);
-    if (again === "to start" || (again === "blocked" && hangs))
+    // A car that waits for its read runs nothing again (car-read-verdicts.ts).
+    const waits = v.line.some((one) => one.car.tip.sha === tip.sha && readMayStillCome(v, one));
+    if (!waits && (again === "to start" || (again === "blocked" && hangs)))
       rerun(v, tip.sha, failedOnce(failure.signature, tip.checks.value, v.s.train), "it may be flaky, and the entry it took out innocent");
     if (again !== "passed" || !lastIsOwn(failure.signature, tip, v.s.train)) continue;
     admitAgain(v, culprit, failure.signature, "the check it went out for passed when it ran again on the same commit");

@@ -78,17 +78,23 @@ export function withReads(s: Snapshot): Snapshot {
   const reads = s.train.carRead === "on" ? answered(s.jobs) : [];
   if (!reads.length) return s;
   const prOf = (id: number) => s.entries.find((entry) => entry.id === id)?.pr;
-  const corrected = s.verdicts.map((verdict): Verdict => {
+  const corrected = s.verdicts.flatMap((verdict): Verdict[] => {
     const read = reads.find(({ sha }) => sha === verdict.sha);
-    if (!read || verdict.cause !== "entry" || verdict.source !== "model" || isCarCheck(verdict.signature)) return verdict;
-    const [, ...tests] = verdict.signature.split("\n");
-    const agrees = (pr: number | undefined) => pr === undefined || tests.some((test) => {
+    if (!read || verdict.cause !== "entry" || verdict.source !== "model" || isCarCheck(verdict.signature)) return [verdict];
+    const [check, ...tests] = verdict.signature.split("\n");
+    // The tests of the signature that the read does not object to for this PR. An entry stays only for these, not for the others.
+    const supports = (pr: number | undefined) => tests.filter((test) => {
+      if (pr === undefined) return true;
       const causes = causesOf(read, test);
       return !causes.some((cause) => settles(read, cause)) && causes.every(({ cause, prs }) => cause === "unknown" || prs.includes(pr));
     });
-    const entries = verdict.entries.filter((id) => agrees(prOf(id)));
-    if (entries.length === verdict.entries.length) return verdict;
-    return entries.length ? { ...verdict, entries } : { ...verdict, cause: "unknown", entries, confidence: 0, reason: "The read of the whole car finds another cause." };
+    const kept = verdict.entries.map((id) => ({ id, tests: supports(prOf(id)) })).filter((one) => one.tests.length > 0);
+    if (kept.length === verdict.entries.length && kept.every((one) => one.tests.length === tests.length)) return [verdict];
+    if (!kept.length) return [{ ...verdict, cause: "unknown", entries: [], confidence: 0, reason: "The read of the whole car finds another cause." }];
+    const groups = Map.groupBy(kept, (one) => one.tests.join("\n"));
+    const narrowed = [...groups].map(([names, group]): Verdict => ({ ...verdict, signature: [check, ...names.split("\n")].join("\n"), entries: group.map((one) => one.id) }));
+    // The question of the single check stays answered under its own signature (decide.ts modelMayStillAnswer), whom it named or not.
+    return narrowed.some((one) => one.signature === verdict.signature) ? narrowed : [{ ...verdict, cause: "unknown", entries: [], confidence: 0, reason: "The read of the whole car finds another cause for some of its tests." }, ...narrowed];
   });
   return { ...s, verdicts: [...reads.flatMap((read) => read.causes.flatMap((cause) => verdictsOf(s, read, cause))), ...corrected] };
 }
