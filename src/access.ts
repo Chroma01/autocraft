@@ -182,7 +182,8 @@ function accessOf(repo: string, role: Role | null, known: RepoLevel | undefined)
   if (role === "operator") return { repo, level: "write", source, lowered: null };
   const lowered = known?.lowered ?? null;
   const own = source && capped(source, known?.cap);
-  return { repo, level: lowered === "none" ? "none" : own && capped(own, lowered), source, lowered };
+  // A lowering or the access list's removal to none counts whether or not GitHub's level was ever read.
+  return { repo, level: lowered === "none" || known?.cap === "none" ? "none" : own && capped(own, lowered), source, lowered };
 }
 
 /** Every person's level on every tracked repo, from one read of what is already known. */

@@ -26,7 +26,7 @@ export function takeoverAtOf(clock: string | null | undefined, hours: number): s
  * The version of the rules a takeover reads a review by: whose words count, and what it says was left out. The points of a reading are
  * stored with it (TakeoverResult.reading), and points stored with another are never proven or dismissed on: raise it when the rules change.
  */
-export const TAKEOVER_READING = 2;
+export const TAKEOVER_READING = 3;
 
 const idsOf = (reviews: readonly Pick<StandingReview, "id">[]): string => reviews.map((r) => r.id).sort().join(",");
 
