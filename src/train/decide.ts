@@ -15,7 +15,7 @@ import { finishLanding, headAgrees, land, mayLand, merge, readAgain, type Landin
 import { OWN_READ, ownLanding, tipOfOwn } from "./own.ts";
 import { overdue, settled, waitedLong } from "./retry.ts";
 import { deadCar, isBlocked, isTurned, unexplained } from "./search.ts";
-import { inTurn } from "./turns.ts";
+import { inTurn, isSuspected, onlyBelow } from "./turns.ts";
 import {
   CONFIDENT, DAY_MS, ask, baseOf, causes, codeUnder, entryOf, excused, firstSeen, isLive, jobKey, logsGivenUp, look, mayTry, nextId, no, proof, pullOf,
   proofOn, readOf, refusedForGood, rerun, resolutionOf, riders, runIsOver, tell, under, usedNow, yes, type Placed, type View,
@@ -120,18 +120,6 @@ function named(v: View, entry: Entry): Exit | null {
 }
 
 /**
- * The verdict also names an entry of the failed car itself, and this one rode in a car below. Two changes that fail only together fail
- * where the later one joins: without that one the car below is fine, and its own CI says so if it is not.
- */
-function onlyBelow(v: View, verdict: Verdict, entry: Entry): boolean {
-  if (verdict.entries.length < 2) return false;
-  const car = v.line.find(({ car }) => car.tip.sha === verdict.sha)?.car.members;
-  const built = v.s.jobs.flatMap((job) => (job.kind === "build" && job.result?.tip.sha === verdict.sha ? [job.result.placed] : []))[0];
-  const own = car ?? built ?? [];
-  return !own.includes(entry.id) && verdict.entries.some((id) => own.includes(id));
-}
-
-/**
  * The run it speaks of has ended and still fails with one of these, and the default branch does not. The failure of a car that is gone is
  * compared with a live car's base only when both stood on the same code: a base repaired since would make the old base's failure the
  * entry's. Of a setup failure the model knows no more than the machine: there its word only says which entry, once the base has proven
@@ -184,7 +172,8 @@ function headFirst(v: View, line: Placed[]): boolean {
 /**
  * The same cars without what went out, in one transaction once the lowest with members is built. The members of those that are not built yet
  * wait, and formCar takes the build that is asked for here. While paused it makes no car, so the line is replaced as a whole. After a second
- * loss the bottom is halved.
+ * loss the bottom is halved. A car above the lowest goes before its run has ended, and what its verdicts name so far is not proven: that
+ * entry waits for its turn again (inTurn), or it would break the successor for all others in it.
  */
 function replace(v: View, from: number, cause: "conflict" | "member out" | "split", why: string): void {
   const placed = v.line.slice(from), old = placed.map(({ car }) => car);
@@ -194,7 +183,7 @@ function replace(v: View, from: number, cause: "conflict" | "member out" | "spli
   const first = old[0];
   if (!first || (onHead && !head)) return;
   const groups: Group[] = old.map((car, i) => ({
-    members: riders(v, car), replaces: car.id,
+    members: riders(v, car).filter((id) => i === 0 || !isSuspected(v, id, old)), replaces: car.id,
     sync: onHead ? (i === 0 && below ? head : null) : (car.sync?.sha ?? null),
     ...(isTurned(placed[i]?.tip) ? { again: car.createdAt } : {}),
   }));
