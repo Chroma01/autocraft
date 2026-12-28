@@ -134,6 +134,13 @@ test("the pass answers through the core: the part is planned, the approval and t
   const waiting = (login: string) => applyCommands(waits, [{ ...KEEP, chosen: true }], { login, at: NOW, via: login === AUTO_RULE ? "auto" : "github" },
     { question: question({}, [KEEP]), head: "h1", live: { pushing: null, readOnly: [] }, author: "lee", holds: [{ source: "after", item: { repo: "app", number: 7 } }] } as unknown as Parameters<typeof applyCommands>[3]);
   assert.deepEqual([waiting(AUTO_RULE).row.after, waiting("mira").row.after], [waits.after, undefined]);
+  // A wait a person sets after AutoCraft's answer queued work takes that work back too, to start once the item has landed; their own queued work goes on.
+  const queued = (requestedBy: Task["requestedBy"]) => ({ task: { id: 61, item: ITEM, kind: "do", scope: "push", pushes: true, instruction: "x", trigger: { chose: "Keep both sides." }, requestedBy } as unknown as Task, claimed: false });
+  const waitFor = (requestedBy: Task["requestedBy"]) => applyCommands(row, [{ word: "after", on: [{ repo: "app", number: 7 }] }], MIRA,
+    { question: null, head: "h1", live: { pushing: queued(requestedBy), readOnly: [] }, author: "lee", holds: [] } as unknown as Parameters<typeof applyCommands>[3]);
+  const own = waitFor({ login: AUTO_RULE, at: NOW, via: "auto" }), persons = waitFor(MIRA);
+  assert.deepEqual([own.cancel, own.row.requests.map((x) => [x.kind, x.trigger.chose, x.headAtStart])], [[61], [["do", "Keep both sides.", null]]]);
+  assert.deepEqual([persons.cancel, persons.row.requests], [[], []]);
   const again = answer(question({ rule: "dropped-work", head: null } as Partial<Cause>, []), [{ word: "do", instructions: "rename it", form: "push", chosen: true }]);
   assert.deepEqual([again.tasks.map((x) => x.trigger.owed), again.row.droppedWork], [dropped, null], "the record moves to the task that runs the work again");
   const asker = { id: 41, item: ITEM, kind: "do", scope: "push", pushes: true, instruction: "rename it", trigger: {}, requestedBy: MIRA } as unknown as Task;
@@ -149,6 +156,19 @@ test("the pass answers through the core: the part is planned, the approval and t
   const beside = applyCommands({ ...row, droppedWork: dropped }, [{ word: "update" }, { word: "fix", parts: [1] }], { login: AUTO_RULE, at: NOW, via: "auto" },
     { question: question({}, []), asker, head: "h1", live: { pushing: null, readOnly: [] }, author: "lee" } as unknown as Parameters<typeof applyCommands>[3]);
   assert.deepEqual([[...beside.tasks, ...beside.row.requests].map((x) => [x.kind, x.trigger.owed]), beside.row.droppedWork], [[["conflict", undefined]], dropped]);
+  // The asker's task ended by asking, so the row holds no record yet: the answer makes one, since nothing runs that work.
+  const unrecorded = applyCommands(row, [{ word: "update" }, { word: "fix", parts: [1] }], { login: AUTO_RULE, at: NOW, via: "auto" },
+    { question: question({}, []), asker, head: "h1", live: { pushing: null, readOnly: [] }, author: "lee" } as unknown as Parameters<typeof applyCommands>[3]);
+  assert.deepEqual([[...unrecorded.tasks, ...unrecorded.row.requests].map((x) => x.trigger.owed), unrecorded.row.droppedWork?.map((d) => [d.by, d.words])], [[undefined], [["mira", "rename it"]]], "the merge keeps waiting for the work no task runs");
+  // Try again of a task a chosen answer ran again is that answer: the task runs again with its own instruction and the option.
+  const rerunning = { ...asker, instruction: "rename it\n\nmira chose the recommended option of the open question.", trigger: { chose: "Keep both sides.", asked: "Which side?" } } as unknown as Task;
+  const tryAgain: Command = { word: "answer", instructions: "Keep both sides.", chosen: true };
+  for (const login of [AUTO_RULE, "mira"]) {
+    const again2 = applyCommands(row, [tryAgain], { login, at: NOW, via: login === AUTO_RULE ? "auto" : "github" },
+      { question: question({ kind: "failed-twice", task: "do" } as Partial<Cause>, [tryAgain]), asker: rerunning, head: "h1", live: { pushing: null, readOnly: [] }, author: "lee" } as unknown as Parameters<typeof applyCommands>[3]);
+    const task = [...again2.tasks, ...again2.row.requests][0];
+    assert.deepEqual([task?.kind, task?.instruction?.startsWith("rename it"), task?.trigger.chose], ["do", true, "Keep both sides."], `the retry keeps the task's own instruction: ${login}`);
+  }
   assert.deepEqual([row.approved?.login, row.approved?.head, row.seenHead], ["mira", "h0", "h0"], "nobody saw a newer head");
   const lines = await w.rows("SELECT actor, line FROM item_events WHERE number = 1 AND kind = 'answer'") as { actor: string | null; line: string }[];
   assert.equal(lines[0]?.actor ?? null, null, "the history shows AutoCraft's act, not the approver's");

@@ -1367,7 +1367,8 @@ test("Try again on a failed-twice do or plan task carries the instruction it rer
   assert.ok(choseAsk.options?.[0]?.commands.some((c) => c.word === "do" && c.instructions === "keep both sides" && c.chosen), "work a chosen option described is what runs again, still marked as a model's words");
   // A task an answer ran again with the option keeps its own instruction beside the choice: its Try again runs it as it was.
   const rerunAsk = failedTwiceAsk({ ...base, kind: "do", instruction: "rename foo to bar\n\nmira chose the recommended option of the open question.", trigger: { chose: "keep both sides", asked: "Which side?" } }, 7);
-  assert.deepEqual(rerunAsk.options?.[0]?.commands, [{ word: "yes" }]);
+  assert.deepEqual(rerunAsk.options?.[0]?.commands, [{ word: "answer", instructions: "keep both sides", chosen: true }], "an answer runs the task again with its instruction and the option beside it");
+  assert.ok(!rerunAsk.recommendation.some((c) => c.word === "do"), "no `do` of the option's words alone");
   const planAsk = failedTwiceAsk({ ...base, kind: "plan", instruction: "split it in two" }, 8);
   assert.deepEqual(planAsk.options?.[0]?.commands, planAsk.recommendation, "a plan's Try again is its own command");
   assert.deepEqual(failedTwiceAsk({ ...base, kind: "review", instruction: null }, 9).options?.[0]?.commands, [{ word: "yes" }]);

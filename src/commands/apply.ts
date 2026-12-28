@@ -497,6 +497,16 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
     return owed ? { owed } : {};
   };
   /**
+   * Work AutoCraft's own answer does not run again (an update beside a fix): the asker's work stays on the row as work that did not
+   * run, so the merge keeps waiting for it. A task that ended by asking left no such record, so it is made here.
+   */
+  const keepAsked = (): void => {
+    if (by.login !== AUTO_RULE) return;
+    const asked = askersWork && askedWork(askersWork) ? droppedOf(askersWork, t("the answer to its question ran an update and a fix instead"), by.at) : undefined;
+    askersWork = null;
+    if (asked && !r.droppedWork?.some((d) => d.words === asked.words)) r.droppedWork = [...(r.droppedWork ?? []), asked];
+  };
+  /**
    * A push `do` (or free words that become one) that answers a review's recommendation on a PR, in place of it: the question and the
    * parts that recommendation names for fixing that are still open (every listed and planned part for a fix-up). Its push owes a
    * fix-check of those parts (src/item/facts.ts owesCheck), whose end marks the ones it made fixed. Nothing when the answer runs a
@@ -811,8 +821,11 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         // with no model, or conflicts a model resolves. Its key ties the work after it to this update, not to another message's.
         const key = `${by.via}:${by.login}:${by.at}:${++updates}`;
         // Work after the update in the same answer owes the asker's work itself. A fix beside it does not run that work, and the update
-        // would end the hold without it: the record stays on the row, and the hold with it.
-        const owed = list.some((x) => x.word === "answer" || x.word === "fix" || (x.word === "do" && x.form === "push")) ? {} : owedFor(null);
+        // would end the hold without it: the record stays on the row (made there when the question left none), and the hold with it.
+        const runsAsked = list.some((x) => x.word === "answer" || (x.word === "do" && x.form === "push"));
+        const holds = !runsAsked && list.some((x) => x.word === "fix");
+        if (holds) keepAsked();
+        const owed = runsAsked || holds ? {} : owedFor(null);
         placePushing({ item: row.item, kind: "conflict", scope: null, pushes: pushesOf("conflict", null), instruction: null, trigger: { replyTo, update: key, ...owed }, requestedBy: by, headAtStart: o.head },
           t("update {ref} with its default branch", { ref: refText(row) }));
         updating = key;
@@ -918,6 +931,15 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         r.ignored = r.ignored.filter((x) => !(x.item && on.some((k) => itemId(k) === itemId(x.item!))));
         // The tasks AutoCraft queued for the work and no run took wait too: next() queues them again once the items have landed.
         for (const x of [o.live.pushing, ...o.live.readOnly]) if (x && !x.claimed && x.task.requestedBy === null && !replaced.includes(x.task.id)) replaced.push(x.task.id);
+        // So do those AutoCraft's own answer queued (src/item/standing.ts): next() does not start them again, so they go back to the
+        // requests, which it starts once the items have landed. A person's own queued work goes on.
+        for (const x of [o.live.pushing, ...o.live.readOnly]) {
+          const q = x?.task.requestedBy;
+          if (!x || x.claimed || !q || q.login !== AUTO_RULE || q.via !== "auto" || replaced.includes(x.task.id)) continue;
+          replaced.push(x.task.id);
+          const { item, kind, scope, pushes, instruction, trigger } = x.task;
+          r.requests = [...r.requests, { item, kind, scope, pushes, instruction, trigger, requestedBy: q, headAtStart: null }];
+        }
         lines.push(t("Waits for {items} to land before the work starts.", { items: on.map(itemId).join(", ") }));
         break;
       }
@@ -937,7 +959,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   }
   // Work a person asked for that did not run holds the merge (ItemRow.droppedWork) until a person merges, sends work, or answers
   // its question. AutoCraft's own answer (src/item/standing.ts) moves the record to the task
-  // that runs the work again (owedFor).
+  // that runs the work again (owedFor), or leaves it on the row when no task does (keepAsked).
   const answersDropped = o.question?.cause.kind === "decision" && o.question.cause.rule === "dropped-work" && answersQuestion(commands);
   const ended = by.login === AUTO_RULE ? r.droppedWork?.length === 0 : r.droppedWork?.length && (answersDropped || list.some(endsDropped));
   if (ended) {
