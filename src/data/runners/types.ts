@@ -45,6 +45,8 @@ export type CallSummary = {
   queuedSince: number | null;
   /** When the call was last leased (ms). */
   leasedAt: number | null;
+  /** The call whose harness session it continues (a follow-up), else null. */
+  parentId: number | null;
 };
 /** A queued call as claims read it: items parsed, the repos it names, plus the fields the queue view shows. */
 export type QueuedCall = {

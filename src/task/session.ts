@@ -18,7 +18,7 @@ import { outsideAccess, writersDiscussion, writersOf } from "./review/outside-ac
 import { DISCUSSION_QUERY, discussionPeople, fitDiscussion, ISSUE_DISCUSSION_QUERY, liveEntries, openFindings, outsideFindings, type LivePr, type Writers } from "./review/discussion.ts";
 import { IssueTextUnreadError, issueTextUnreadEnd, pinnedIssue } from "./pinned-issue.ts";
 import {
-  addGateRecord, bindTaskSession, recordTurn, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, liveSessions, loadPassRecord, loadSteerRecord, loadTask, loginCutsOf, markStop, noteRun,
+  addGateRecord, bindTaskSession, recordTurn, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, liveSessions, loadFirstCallId, loadPassRecord, loadSteerRecord, loadTask, loginCutsOf, markStop, noteRun,
   runsOf, savePassRecord, sessionItems, sessionsOf, stopsOfRuns, taskStops, beginStage, endStage, loadStage, loadStagesOf, restartStage, type SessionItem,
 } from "../data/task/index.ts";
 import { gateStage, gateStageOf, inStage, stageRef, type GateStageData, type GateStageRow } from "./journal.ts";
@@ -39,7 +39,7 @@ import { CloneIncompleteError, NAMED_MISSING } from "../build/clone-repair.ts";
 import { isNodeToolchain, repoToolchain, toolchainsOf, type ToolchainChoice } from "../build/toolchain-choice.ts";
 import { finishCallRun, finishCallRunWith } from "../agents/runs.ts";
 import { GivenBackError, NoTakerError, StoppedError, WaitLimitError } from "../agents/call.ts";
-import { giveBackCheck, loadPassRouter, runLane, TURN_QUEUE_WAIT_MS } from "../runner/core-route.ts";
+import { giveBackCheck, loadPassRouter, roomElsewhere, runLane, TURN_QUEUE_WAIT_MS } from "../runner/core-route.ts";
 import { readFailure } from "./ci-logs.ts";
 import { buildTestLog, PackagesMissingError } from "./build-check.ts";
 import { wholeReplyJson } from "../core/reply-json.ts";
@@ -135,6 +135,8 @@ export type TurnRequest = {
    * (src/build/workspace-call.ts), and waits in the queue for runner room as long as it takes, with no wait limit.
    */
   sibling?: { login: string };
+  /** A review's specialist pass (PassContext.turn), a sibling or not: never given back for room on another runner (rebindsWhenFull). */
+  pass?: true;
   /** For `adopt`: the session the call continues and the prompt it was queued with, as the run's wake read them (RunRows); read again when absent. */
   origin?: CallOrigin;
   /** For `adopt`: whether the run took the call back already, with the other calls its wake found open (adoptCalls); taken here when absent. */
@@ -1057,7 +1059,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
           };
           try {
             r = await deps.turn({
-              db, session: s, task, run, workspace: at, prompt, resume: from, readOnly: !task.pushes, as: where?.as ?? as, ...(queued && { queued }), ...(adopt !== undefined && { adopt }), ...(fresh !== undefined && { fresh }),
+              db, session: s, task, run, workspace: at, prompt, resume: from, readOnly: !task.pushes, as: where?.as ?? as, pass: true, ...(queued && { queued }), ...(adopt !== undefined && { adopt }), ...(fresh !== undefined && { fresh }),
               ...(adopt !== undefined && adopted !== undefined && { adopted }),
               ...(input.reference && { reference: true }), ...(input.consumers?.length && { consumers: true }), ...(where && { sibling: { login: where.login } }),
             });
@@ -1975,6 +1977,16 @@ function turnLane(o: TurnRequest): { login: string; lane: ReturnType<typeof runL
   return { login, lane, own: lane === "own", interactive: lane === "interactive" };
 }
 
+/**
+ * Whether a turn's queued call may go back while its bound runner is full and another login could take the task (giveBackCheck
+ * `elsewhere`): the run's first call only (`firstCallId`, task_runs.first_call_id, names no other call), so no work of the run is
+ * given up; one that continues no harness session (`call` has no parent; undefined when it could not be read), in a slot. Never a
+ * specialist pass, which its review would count as failed instead of binding it again, nor a call on the own or interactive lane. Pure.
+ */
+export function rebindsWhenFull(o: Pick<TurnRequest, "pass" | "sibling">, lane: ReturnType<typeof runLane>, call: { id: number; parentId: number | null } | undefined, firstCallId: string | null): boolean {
+  return !o.pass && !o.sibling && lane === "slots" && call?.parentId === null && (firstCallId === null || firstCallId === String(call.id));
+}
+
 /** The workspace call one turn queues (a follow-up of `parent` when given): prompt, model, limits, servers and tools. */
 export async function turnCallRequest(db: Db, p: SessionPrompt, o: TurnRequest, parent: string | null): Promise<WorkspaceCallRequest> {
   const { login, own, interactive } = turnLane(o);
@@ -2043,20 +2055,42 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
   // A turn whose runner is in any other state at that limit (room but not taking it, offline or not ready for under 2 minutes, or
   // busy or at its limit at the last look after an earlier look of the wait found it not full) ends as NO_ROOM, its error naming that state; so does an own-lane call, which uses no slots. A sibling pass
   // sets no queue limit and waits for room on its runner however long the queue is: a busy runner is a wait, not a failure.
-  const giveBack = giveBackCheck(db, login, o.task.item.repo, tier, lane, TURN_QUEUE_WAIT_MS, o.task.restricted === true);
+  // The run's first call, when fresh (rebindsWhenFull), needs no harness session on its runner: while that runner is full and
+  // another login could take the task now (roomElsewhere), it goes back after GIVE_BACK_AFTER_MS as GIVEN_BACK, without a
+  // cool-off, and is bound again. A restricted review's turn stays with its starter's restricted Task Runner all the same
+  // (giveBackCheck). `rebinds`: whether that holds for the call `waited` on now, read when its runner is first found full (null
+  // before), so a turn whose runner has room, and a specialist pass, read nothing for it.
+  let waited = 0, rebinds: boolean | null = null;
+  const room = roomElsewhere(db, o.task, login);
+  const elsewhere = async (nowMs: number): Promise<boolean> => {
+    if (o.pass) return false;
+    if (rebinds === null) {
+      const [calls, firstCallId] = await db.together(() => Promise.all([loadCalls(db, [waited]), loadFirstCallId(db, o.run.id)]));
+      rebinds = rebindsWhenFull(o, lane, calls.get(waited), firstCallId);
+    }
+    return rebinds && await room(nowMs);
+  };
+  const giveBack = giveBackCheck(db, login, o.task.item.repo, tier, lane, TURN_QUEUE_WAIT_MS, o.task.restricted === true, elsewhere);
   // A follow-up waits for its session's runner while that runner is connected, as long as a fresh call would: the fresh call is
   // bound to the same runner.
   // While the call waits for a Task Runner, or one runs it, its job may park (src/runner/park.ts): the call's end, its return to the
   // queue, or the task's stop wakes it, and the resumed run adopts the call (cutOff, or a pass's record). A queued call does not park
   // while the bound runner may be giving it back; it does while it waits for the known end of its runner's hold (giveBack.holding).
+  // Nothing wakes a parked job when room opens on another runner, so one whose call may go back for that looks again at the
+  // ordinary recheck (PARK_RECHECK_MS), like any parked call.
   const wait = (callId: number) => {
+    // Asked again for each call waited on: the fresh call after a refused or withdrawn resume may go back where the resume could not.
+    waited = callId;
+    rebinds = null;
     const check = parkPoint([wakeKey.call(callId), wakeKey.task(o.task.id)]);
     return {
       log: () => {}, ...(!o.sibling && { maxWaitMs: TURN_QUEUE_WAIT_MS }), giveBack, stickyCap: false, keepReply: true,
       ...(check && { park: async (due: number, leased?: boolean) => {
         if (leased) await check(Date.now() + PARK_LEASED_RECHECK_MS);
         // A held call wakes at its hold's end, so the give-back wait that follows counts from then, not from a later look.
-        else if (!giveBack.unable() || giveBack.holding()) await check(Math.min(due, Date.now() + PARK_RECHECK_MS, giveBack.holdEnd() ?? Infinity));
+        else if (!giveBack.unable() || giveBack.holding()) {
+          await check(Math.min(due, Date.now() + PARK_RECHECK_MS, giveBack.holdEnd() ?? Infinity));
+        }
       } }),
     };
   };
