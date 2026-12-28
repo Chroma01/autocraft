@@ -6,14 +6,20 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { handleMcp, type McpEnv } from "../src/dash/mcp/index.ts";
 import { createToken, listTokens } from "../src/dash/mcp/tokens.ts";
+import { addLogin } from "../src/access.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { SCRATCH } from "./scratch.ts";
+import { grantWrite } from "./helpers/writers.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const db = await connectDb(join(mkdtempSync(join(SCRATCH, "mcp-tokens-")), "t.db"));
+for (const login of ["mia", "zed"]) {
+  await addLogin(db, "cli", login, "maintainer", null);
+  await grantWrite(db, login);
+}
 
 const env = (canAnswer: boolean, credential: McpEnv["credential"] = "connector"): McpEnv => ({
-  db, baseUrl: null, credential, canAnswer, expensive: () => 0,
+  db, baseUrl: null, credential, canAnswer, expensive: () => 0, commandItems: () => 0,
   user: async () => ({ login: "mia", role: "maintainer", canWrite: async () => true, canRead: async () => true }) as never,
 });
 const call = (e: McpEnv, name: string, args: unknown) => handleMcp(e, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) as Promise<{ result: { isError?: boolean; content: { text: string }[] } }>;

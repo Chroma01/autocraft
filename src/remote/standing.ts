@@ -22,8 +22,8 @@ export async function settlesLive(db: Db, login: string, repo: string, read: Ref
   const load = async () => (await loadActFacts(db, [{ login, repo }])).get(permKey(login, repo));
   const identity = o.accepted ? "app" : await githubIdentity(db);
   const f = await load();
-  if (standing(f && { ...f, perm: null }, identity) === "no") return "no";
-  const age = f?.perm ? Date.now() - Date.parse(f.perm.checkedAt) : NaN;
+  if (standing(f && { ...f, perm: f.perm && { ...f.perm, source: null } }, identity) === "no") return "no";
+  const age = f?.perm?.source ? Date.now() - Date.parse(f.perm.source.checkedAt) : NaN;
   if (!(age < PERM_READ_TTL)) {
     let r: AppPermission;
     try { r = await read(db, login, repo); } catch (e) { r = { kind: "error", why: (e as Error).message }; }

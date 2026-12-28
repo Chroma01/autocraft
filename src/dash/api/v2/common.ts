@@ -7,7 +7,7 @@ import { readerOf, type Reader } from "./reader.ts";
 import type { Db } from "../../../db/index.ts";
 import type { Req } from "../../types.ts";
 import { blankIfHidden } from "../visible.ts";
-import type { ItemDuplicate, ItemFacts, ItemResponse, ItemRunnerReason, ItemsRow, QuestionShape, StateFields } from "./shapes.ts";
+import type { ItemDuplicate, ItemFacts, ItemResponse, ItemRunnerReason, ItemsRow, QuestionShape, ReassignShape, StateFields } from "./shapes.ts";
 
 export const refOf = (i: ItemKey): string => `${i.repo}#${i.number}`;
 
@@ -15,7 +15,9 @@ export const stateFields = (v: View): StateFields => ({
   label: v.label, line: v.line, delayed: v.delayed, state: v.state, goal: v.goal, fullReview: v.fullReview, weight: v.weight, people: v.people, queue: v.queue, task: v.task,
 });
 
-export const questionShape = (q: NonNullable<View["question"]>): QuestionShape => ({ id: q.id, askedAt: q.askedAt, kind: q.kind, text: q.text, yesRuns: q.yesRuns, yesLine: q.yesLine, options: q.options });
+export const questionShape = (q: NonNullable<View["question"]>): QuestionShape => ({
+  id: q.id, askedAt: q.askedAt, kind: q.kind, text: q.text, yesRuns: q.yesRuns, yesLine: q.yesLine, options: q.options, ...(q.planFeedback ? { planFeedback: true as const } : {}),
+});
 
 const NO_CARD: ItemCardFacts = { title: "", author: null, url: null, githubState: "", draft: false, createdAt: null, updatedAt: null, head: null };
 export const factsOf = (card: ItemCardFacts | undefined): ItemFacts => { const { head: _head, ...facts } = card ?? NO_CARD; return facts; };
@@ -61,21 +63,21 @@ export function veilRow(r: Reader, x: { v: View; card: ItemCardFacts | undefined
  * The item page's response for the reader: in full, or veiled (a quiet pull request for a reader without internals). `runners`
  * (taskRunnerReasons) names logins and goes to staff only.
  */
-export function veilItem(r: Reader, x: { v: View; card: ItemCardFacts | undefined; canAct: boolean; talk: Talk | null; duplicates: ItemDuplicate[]; heldOutside: boolean; runners?: ItemRunnerReason[] }): ItemResponse {
+export function veilItem(r: Reader, x: { v: View; card: ItemCardFacts | undefined; canAct: boolean; talk: Talk | null; duplicates: ItemDuplicate[]; heldOutside: boolean; runners?: ItemRunnerReason[]; reassign?: ReassignShape | null }): ItemResponse {
   const { v } = x;
-  if (veiled(r, v.item)) return { ...veiledBase(v.item, v.kind, v.label), parts: [], link: null, plan: null, planned: false, investigation: null, canAct: false, talk: null, duplicates: [], heldOutside: false, wait: null };
+  if (veiled(r, v.item)) return { ...veiledBase(v.item, v.kind, v.label), parts: [], link: null, plan: null, planned: false, investigation: null, breaks: [], canAct: false, reassign: null, talk: null, duplicates: [], heldOutside: false, wait: null };
   return {
     item: v.item, kind: v.kind, ...factsOf(x.card), ...stateFor(stateFields(v), r),
-    question: v.question ? questionShape(v.question) : null, head: headOf(x.card), parts: v.parts, link: v.link, plan: v.plan, planned: v.planned, investigation: v.investigation ?? null, canAct: x.canAct, talk: x.talk,
-    duplicates: x.duplicates.filter((d) => !veiled(r, d.item)), heldOutside: x.heldOutside, wait: waitFor(v.wait, r),
-    ...(r.staff && x.runners?.length && { runners: x.runners }),
+    question: v.question ? questionShape(v.question) : null, head: headOf(x.card), parts: v.parts, link: v.link, plan: v.plan, planned: v.planned, investigation: v.investigation ?? null, breaks: (v.breaks ?? []).filter((b) => r.sees(b.consumer)), canAct: x.canAct, reassign: x.reassign ?? null, talk: x.talk,
+    duplicates: x.duplicates.filter((d) => !veiled(r, d.item)), heldOutside: x.heldOutside, wait: waitFor(v.wait, r, v.item.repo),
+    ...(r.inside(v.item.repo) && x.runners?.length && { runners: x.runners }),
   };
 }
 
-/** The wait line as the reader may read it: the order key for staff only, and none that names a repo hidden from the reader. */
-export function waitFor(w: View["wait"], r: Pick<Reader, "staff" | "sees">): ItemResponse["wait"] {
+/** The wait line as the reader may read it: the order key with the repo's internals only, and none that names a repo hidden from the reader. */
+export function waitFor(w: View["wait"], r: Pick<Reader, "inside" | "sees">, repo: string): ItemResponse["wait"] {
   if (!w || !r.sees(w.text)) return null;
-  return { text: w.text, order: r.staff && r.sees(w.order) ? w.order : null };
+  return { text: w.text, order: r.inside(repo) && r.sees(w.order) ? w.order : null };
 }
 
 /** The facts and state of a list entry elsewhere (Home, the merge queue) as the reader may see them: blank for a veiled item. */

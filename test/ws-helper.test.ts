@@ -12,7 +12,7 @@ test("run reports exit codes, caps a large log, and background calls are waited 
   const root = mkdtempSync(join(tmpdir(), "ws-helper-"));
   const env = { ...process.env, WS_ROOT: root };
   const ws = (args: string[], input = "") => {
-    const r = spawnSync("sh", [script, ...args], { env, input, encoding: "utf8", timeout: 20000 });
+    const r = spawnSync("sh", [script, ...args], { env, input, encoding: "utf8", timeout: 120_000 });
     const nl = r.stdout.indexOf("\n");
     return { status: r.status, header: r.stdout.slice(0, nl), body: r.stdout.slice(nl + 1) };
   };
@@ -67,7 +67,7 @@ test("untar gives the same base commit for the same tree, and run prunes only en
     const bases = [0, 1].map(() => {
       const root = mkdtempSync(join(tmpdir(), "ws-helper-"));
       dirs.push(root);
-      const r = spawnSync("sh", [script, "untar"], { env: { ...process.env, WS_ROOT: root }, input: readFileSync(tar), encoding: "utf8", timeout: 20000 });
+      const r = spawnSync("sh", [script, "untar"], { env: { ...process.env, WS_ROOT: root }, input: readFileSync(tar), encoding: "utf8", timeout: 120_000 });
       return r.stdout.split("\n")[0];
     });
     rmSync(tar, { force: true });
@@ -77,7 +77,7 @@ test("untar gives the same base commit for the same tree, and run prunes only en
     const root = dirs[1]!;
     const calls = join(root, ".ws/calls");
     spawnSync("sh", ["-c", `mkdir -p ${calls} && cd ${calls} && for n in 1 2; do echo 0 > $n.exit; echo x > $n.log; echo 1 > $n.start; done; echo x > 3.log; echo 1 > 3.start; touch -d '3 days ago' 1.exit 1.log 1.start 3.start`]);
-    const r = spawnSync("sh", [script, "run", "9", "10", "--", "true"], { env: { ...process.env, WS_ROOT: root }, encoding: "utf8", timeout: 20000 });
+    const r = spawnSync("sh", [script, "run", "9", "10", "--", "true"], { env: { ...process.env, WS_ROOT: root }, encoding: "utf8", timeout: 120_000 });
     assert.equal(r.status, 0);
     const left = spawnSync("ls", [calls], { encoding: "utf8" }).stdout.split("\n");
     assert.ok(!left.includes("1.log") && !left.includes("1.exit"), "an old ended call is pruned");

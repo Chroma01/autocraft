@@ -3,6 +3,7 @@ import type { FindingAttention } from "../security/types.ts";
 import type { TrackedRepo, TripRow, WriteLogRow } from "../control/types.ts";
 import type { RepoRow, RefKey } from "../mirror/types.ts";
 import type { HeldAuthorRow } from "../intake/types.ts";
+import type { Level } from "../../permissions/model.ts";
 import type { HealthFacts } from "./health.ts";
 
 export type { HealthFacts, WriteLogRow };
@@ -10,7 +11,6 @@ export type { HealthFacts, WriteLogRow };
 export type Ref = RefKey;
 export type Role = "operator" | "maintainer" | "viewer";
 export type HiddenRepos = string[] & { visible?: string[] };
-export type Permission = "read" | "write" | "admin";
 export type InferenceMode = string;
 
 /** Built once per request by the handler and passed to every view. */
@@ -26,7 +26,8 @@ export type Scope = {
   quiet: Set<Ref>;
   /** Logins AutoCraft posts as. */
   own: Set<string>;
-  perms: Map<string, Permission>;
+  /** The viewer's levels on the repos that are not public, where they may read. */
+  levels: Map<string, Level>;
 };
 
 export type VisibilityInputs = { tracked: Map<string, TrackedRepo>; everTracked: Set<string>; repos: Map<string, RepoRow> };

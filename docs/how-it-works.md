@@ -20,7 +20,7 @@ Rates each item from P0 (critical) to P4 and orders the work, highest first. Sec
 
 ## Label
 
-Writes each settled type and flag to GitHub as a label. A label a person set is never changed. It runs only in repos where an operator approved labels.
+Writes each settled type and flag, and the priority of pull requests, to GitHub as a label. A label a person set is never changed. It runs only in repos where an operator approved labels.
 
 ## Starting and answering
 
@@ -42,15 +42,15 @@ A pull request that pins, or says it depends on, an open pull request of another
 
 ## Tasks
 
-Model work happens in a session on a Task Runner whose tools run in a restricted workspace pod at the item's head, where it can read the code, build and run tests. The kinds of task are review, fix, CI fix, conflict resolution, base update, implement, and free-form requests. A task never pushes by itself. AutoCraft pushes after one gate: the head is unchanged, the change touches no protected path, a dependency change is one the task kind may make, lint passes, and a model check confirms the change stays within the task's scope. A task that fails gets a second try, and a second failure asks a person. Infrastructure failures retry on their own. A session that makes no progress for 15 minutes, or runs 3 hours, is stopped and goes on once from the tree it left. A step that failed only for a fault of AutoCraft's own code is tried again under the next release.
+Model work happens in a session on a Task Runner whose tools run in a restricted workspace pod at the item's head, where it can read the code and, in every task but a review, build and run tests. A review only reads; CI builds and tests the change: the repository's GitHub CI, or AutoCraft's own build and test where the repository has none. The kinds of task are review, fix, CI fix, conflict resolution, base update, implement, and free-form requests. A task never pushes by itself. AutoCraft pushes after one gate: the head is unchanged, the change touches no protected path, a dependency change is one the task kind may make, lint passes, and a model check confirms the change stays within the task's scope. A task that fails gets a second try, and a second failure asks a person. Infrastructure failures retry on their own. A session that makes no progress for 15 minutes, or runs 3 hours, is stopped and goes on once from the tree it left. A step that failed only for a fault of AutoCraft's own code is tried again under the next release.
 
 ## Merge queue
 
-An item merges when a maintainer approved it, its code is accepted, no blocking problem is open, and CI is green. Blocking means a regression, a security problem, data loss, or a change that does not do what it says. Small findings within the pull request's purpose that the full review recommends fixing are fixed before the merge; everything else becomes a follow-up issue. A pull request whose CI is fresh merges at once. When CI must run again, all such pull requests go into one batch and CI runs once for the batch. A red default branch does not stop merging: a pull request merges when it adds no new failing test, and the fix for a red default branch is an ordinary pull request.
+An item merges when a maintainer approved it, its code is accepted, no blocking problem is open, and CI is green. Blocking means a regression, a security problem, data loss, or a change that does not do what it says. Small findings within the pull request's purpose that the full review recommends fixing are fixed before the merge, and so are those of the pre-merge review in files the pull request changes; each fix-up AutoCraft makes after the approval gets a narrow check first. Everything else becomes a follow-up issue. A pull request whose CI is fresh merges at once. When CI must run again, all such pull requests go into one batch and CI runs once for the batch. A red default branch does not stop merging: a pull request merges when it adds no new failing test, and the fix for a red default branch is an ordinary pull request.
 
 ## Post-merge review
 
-When AutoCraft changed the code after the approval, or merged a pull request by the automatic rule, a model reviews what landed. Each defect that no open item covers becomes a follow-up issue. A pull request that merged as a person approved it gets no such review.
+When AutoCraft changed the code after the approval, or merged a pull request by the automatic rule, a model reviews the pull request before the merge, beside CI, and the merge waits for it. After the merge a review runs only when the merge landed more than the head that review read, or when no such review covered the head. Each defect that no open item covers becomes a follow-up issue. A pull request that merged as a person approved it, with no change by AutoCraft after, gets no such review.
 
 ## What needs a person
 

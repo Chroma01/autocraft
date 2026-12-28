@@ -12,6 +12,7 @@ import { send } from "../src/dash/api/v2/request.ts";
 import type { Role, User } from "../src/dash/types.ts";
 import { coreOn, coreRows } from "./helpers/core.ts";
 import { world as dbWorld } from "./world-db.ts";
+import { ownersOnly, TEST_OWNER } from "./helpers/repos.ts";
 
 const ITEM = { repo: "photocraft", number: 12 };
 const AT = "2026-12-01T10:00:00.000Z";
@@ -23,6 +24,8 @@ const userOf = (write: boolean, why: string | null = null) =>
 
 /** `kind`: an issue has no head. The store's refusal calls the write check it is given, as the real store's does. */
 function world(kind: "pr" | "issue" = "pr") {
+  // Bare names in these commands are the home owner's repos; a database test before this one loaded its own.
+  ownersOnly({ photocraft: TEST_OWNER, soundcraft: TEST_OWNER, fontcraft: TEST_OWNER });
   let row: ItemRow = {
     item: ITEM, kind, state: "idle", goal: null, fullReview: false, started: null, approved: null, acceptedHead: null, seenHead: null, weight: 5,
     parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, triesSince: null, wait: null,
@@ -32,7 +35,9 @@ function world(kind: "pr" | "issue" = "pr") {
   const store: Partial<RequestStore> = {
     enabled: async () => true,
     tracked: async () => new Set(["photocraft"]),
-    facts: async () => ({ item: ITEM, kind, row, question: null, live: { pushing: null, readOnly: [] }, github: { head: kind === "pr" ? "h1" : null, author: "dev" }, review: { fullCovered: false, recommendation: null } }) as unknown as Facts,
+    disabled: async () => new Set(),
+    trainOff: async () => null,
+    facts: async () => ({ item: ITEM, kind, row, question: null, live: { pushing: null, readOnly: [] }, github: { head: kind === "pr" ? "h1" : null, author: "dev" }, review: { fullCovered: false, recommendation: null }, merge: {} }) as unknown as Facts,
     question: async () => null,
     questions: async () => [],
     quiet: async () => new Set(),
@@ -219,4 +224,26 @@ test("the dashboard's send gives the permission-read reason only when the write 
   const unread = await refused("mira", "maintainer", false);
   assert.ok(unread.includes(why), unread);
   for (const line of [await refused("vic", "viewer", false), await refused("mira", "maintainer", true)]) assert.ok(!line.includes(why), line);
+});
+
+test("an agent's command or skill with the head its user saw starts and approves the work at that head, not at the newer one AutoCraft has", async () => {
+  // The mirror's head ("h1") moved past the one get_item showed the user.
+  const seen = "a".repeat(40);
+  const c = world();
+  await sendCommandV2(null as never, USER, { items: [ITEM], text: "merge", head: seen }, opts(c));
+  assert.deepEqual([c.row().approved?.head, c.row().acceptedHead], [seen, seen]);
+  const s = world();
+  const r = await runSkillV2(null as never, USER, { items: [ITEM], skill: "review", approveMerge: true, head: seen }, opts(s));
+  assert.ok(r.ok);
+  assert.deepEqual([s.row().approved?.head, s.row().started?.head, s.row().acceptedHead], [seen, seen, seen]);
+});
+
+test("the head an agent's user saw belongs to the item the command is on, not to another item its text names", async () => {
+  const seen = "a".repeat(40);
+  const w = world();
+  const r = await request(null as never, { actor: { login: "mira", githubId: null }, on: ITEM, items: [], text: "merge: photocraft#13", via: "agent", head: seen }, { ...opts(w), refuseWithoutRunner: true });
+  assert.equal(r.kind, "applied");
+  const sent = w.events.filter((e) => e.kind === "command");
+  assert.deepEqual(sent.map((e) => e.item.number), [13]);
+  assert.ok(sent.every((e) => e.kind === "command" && !e.head), "no head goes with the other item's command");
 });

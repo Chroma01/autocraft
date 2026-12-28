@@ -17,7 +17,8 @@
 // twice that job count, and a step that scales grows; one that does not (clippy) settles near what it uses. A Node test step
 // (`cpuFromRequest` in the plan) is sized from its median passing run's CPU-seconds and the environment's testTargetSec instead
 // (pods.ts stepCpuOf); without history it gets half the cpuLimit; at most testCpuMax cores either way. The limit is twice the
-// request, at most the environment's cpuLimit (pods.ts stepCpuLimitM).
+// request, at most the environment's cpuLimit (pods.ts stepCpuLimitM). A `cpuBurst` step always requests the environment's cpuRequest;
+// its limit is BURST_FACTOR times that, and its job count the limit's cores.
 //
 // Warm target (src/build/warm-mount.ts): an operator's choice, or automatic from the repository's last published warm
 // version and the nodes' reflink probes (loadWarmReflink): on the task's volume (`pvc`) where the nodes reflink, else in

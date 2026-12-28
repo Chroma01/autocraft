@@ -2,6 +2,7 @@
 // read-only extra checkouts (ext-checkouts.ts), and env vars for every step. All network use here is
 // by the worker itself (trusted code, host network), before any step of the repo runs:
 // the image build runs apt only, with a package list taken from the base commit's CI file.
+import { REPO_FILE_RETRY_MS } from "../core/repo-file-retry.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -112,7 +113,7 @@ export async function fetchCheckout(workDir: string, repo: string, ref: string, 
 /** Software Vulkan/GL drivers for tasks that render a UI (requires.display): the derived image adds them, other images keep their tags. */
 export const DISPLAY_PACKAGES = ["mesa-vulkan-drivers", "libvulkan1", "libgl1-mesa-dri", "libegl1"];
 
-/** `slugOf`: `owner/name` of a repo, from the owners the server sent with the task (owners.ts slugIn); `gate`: the gate configuration it sent. */
+/** `slugOf`: `owner/name` of a repo, from the slugs the server sent with the task (owners.ts slugIn); `gate`: the gate configuration it sent. */
 export type PrepareOptions = { slugOf: (repo: string) => string; gate: GateConfig; fetchImpl?: typeof fetch; log: (s: string) => void; note?: (s: string) => void };
 
 const reported = (refs: CheckoutRef[]): SandboxInfo["checkouts"] => refs.map((c) => ({ repo: c.repo, ref: c.ref }));
@@ -128,7 +129,7 @@ export async function prepareEnvironment(cfg: WorkerConfig, task: { repo: string
   const display = task.display === true;
   const stock: PreparedEnv = { image: toolImage, env: {}, mounts: [], info: { image: toolImage, baseImage, packages: [], checkouts: reported(checkoutRefs(null, o.gate.checkouts)) } };
   const base = task.baseSha;
-  const gate = base ? await resolveGate(task.repo, base, o.slugOf, o.gate, o.fetchImpl) : null;
+  const gate = base ? await resolveGate(task.repo, base, o.slugOf, o.gate, o.fetchImpl, REPO_FILE_RETRY_MS) : null;
   if (!base || !gate) {
     const why = !base ? "no base commit for this task" : o.gate.workflow === null ? "no gate workflow is configured" : "no CI gate for this repo at the base commit";
     if (!display) {

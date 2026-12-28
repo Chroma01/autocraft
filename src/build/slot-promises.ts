@@ -1,12 +1,13 @@
 // The workspace slots a claim promised: a task run claimed for a model task holds a slot of the session environment from its claim
 // (src/item/facts.ts workspaceSlotFree checks it inside the claim's write transaction) until its workspace is requested, which
 // happens only after the run's start work (its kind's beforeRun, the session lookup). The item core counts such runs as slot users
-// (workspacePool), and the workspace launcher keeps the same number of slots free from any requester that is not an item session
+// (workspacePool), as it counts the parked workspaces the launcher is about to resume (src/build/workspace-idle.ts
+// resumePending), and the workspace launcher keeps the same number of slots free from any requester that is not an item session
 // (src/build/workspace-launch.ts envPass), so the run's workspace finds its slot when it is requested.
 import type { Db } from "../db/index.ts";
 import type { EnvRecord } from "../data/build/index.ts";
 import { liveRuns, liveSessions, unplacedRunTasks } from "../data/task/index.ts";
-import { HARNESS_KINDS, type ItemSession, type Task, type TaskRun } from "../task/contract.ts";
+import { harnessTask, type ItemSession, type Task, type TaskRun } from "../task/contract.ts";
 import { itemId } from "../item/contract.ts";
 import { envSettings } from "./envs.ts";
 
@@ -30,7 +31,7 @@ export function promisedSlots(counted: Iterable<{ id: number }>, unplaced: reado
   let n = 0;
   for (const r of unplaced) {
     const t = runTasks.get(r.taskId);
-    if (!t || HARNESS_KINDS.includes(t.kind)) continue;
+    if (!t || harnessTask(t)) continue;
     if ((t.sessionId !== null && holding.has(t.sessionId)) || formHolding.has(`${itemId(t.item)} ${t.pushes ? "push" : "read-only"}`)) continue;
     n++;
   }

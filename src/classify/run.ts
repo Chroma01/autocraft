@@ -5,9 +5,9 @@ import { basename } from "node:path";
 import type { ItemRef } from "../../web/src/api/types.ts";
 import { loadLiveConfig } from "../data/control/index.ts";
 import { askJevCloudflare, jevCloudflareConfig } from "../agents/jev-cloudflare.ts";
-import { JEV_UNREADABLE_SUMMARY, jevAvailable, jevEnv, jevFailure, markJevUnavailable, markJevUnreadable, markJevWorking, jevStatus } from "../agents/jev.ts";
-import { allocation, itemRepos, NoTakerError, poolRoom, repoBatches, runAsUnit, type PoolRoom, type PoolUnit, startJevRun, isHalt } from "../agents/call.ts";
-import { finishRun } from "../agents/runs.ts";
+import { JEV_UNREADABLE_SUMMARY, jevAvailable, jevEnv, jevFailure, jevRateLimitedUntil, jevRateLimitLine, jevRetryAfterMs, markJevRateLimited, markJevUnavailable, markJevUnreadable, markJevWorking, jevStatus } from "../agents/jev.ts";
+import { allocation, itemRepos, NoTakerError, poolRoom, resumedBatches, runAsUnit, type PoolRoom, type PoolUnit, stepOf, isHalt } from "../agents/call.ts";
+import { finishRun, inRound, recordRun, takeRound, type RunEnd, type RunRecord } from "../agents/runs.ts";
 import { fixTurnMessage, mergeFixFields, needsFixTurn, type Lint, type LintProblem } from "../replylint.ts";
 import { scrubError } from "../agents/text.ts";
 import { hasFixedCredential, scrub } from "../runner/scrub.ts";
@@ -15,13 +15,15 @@ import { itemTools } from "../itemtools/index.ts";
 import { agentsDefinition, MCP_PATH } from "../sandbox/agents.ts";
 import { callLevel } from "../remote/level.ts";
 import { tierOfModel } from "../remote/mode.ts";
-import { awaitCall, enqueueCall, REFUSED_PREFIX, type Outcome } from "../remote/calls.ts";
+import { awaitCall, enqueueCall, REFUSED_PREFIX, type Outcome, type WaveCall } from "../remote/calls.ts";
+import type { TaskBundle } from "../remote/protocol.ts";
 import { queueWorkspaceCall, type WorkspaceCallRequest } from "../build/workspace-call.ts";
 import type { WorkspaceToolName } from "../build/workspace-tool-specs.ts";
 import { bundleMounts, checkoutCommit, REFERENCE_SERVER } from "../remote/bundle.ts";
 import { repoDocsFor, repoOfCheckout } from "../sandbox/repo-docs.ts";
 import { defaultWorkspace } from "../sandbox/workspace.ts";
 import { runModelStep } from "../agents/step.ts";
+import { askWave, type WaveAnswer, type WaveGroup, type WaveResult } from "../agents/wave.ts";
 import { CLASSIFY_HAIKU, CLASSIFY_JEV, type ClassifyAnswer, type JevImpact } from "../agents/steps.ts";
 import type { AreaAnswer } from "../areas/parse.ts";
 import { CLAUDE_PROMPTS, GUIDANCE_PROMPTS, JEV_ARGS, JEV_USD_PER_INPUT_TOKEN, JEV_PROMPTS, claudeArgs, claudeParts, jevVersionOf, renderAreaJev, renderJev, resolvedTemplate, withoutTaskBudget, type ClassifyExtras, type ClaudeInput, type ClaudePromptId, type JevPromptId } from "../prompts/index.ts";
@@ -33,9 +35,9 @@ import { findSeq } from "../async-seq.ts";
 import { NO_TAKER_SKIP, skipItem, unitRan } from "../runner/leases.ts";
 import type { Db } from "../db/index.ts";
 import { loadItems as loadMirrorItems, loadRepos } from "../data/mirror/index.ts";
-import { keepEarlierUsage, loadRunsById, recordUsage, type UsageRow } from "../data/inference/index.ts";
-import { saveJevChunk, saveVerdicts as saveVerdictRows, type JevFailed, type VerdictInput } from "../data/triage/index.ts";
-import { ensurePrompts, guidanceOf } from "../data/prompts/index.ts";
+import { recordUsage, type RowWrites, type UsageRow } from "../data/inference/index.ts";
+import { saveJevChunk, saveVerdicts as saveVerdictRows, verdictWrites, type JevFailed, type VerdictInput } from "../data/triage/index.ts";
+import { ensurePrompts, guidanceOf, reviewInstructionsOf } from "../data/prompts/index.ts";
 import { loadCallPrompt } from "../data/runners/index.ts";
 import { effect } from "../db/effects.ts";
 import { withoutBotBlocks } from "../itemtools/server/bot-text.ts";
@@ -76,7 +78,7 @@ export function exec(cmd: string, args: string[], input: string, cwd?: string, t
     const p = spawn(cmd, args, { cwd, stdio: ["pipe", "pipe", "pipe"], timeout: timeoutMs, windowsHide: true, ...(env && { env: exactEnv ? env : { ...process.env, ...env } }) });
     let stdout = "", stderr = "";
     let partial = "";
-    p.stdout.on("data", (d) => {
+    p.stdout.setEncoding("utf8").on("data", (d) => {
       stdout += d;
       if (!onLine) return;
       partial += d;
@@ -84,7 +86,7 @@ export function exec(cmd: string, args: string[], input: string, cwd?: string, t
       partial = lines.pop()!;
       for (const l of lines) try { onLine(l); } catch { /* progress is best effort */ }
     });
-    p.stderr.on("data", (d) => { stderr += d; });
+    p.stderr.setEncoding("utf8").on("data", (d) => { stderr += d; });
     p.on("error", (e) => resolve({ code: -1, stdout, stderr: String(e) }));
     p.on("close", (code) => resolve({ code, stdout, stderr }));
     p.stdin.on("error", () => {});
@@ -177,18 +179,18 @@ export async function pool<T>(jobs: (() => Promise<T>)[], width: number | ((next
         used = [...units].filter((u) => !u.called).length;
       }
       const i = free <= 0 ? undefined : width.mayNotCall ? pending[0] : await findSeq(pending, async (x) => await width.room(x) - used > 0);
-      if (i !== undefined) { used++; launch(i); continue; }
+      if (i !== undefined) { used++; void launch(i); continue; }
       if (!running.size) {
         const any = await findSeq(pending, takenBy);
         if (any === undefined) break;
         used++;
-        launch(any);
+        void launch(any);
         continue;
       }
     } else {
       const room = typeof width === "number" ? width - running.size : Math.min(await width(pending[0]!), free);
       if (room > 0 || !running.size) {
-        launch(pending[0]!);
+        void launch(pending[0]!);
         continue;
       }
     }
@@ -245,11 +247,6 @@ export function resultUsage(j: { usage?: Record<string, number>; total_cost_usd?
   return { usage: { ...main, ...(extra.length > 0 && { extra }) }, all: { input: sum("input"), output: sum("output"), cacheRead: sum("cacheRead"), cacheWrite: sum("cacheWrite") } };
 }
 
-/** Stores the verdicts of one chunk (`hash` is written as the row's input_hash); returns the refs stored. See triage.saveVerdicts. */
-export async function saveVerdicts(db: Db, classifier: string, runId: string, list: readonly { v: Verdict; hash?: string }[]): Promise<Set<string>> {
-  return await saveVerdictRows(db, verdictRows(classifier, runId, list));
-}
-
 function verdictRows(classifier: string, runId: string, list: readonly { v: Verdict; hash?: string }[]): VerdictInput[] {
   const at = now();
   return list.map(({ v, hash }) => {
@@ -304,11 +301,9 @@ function refsOf(input: readonly unknown[]): ItemRef[] {
     // A duplicate pair: both items.
     else if (typeof x.repo === "string" && x.a && x.b) out.push({ repo: x.repo, number: x.a.number }, { repo: x.repo, number: x.b.number });
     else if (typeof x.ref === "string") {
-      const r = parseRef(x.ref);
-      // A group of one repo's items, `repo#12+13` (duplicate comparisons): each of them.
-      const group = r ? null : /^([A-Za-z0-9._-]+)#(\d+(?:\+\d+)+)$/.exec(x.ref.trim());
-      if (r) out.push(r);
-      else if (group) out.push(...group[2]!.split("+").map((n) => ({ repo: group[1]!, number: Number(n) })));
+      // AutoCraft's own `repo#12`, or a group of one repo's items, `repo#12+13` (duplicate comparisons): each of them.
+      const group = /^([A-Za-z0-9._-]+)#(\d+(?:\+\d+)*)$/.exec(x.ref.trim());
+      if (group) out.push(...group[2]!.split("+").map((n) => ({ repo: group[1]!, number: Number(n) })));
     }
   }
   return out;
@@ -499,6 +494,55 @@ function remoteUsage(o: Extract<Outcome, { state: "done" }>, model: string): Ret
   return { ...r, usage: { ...r.usage, cost: r.usage.extra ? null : o.costUsd, ...(r.usage.extra && { extra: r.usage.extra.map((e) => ({ model: e.model, usage: { ...e.usage, cost: null } })) }) } };
 }
 
+/** `input` with its repository's guidance and review instructions, for a prompt that takes them. After ensurePrompts. */
+function withGuidance<K extends ClaudePromptId>(id: K, input: ClaudeInput[K]): ClaudeInput[K] {
+  const repo = (GUIDANCE_PROMPTS as readonly string[]).includes(id) ? guidanceRepo(input) : undefined;
+  const guidance = repo ? guidanceOf(repo) : "", review = repo ? reviewInstructionsOf(repo) : "";
+  return guidance || review ? input.map((x) => ({ ...x, ...(guidance && { repo_guidance: guidance }), ...(review && { repo_review: review }) })) as ClaudeInput[K] : input;
+}
+
+/** The queue entry of a call of prompt `id`, without its claim level. `resume`: the call whose session it goes on with. */
+function callOf(id: ClaudePromptId, model: string, items: ItemRef[], x: { version: string; stdin: string; system: string | null; args: string[]; agents?: string; timeoutSeconds: number; maxTurns: number | null; mounts: TaskBundle["mounts"]; servers: string[]; keepSession: boolean; resume?: number }): WaveCall {
+  const p = CLAUDE_PROMPTS[id];
+  const head = { promptId: id, promptVersion: x.version, tier: tierOfModel(model), effort: p.effort };
+  return {
+    ...head, askedModel: model, items, maxAttempts: p.limits.attempts, ...(x.resume !== undefined && { parentId: x.resume }),
+    bundle: {
+      ...head, timeoutSeconds: x.timeoutSeconds, maxTurns: x.maxTurns, stdin: x.stdin, system: x.system, mounts: x.mounts, mcpServers: x.servers, keepSession: x.keepSession,
+      ...(x.resume !== undefined && { resume: { parentCallId: x.resume } }),
+      // The task budget is added when a Task Runner takes the call, for a Claude Code that takes the flag (forHarness).
+      hints: { claude: { args: withoutTaskBudget(x.args), ...(x.agents && { agents: x.agents }) } },
+    },
+  };
+}
+
+/** The queue entry of a call without tools, a checkout or a session (askRemote without options), for a wave that queues several at once (src/agents/wave.ts). */
+export async function plainCall<K extends ClaudePromptId>(db: Db, id: K, model: string, input: ClaudeInput[K]): Promise<WaveCall> {
+  effect("model-call", id);
+  await ensurePrompts(db);
+  const asked = withGuidance(id, input), parts = claudeParts(id, asked, false, true);
+  return callOf(id, model, refsOf(asked), {
+    version: parts.version, stdin: parts.stdin, system: parts.system, args: claudeArgs(id, model, false, undefined, parts.system), timeoutSeconds: CLAUDE_PROMPTS[id].limits.timeoutSeconds,
+    maxTurns: null, mounts: [], servers: [], keepSession: false,
+  });
+}
+
+/**
+ * What a call of prompt `id` about `items` came back with: the reply (null: it failed, or its reply is refused), and how its run ends.
+ * `sandboxed`: the call had tools, so its turns count; `fix`: it was a fix turn.
+ */
+export function readCall(id: ClaudePromptId, model: string, items: number, o: Extract<Outcome, { state: "done" | "failed" }>, x: { sandboxed?: boolean; fix?: boolean } = {}): { reply: Turned | null; end: RunEnd } {
+  if (o.state === "failed") return { reply: null, end: { state: "failed", ...(o.tokens && { tokens: o.tokens }), error: scrubError(o.error), summary: "failed" } };
+  const { usage, all: tokens } = remoteUsage(o, model);
+  const { text, stored, refused } = screenReply(id, o.text);
+  if (refused) return { reply: null, end: { state: "failed", tokens, error: "the reply holds a credential; refused", summary: "unreadable output", output: stored } };
+  const turns = x.sandboxed && o.turns !== null ? o.turns : undefined;
+  return {
+    reply: { text, usage, ...(turns !== undefined && { turns }), ...(o.model && { model: o.model }), ...(o.sessionId && { sessionId: o.sessionId }) },
+    end: { state: "done", tokens, costUsd: o.costUsd, summary: x.fix ? "fix turn answered" : turns === undefined ? replySummary(stored, items) : `answered in ${turns} turns`, output: stored },
+  };
+}
+
 /**
  * askOnce in the user-local mode: each turn is a remote call (src/remote/calls.ts) that a maintainer's helper runs. The
  * bundle carries what the sandboxed call would get here: the checkouts as mounts, the repo docs inline, and MCP servers
@@ -518,9 +562,7 @@ async function askRemote<K extends ClaudePromptId>(id: K, model: string, input: 
   const reference = sandboxed && p.sandbox?.reference === true && opts.reference !== undefined;
   if (reference) input = input.map((x) => ({ ...x, reference: true })) as ClaudeInput[K];
   await ensurePrompts(db);
-  const gRepo = (GUIDANCE_PROMPTS as readonly string[]).includes(id) ? guidanceRepo(input) : undefined;
-  const guidance = gRepo ? guidanceOf(gRepo) : "";
-  if (guidance) input = input.map((x) => ({ ...x, repo_guidance: guidance })) as ClaudeInput[K];
+  input = withGuidance(id, input);
   const parts = claudeParts(id, input, sandboxed, true);
   const items = refsOf(input);
   const resume = ses?.resume;
@@ -554,35 +596,24 @@ async function askRemote<K extends ClaudePromptId>(id: K, model: string, input: 
     const maxWaitMs = first && firstWaitMs !== undefined ? Math.min(firstWaitMs, opts.maxWaitMs ?? Infinity) : opts.maxWaitMs;
     const sent = stdin === parts.stdin ? stdin : stripMarks(stdin);
     const callId = pod ? await queueInPod(pod, sent, after, lean) : await enqueueCall(db, {
-      promptId: id, promptVersion: version, tier, effort: p.effort, askedModel: model, items, level, maxAttempts: p.limits.attempts, ...(after !== null && { parentId: after }), ...(reference && { referenceRepo: basename(opts.reference!) }), ...(opts.forLogin !== undefined && { forLogin: opts.forLogin }),
+      ...callOf(id, model, items, {
+        version, stdin: sent, system: parts.system, args: lean ? noToolArgs(args) : args, ...(agents && { agents }), timeoutSeconds, maxTurns: sandboxed ? (lean ? FIX_TURN_MAX_TURNS : p.sandbox!.maxTurns) : null,
+        mounts, servers, keepSession: persist, ...(after !== null && { resume: after }),
+      }),
+      level, ...(reference && { referenceRepo: basename(opts.reference!) }), ...(opts.forLogin !== undefined && { forLogin: opts.forLogin }),
       ...(opts.fallbackLogin !== undefined && { fallbackLogin: opts.fallbackLogin }), ...(opts.dataRepos !== undefined && { dataRepos: opts.dataRepos }),
-      bundle: {
-        promptId: id, promptVersion: version, tier, effort: p.effort, timeoutSeconds, maxTurns: sandboxed ? (lean ? FIX_TURN_MAX_TURNS : p.sandbox!.maxTurns) : null,
-        stdin: sent, system: parts.system, mounts, mcpServers: servers, keepSession: persist, ...(after !== null && { resume: { parentCallId: after } }),
-        // The task budget is added when a Task Runner takes the call, for a Claude Code that takes the flag (forHarness).
-        hints: { claude: { args: withoutTaskBudget(lean ? noToolArgs(args) : args), ...(agents && { agents }) } },
-      },
     });
     // A workspace call's tool calls are served while it is awaited (src/build/workspace-relay.ts).
     const o = pod?.calls ? await pod.calls.await(db, callId, { log: opts.onProgress ?? (() => {}), maxWaitMs: maxWaitMs ?? Infinity })
       : await awaitCall(db, callId, { ...(opts.onProgress && { onProgress: opts.onProgress }), ...(maxWaitMs !== undefined && { maxWaitMs }) });
     if (o.state === "unclaimed") return "unclaimed";
+    const { reply, end } = readCall(id, model, items.length, o, { sandboxed, fix: after !== null });
+    if (o.runId !== null) await finishRun(db, o.runId, end);
     if (o.state === "failed") {
-      if (o.runId !== null) await finishRun(db, o.runId, { state: "failed", ...(o.tokens && { tokens: o.tokens }), error: scrubError(o.error), summary: "failed" });
       if (o.error.startsWith(REFUSED_PREFIX)) opts.onRefused?.(o.error);
       opts.onFailed?.(o.error, !!o.tokens && o.tokens.input + o.tokens.output + o.tokens.cacheRead + o.tokens.cacheWrite > 0);
-      return "failed";
     }
-    const { usage, all: tokens } = remoteUsage(o, model);
-    const { text, stored, refused } = screenReply(id, o.text);
-    if (refused) {
-      if (o.runId !== null) await finishRun(db, o.runId, { state: "failed", tokens, error: "the reply holds a credential; refused", summary: "unreadable output", output: stored });
-      return "failed";
-    }
-    const turns = sandboxed && o.turns !== null ? o.turns : undefined;
-    if (o.runId !== null) await finishRun(db, o.runId, { state: "done", tokens, costUsd: o.costUsd, summary: (after !== null ? "fix turn answered" : turns === undefined ? replySummary(stored, items.length) : `answered in ${turns} turns`), output: stored });
-    const ran = o.runId !== null ? (await loadRunsById(db, [o.runId])).get(o.runId)?.reportedModel ?? null : null;
-    return { reply: { text, usage, ...(turns !== undefined && { turns }), ...(ran && { model: ran }), ...(o.sessionId && { sessionId: o.sessionId }) }, callId };
+    return reply ? { reply, callId } : "failed";
   };
 
   const first = await turn(resume ? resume.message : parts.stdin, parent, false, true);
@@ -613,32 +644,51 @@ async function askRemote<K extends ClaudePromptId>(id: K, model: string, input: 
  */
 export async function askJev(id: JevPromptId, item: Item | DupePair | DupeAsk | { ref: string }, db: Db, given?: { body: string; version: string }, perCallUsage = true): Promise<Proc> {
   effect("model-call", id);
+  // While Jev's rate-limit wait runs no request goes out, whichever step asks: the call ends as a 429 would, and the caller holds
+  // or fails it as it does a 429, without spending the limit again or recording a run.
+  const limited = await jevRateLimitedUntil(db);
+  if (limited !== null) return { code: 1, stdout: "", stderr: `API error status=429: not sent, ${jevRateLimitLine(limited)}` };
   if (!given) await ensurePrompts(db);
   const body = given?.body ?? renderJev(id, item as Item | DupeAsk), version = given?.version ?? promptVersion(id);
-  const runId = await startJevRun(db, { promptId: id, promptVersion: version, provider: "jev", model: "jev", items: refsOf([item]), prompt: body });
   const start = now();
+  let r: Proc, callEnded: string | undefined;
+  // The run is recorded once the call ended, with its usage, in the round's write (src/agents/runs.ts inRound) or in one of its own.
+  const record = async (end: RunRecord["end"], usage?: Usage, readBack = false): Promise<void> => {
+    const stage = id.split(".")[0]!, ended = callEnded ?? now();
+    await recordRun(db, {
+      start: { ...stepOf(id), promptId: id, promptVersion: version, provider: "jev", model: "jev", items: refsOf([item]), prompt: body }, startedAt: start, endedAt: ended, end,
+      ...(usage && { usage: { runId: null, agent: "jev", stage, model: JEV_PROMPTS[id].models[0]!, items: 1, u: usage, start, end: ended } }),
+    }, { now: readBack });
+  };
   try {
     const cf = jevCloudflareConfig();
     const timeoutMs = JEV_PROMPTS[id].limits.timeoutSeconds * 1000;
-    const r = cf ? await askJevCloudflare(cf, body, timeoutMs) : await runner("jev", JEV_ARGS, body, undefined, timeoutMs, jevEnv(), undefined, true);
-    let tokens: { input: number; output: number; cacheRead: number; cacheWrite: number } | undefined;
-    try {
-      const j = JSON.parse(r.stdout) as { usage?: { input_tokens?: number; output_tokens?: number } };
-      if (j.usage) tokens = { input: j.usage.input_tokens ?? 0, output: j.usage.output_tokens ?? 0, cacheRead: 0, cacheWrite: 0 };
-    } catch { /* the caller reports an unreadable answer */ }
-    // A step that sums its retries into one row (usage option of runModelStep) saves nothing here.
-    if (tokens && perCallUsage) await saveUsage(db, String(runId), "jev", id.split(".")[0]!, JEV_PROMPTS[id].models[0]!, 1, { ...tokens, cost: tokens.input * JEV_USD_PER_INPUT_TOKEN }, start, now());
-    const outage = jevFailure(r);
-    if (outage) await markJevUnavailable(db, outage.kind, outage.reason);
-    else if (r.code === 0 && tokens) await markJevWorking(db, Date.parse(start));
-    if (r.code === 0 && tokens) await finishRun(db, runId, { state: "done", tokens, costUsd: tokens.input * JEV_USD_PER_INPUT_TOKEN, summary: "answered", output: r.stdout });
-    else await finishRun(db, runId, { state: "failed", error: scrubError(`${exitClass(r.code)} ${r.stderr}`), summary: r.code === 0 ? JEV_UNREADABLE_SUMMARY : exitClass(r.code), output: r.stdout });
-    if (r.code === 0 && !tokens) await markJevUnreadable(db);
-    return r;
+    r = cf ? await askJevCloudflare(cf, body, timeoutMs) : await runner("jev", JEV_ARGS, body, undefined, timeoutMs, jevEnv(), undefined, true);
+    callEnded = now();
   } catch (e) {
-    await finishRun(db, runId, { state: "failed", error: scrubError(String((e as Error).message ?? e)), summary: "failed before the call" });
+    await record({ state: "failed", error: scrubError(String((e as Error).message ?? e)), summary: "failed before the call" });
     throw e;
   }
+  let tokens: { input: number; output: number; cacheRead: number; cacheWrite: number } | undefined;
+  try {
+    const j = JSON.parse(r.stdout) as { usage?: { input_tokens?: number; output_tokens?: number } };
+    if (j.usage) tokens = { input: j.usage.input_tokens ?? 0, output: j.usage.output_tokens ?? 0, cacheRead: 0, cacheWrite: 0 };
+  } catch { /* the caller reports an unreadable answer */ }
+  const outage = jevFailure(r);
+  if (outage) await markJevUnavailable(db, outage.kind, outage.reason);
+  else if (r.code === 0 && tokens) await markJevWorking(db, Date.parse(start));
+  // A rate limit is a timed wait, not an outage (src/agents/jev.ts).
+  else if (jevStatus(r.stderr) === "429") await markJevRateLimited(db, jevRetryAfterMs(r.stderr));
+  // A step that sums its retries into one row (usage option of runModelStep) saves no usage here.
+  const usage = tokens && perCallUsage ? { ...tokens, cost: tokens.input * JEV_USD_PER_INPUT_TOKEN } : undefined;
+  if (r.code === 0 && tokens) await record({ state: "done", tokens, costUsd: tokens.input * JEV_USD_PER_INPUT_TOKEN, summary: "answered", output: r.stdout }, usage);
+  else {
+    // An unreadable answer is counted from the stored runs (markJevUnreadable), so it is written before they are read.
+    const unreadable = r.code === 0 && !tokens;
+    await record({ state: "failed", error: scrubError(`${exitClass(r.code)} ${r.stderr}`), summary: r.code === 0 ? JEV_UNREADABLE_SUMMARY : exitClass(r.code), output: r.stdout }, usage, unreadable);
+    if (unreadable) await markJevUnreadable(db);
+  }
+  return r;
 }
 
 export const add = (a: Usage, b: Usage): Usage => {
@@ -649,21 +699,39 @@ export const add = (a: Usage, b: Usage): Usage => {
 
 const HAIKU = CLAUDE_PROMPTS["classify.haiku"];
 
-/** The Haiku batches of `items` (repoBatches: one repo's items each in the user-local mode). */
-export const haikuBatches = async (db: Db, items: readonly Item[], batchSize: number = HAIKU.limits.perCall): Promise<Item[][]> => await repoBatches(db, items, batchSize, (i) => i.repo, (i) => [i]);
-
-/** Classifies the items in Haiku batches; returns how many items were in batches that ran (a batch no Task Runner may take does not). */
-export async function runHaiku(db: Db, runId: string, items: Item[], batchSize = HAIKU.limits.perCall, model = HAIKU.models[0]!, opts: { cold?: boolean } = {}): Promise<number> {
-  const batches = await haikuBatches(db, items, batchSize);
-  let skipped = 0;
-  await pool(batches.map((batch, n) => async () => {
-    const r = await runModelStep(db, CLASSIFY_HAIKU, batch, { model, usage: { run: runId, agent: `haiku-${String(n).padStart(2, "0")}`, stage: "classify" } });
-    if (r.ok) await saveVerdicts(db, "haiku", runId, r.values.flat().map((v) => ({ v })));
-    const left = r.ok ? r.rest ?? [] : batch;
-    if (left.length) console.error(`haiku batch ${n}: no valid answer for ${left.map(refOf).join(", ")}`);
-  }), poolRoom(db, (i) => itemRepos(batches[i]!), (i) => batches[i]!, { promptId: CLASSIFY_HAIKU.id }), { first: opts.cold, skipped: (i) => void (skipped += batches[i]!.length) });
-  return items.length - skipped;
+/**
+ * The wave group (src/agents/wave.ts) that classifies `items` in Haiku batches of one repo's items each, and stores the verdicts under
+ * `runId`. `answered` holds the refs whose verdict is stored. The usage rows are named `haiku-NN` by batch; an earlier pass's under those names are kept.
+ */
+export async function haikuVerdicts(db: Db, runId: string, items: readonly Item[], batchSize = HAIKU.limits.perCall, model = HAIKU.models[0]!): Promise<{ group: WaveGroup<Item[], Verdict[]>; answered: Set<string> }> {
+  const batches = await resumedBatches(db, CLASSIFY_HAIKU.id, items, batchSize, (i) => i.repo, (i) => [i]);
+  const answered = new Set<string>();
+  const rows = (a: WaveAnswer<Item[], Verdict[]>): VerdictInput[] => verdictRows("haiku", runId, (a.value ?? []).map((v) => ({ v })));
+  return {
+    answered,
+    group: {
+      step: CLASSIFY_HAIKU, inputs: batches, model, refs: (n) => batches[n]!,
+      usage: (n) => ({ run: runId, agent: `haiku-${String(n).padStart(2, "0")}`, stage: "classify", keepEarlier: true }),
+      store: (answers) => verdictWrites(db, answers.flatMap(rows)),
+      storeAlone: async (a) => await saveVerdictRows(db, rows(a)),
+      stored: (answers) => {
+        for (const a of answers) {
+          for (const v of a.value ?? []) answered.add(v.ref);
+          if (a.final && a.rest) console.error(`haiku batch ${a.n}: no valid answer for ${a.rest.map(refOf).join(", ")}`);
+        }
+      },
+    },
+  };
 }
+
+/** Classifies the items in one wave of Haiku batches; returns how many items were in batches that ran (a batch no Task Runner may take does not). */
+export async function runHaiku(db: Db, runId: string, items: Item[], batchSize = HAIKU.limits.perCall, model = HAIKU.models[0]!): Promise<number> {
+  const { group } = await haikuVerdicts(db, runId, items, batchSize, model);
+  return itemsRun(group, (await askWave(db, [group]))[0]!);
+}
+
+/** How many items were in the batches of `group` that ran. */
+export const itemsRun = (group: WaveGroup<Item[], any>, r: WaveResult<Item[]>): number => [...r.ran].reduce((n, i) => n + group.inputs[i]!.length, 0);
 
 /**
  * Asks Jev for each item (`width` calls at once). The usage rows and verdicts of the chunk are saved together when the calls
@@ -672,8 +740,11 @@ export async function runHaiku(db: Db, runId: string, items: Item[], batchSize =
  */
 /** Answers of the extra questions a chunk's classify requests carried (renderClassifyJev), by ref; only valid ones. */
 export type JevExtraAnswers = { impact: Map<string, JevImpact>; area: Map<string, AreaAnswer> };
-/** `statuses`: the API statuses of the chunk's calls that were not OK, with their counts. */
-export type JevRun = { saved: Set<string>; statuses: Map<string, number> } & JevExtraAnswers;
+/**
+ * `statuses`: the API statuses of the chunk's calls that were not OK, with their counts. `limited`: the items left without an
+ * answer because Jev rate-limited the chunk (a 429, or a wait already running); no jev_failed row is written for them.
+ */
+export type JevRun = { saved: Set<string>; statuses: Map<string, number>; limited: Item[] } & JevExtraAnswers;
 
 /**
  * The usage row of a classify request split into one row per step it asked for, each step's share in proportion to the length of
@@ -705,40 +776,54 @@ function splitUsage(row: UsageRow, item: Item, extra: ClassifyExtras, a: Classif
  * Jev classifies `items`, one request per item. `extras`: the questions of priority.jev and areas.jev due for an item, asked in
  * the same request; their valid answers are returned for the caller to settle and store, and the request's usage is split over
  * the steps (splitUsage). `keepEarlier`: usage rows of an earlier pass under the same names are renamed, so their cost stays on
- * record. The chunk's usage and verdicts are stored in one transaction.
+ * record. The chunk's usage and verdicts are stored in one transaction, with the rows `also` makes of its other answers. Once a call gets status 429 (or when a rate-limit wait
+ * already runs) no further call or retry starts: the items without an answer are returned in `limited`, with no jev_failed row, so
+ * they stay due for Jev and the priority step's hold stays.
  */
-export async function runJev(db: Db, runId: string, items: Item[], width?: number, hashes?: ReadonlyMap<string, string>, extras?: ReadonlyMap<string, ClassifyExtras>, o: { keepEarlier?: boolean } = {}): Promise<JevRun> {
+export async function runJev(db: Db, runId: string, items: Item[], width?: number, hashes?: ReadonlyMap<string, string>, extras?: ReadonlyMap<string, ClassifyExtras>, o: { keepEarlier?: boolean; also?: (run: JevRun) => RowWrites } = {}): Promise<JevRun> {
   if (width === undefined) width = (await loadLiveConfig(db)).jevParallel;
   // Read once per chunk; a failed call reads it again, since a call that fails is how an outage shows.
   let up = await jevAvailable(db);
+  let limited = await jevRateLimitedUntil(db) !== null;
   const sinkUsage: UsageRow[] = [], verdicts: { v: Verdict; hash?: string }[] = [], failed: JevFailed[] = [];
-  const out: JevRun = { saved: new Set(), impact: new Map(), area: new Map(), statuses: new Map() };
-  try {
-    await pool(items.map((item) => async () => {
-      // Once a call shows Jev is unavailable, the items still waiting are left for Haiku.
-      if (!up) return;
-      const ref = refOf(item), extra = extras?.get(ref) ?? {};
-      const mine: UsageRow[] = [];
-      const r = await runModelStep(db, CLASSIFY_JEV, { item, ...extra }, { onJevProc: (p) => { const s = jevStatus(p.stderr); if (s !== null) out.statuses.set(s, (out.statuses.get(s) ?? 0) + 1); }, available: async () => up, usage: { run: runId, agent: `jev-${ref}`, stage: "classify", sink: mine, items: (ok) => (ok ? 1 : 0), withoutUsage: true, skipWhen: async (x) => !x.ok && !(up = await jevAvailable(db)) } });
-      for (const row of mine) sinkUsage.push(...splitUsage(row, item, extra, r.ok ? r.value : null));
-      if (r.ok) {
-        verdicts.push({ v: r.value.verdict, ...(hashes?.has(ref) && { hash: hashes.get(ref)! }) });
-        if (r.value.impact) out.impact.set(ref, r.value.impact);
-        if (r.value.area) out.area.set(ref, r.value.area);
-      } else if (up = await jevAvailable(db)) {
-        console.error(`jev: no valid answer for ${ref}`);
-        if (hashes?.has(ref)) failed.push({ repo: item.repo, number: item.number, hash: hashes.get(ref)! });
-      }
-    }), width);
-  } finally {
-    const kept = await db.write(async () => {
-      if (o.keepEarlier) await keepEarlierUsage(db, runId, sinkUsage.map((r) => r.agent));
-      await recordUsage(db, sinkUsage);
-      return await saveJevChunk(db, { verdicts: verdictRows("jev", runId, verdicts), failed });
-    });
-    out.saved = kept.stored;
-    // Thrown after the commit, so one verdict that cannot be stored costs neither the others nor the usage of calls already paid for.
-    if (kept.error !== undefined) throw kept.error;
-  }
-  return out;
+  const out: JevRun = { saved: new Set(), impact: new Map(), area: new Map(), statuses: new Map(), limited: [] };
+  const onJevProc = (p: { stderr: string }): void => {
+    const s = jevStatus(p.stderr);
+    if (s === null) return;
+    out.statuses.set(s, (out.statuses.get(s) ?? 0) + 1);
+    if (s === "429") limited = true;
+  };
+  // The chunk's calls are one round: their runs are written with its usage and verdicts.
+  return await inRound(db, async () => {
+    try {
+      await pool(items.map((item) => async () => {
+        // Once a call shows Jev is unavailable, the items still waiting are left for Haiku.
+        if (!up) return;
+        // Once Jev rate-limits the chunk, the items still waiting are left for Jev after the wait.
+        if (limited) { out.limited.push(item); return; }
+        const ref = refOf(item), extra = extras?.get(ref) ?? {};
+        const mine: UsageRow[] = [];
+        // Only this item's own 429 drops its usage row: a call of the chunk that was billed but gave no valid verdict keeps its row.
+        let rateLimited = false;
+        const r = await runModelStep(db, CLASSIFY_JEV, { item, ...extra }, { onJevProc: (p) => { onJevProc(p); if (jevStatus(p.stderr) === "429") rateLimited = true; }, available: async () => up && !limited, usage: { run: runId, agent: `jev-${ref}`, stage: "classify", sink: mine, items: (ok) => (ok ? 1 : 0), withoutUsage: true, skipWhen: async (x) => !x.ok && (rateLimited || !(up = await jevAvailable(db))) } });
+        for (const row of mine) sinkUsage.push(...splitUsage(row, item, extra, r.ok ? r.value : null));
+        if (r.ok) {
+          verdicts.push({ v: r.value.verdict, ...(hashes?.has(ref) && { hash: hashes.get(ref)! }) });
+          if (r.value.impact) out.impact.set(ref, r.value.impact);
+          if (r.value.area) out.area.set(ref, r.value.area);
+        } else if (limited) out.limited.push(item);
+        else if (up = await jevAvailable(db)) {
+          console.error(`jev: no valid answer for ${ref}`);
+          if (hashes?.has(ref)) failed.push({ repo: item.repo, number: item.number, hash: hashes.get(ref)! });
+        }
+      }), width);
+    } finally {
+      const runs = await takeRound(db);
+      const kept = await saveJevChunk(db, { runs, scrub, usage: sinkUsage, keepEarlier: o.keepEarlier, verdicts: verdictRows("jev", runId, verdicts), failed, also: o.also?.(out) });
+      out.saved = kept.stored;
+      // Thrown after the commit, so one verdict that cannot be stored costs neither the others nor the usage of calls already paid for.
+      if (kept.error !== undefined) throw kept.error;
+    }
+    return out;
+  });
 }

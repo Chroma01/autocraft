@@ -1,4 +1,4 @@
-// The settings snapshot reads the table once whatever the number of keys read, and the registry declares every key the code reads.
+// The settings snapshot reads the table at most once whatever the number of keys read, and the registry declares every key the code reads.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
@@ -7,7 +7,7 @@ import { REGISTRY, RETIRED_SETTINGS, STATE_SETTINGS, SETTINGS, config, setting, 
 import { expectFlat } from "../helpers/query-count.ts";
 import { world } from "../world-db.ts";
 
-test("a snapshot read costs one statement however many keys are read", async () => {
+test("a snapshot read costs at most one statement however many keys are read", async () => {
   const { db } = await world();
   const props = Object.keys(SETTINGS) as (keyof typeof SETTINGS)[];
   const keys = [...new Set(REGISTRY.filter((d) => d.scope === "instance").map((d) => d.name))];
@@ -20,7 +20,8 @@ test("a snapshot read costs one statement however many keys are read", async () 
       }
     }),
   }), 1, 200);
-  assert.equal(large.statements, 1);
+  // None on Postgres once the process holds a current reading of the table (src/data/control/held.ts).
+  assert.ok(large.statements <= 1, `${large.statements} statements`);
 });
 
 const SRC = new URL("../../src", import.meta.url).pathname;
@@ -28,7 +29,7 @@ const files = (dir: string): string[] => readdirSync(dir, { withFileTypes: true 
 const base = (k: string): string => k.split(":")[0]!;
 
 /** Keys of `user_settings` (per person, owned by the runners module) and values of other lookups that look like setting keys. */
-const NOT_SETTINGS = new Set(["interactive_slots", "task_items", "repos", "reserve_five_hour", "reserve_weekly", "manual_only", "skip_tasks", "runner_private", "fix_red_main", "fix_red_main_repos", "ui_v2", "cwk", "cwp", "allowlist", "placement", "status", "outside-surge"]);
+const NOT_SETTINGS = new Set(["interactive_slots", "task_items", "repos", "reserve_five_hour", "reserve_weekly", "manual_only", "skip_tasks", "runner_private", "fix_red_main", "fix_red_main_repos", "ui_v2", "cwk", "cwp", "allowlist", "placement", "status", "lockfile"]);
 
 test("every settings key the code reads or writes is in the registry, or listed as retired or as state", () => {
   const declared = new Set([...REGISTRY.map((d) => base(d.name)), ...RETIRED_SETTINGS, ...STATE_SETTINGS.map(base)]);

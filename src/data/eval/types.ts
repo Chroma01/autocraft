@@ -1,14 +1,16 @@
 // Rows of the self-evaluation (eval): what the detectors read and the stored causes.
 
 export type EvalCauseState = "new" | "investigated" | "filing" | "filed" | "declined";
-export type EvalVerdict = "defect" | "not-defect" | "failed";
+export type EvalVerdict = "defect" | "not-defect" | "detector-wrong" | "failed";
 
 /**
  * One piece of evidence: a stable id (`job:9`, `call:45`, `run:12` (a task run), `build:30`, `audit:777`, `check:runner`, `item:app#3`,
  * `car:1021`, `agent-run:88`, `question:7`, `task:41`), its time and one line; `ref` the item it is about, `repo` the repo of one about no
- * item; `issue`: an `item:` record's item is an issue, not a pull request.
+ * item; `issue`: an `item:` record's item is an issue, not a pull request. `detail`: the raw error text the line is about, which the
+ * monitor shows to staff only (the hourly eval reads the two joined, see withDetail). A line that sets it keeps the error out of
+ * `note`; some lines still put error text in `note` (rate-drop, which is staff-only, and a stalled car's CI-start error).
  */
-export type EvalEvidence = { id: string; at: string; note: string; ref?: { repo: string; number: number }; repo?: string; issue?: boolean };
+export type EvalEvidence = { id: string; at: string; note: string; detail?: string; ref?: { repo: string; number: number }; repo?: string; issue?: boolean };
 
 export type EvalCause = {
   key: string;
@@ -44,14 +46,19 @@ export type EvalFacts = {
   audit: { rowid: number; at: string; action: string; target: string | null; error: string | null }[];
   merged: { repo: string; number: number; mergedAt: string; calls: number; costUsd: number; byPrompt: Record<string, number> }[];
   /**
-   * Build tasks that ended done or failed since `buildsSinceMs`, and those claimed or running now; `steps` (each plan step's
-   * reported time) only for those that ended since `sinceMs`.
+   * Build tasks that ended done or failed since `buildsSinceMs`, and those claimed or running now; `plan` (the names of the steps
+   * the task planned, sorted) for each of them, `steps` (each plan step's reported time) only for those that ended since `sinceMs`.
    */
-  builds: { id: number; step: string; repo: string; number: number | null; state: string; queuedAt: string; claimedAt: string | null; endedAt: string | null; steps: { step: string; durationMs: number }[] | null }[];
-  /** Item core task runs claimed since `sinceMs`, with their task's kind and item; `firstCallId` is the run's first model call. */
+  builds: { id: number; step: string; repo: string; number: number | null; state: string; queuedAt: string; claimedAt: string | null; endedAt: string | null; plan: string[]; steps: { step: string; durationMs: number }[] | null }[];
+  /**
+   * Item core task runs claimed since `sinceMs`, with their task's kind and item; `taskState` is the task's state now (queued,
+   * running, done or cancelled), not when the run ended; `firstCallId` is the run's first model call.
+   */
   taskRuns: {
     id: number; taskId: number; kind: string; repo: string; number: number; try: number; claimedAt: string; endedAt: string | null; endKind: string | null; outcome: string | null;
-    layer: string | null; error: string | null; workspaceId: number | null; firstCallId: number | null;
+    layer: string | null; error: string | null; workspaceId: number | null; firstCallId: number | null; taskState: string;
+    /** The run ended at a head the PR had left (InfraEnd.movedTo): the work of the new head supersedes it, so it is no failure. */
+    moved: boolean;
   }[];
   /** The first model calls of those runs (remote_calls; times in epoch ms). */
   firstCalls: { id: number; state: string; since: number; leasedAt: number | null; startedAt: number | null }[];
@@ -65,10 +72,10 @@ export type EvalFacts = {
  * the column holds epoch ms (the leased calls).
  */
 export type MonitorFacts = {
-  /** Items in an open state (working, waiting, asking, parked). `mergeQueuedAt`: in the merge queue since then. */
+  /** Items in an open state (working, waiting, asking, parked). `mergeQueuedAt`: in the merge queue since then. `waitSpent`: a `ci` wait whose restart found no run or reran none and whose question was answered. */
   items: {
     repo: string; number: number; kind: string; state: string; waitKind: string | null; waitRef: string | null; waitSince: string | null; waitUntil: string | null;
-    updatedAt: string; mergeQueuedAt: string | null; approvedAt: string | null;
+    waitDetail: Record<string, unknown> | null; waitSpent: boolean; updatedAt: string; mergeQueuedAt: string | null; approvedAt: string | null;
   }[];
   /** The stored checks of the PRs that wait on CI at a head: their overall state, how many checks run, the mergeable state and when they were read. */
   prChecks: { repo: string; number: number; head: string; overall: string; running: number; mergeable: string | null; fetchedAt: string }[];
@@ -81,7 +88,7 @@ export type MonitorFacts = {
   carRuns: { batchId: number; repo: string; createdAt: string; startedAt: string | null; completedAt: string | null; conclusion: string | null; cancelled: boolean }[];
   /** The checks of the active cars. */
   carChecks: { batchId: number; name: string; status: string; conclusion: string | null; startedAt: string | null; completedAt: string | null }[];
-  /** Cars that landed (merged) in the last 7 days: when they were built and when they last changed (their landing). */
+  /** Cars that landed (merged) in the last 7 days: when the first car in their `parent_id` chain was built and when they last changed (their landing). */
   landed: { id: number; repo: string; createdAt: string; at: string }[];
   /** PRs ejected from a car in the last 24 hours. */
   ejections: { id: number; repo: string; number: number; batchId: number | null; at: string; reason: string | null }[];

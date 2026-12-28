@@ -4,8 +4,11 @@
 import { skillsForView } from "../skills/registry.ts";
 import { t } from "../i18n/index.ts";
 import { itemPath } from "../../web/src/lib/links.ts";
-import type { Part, View, ViewInvestigation, ViewPlan } from "../item/contract.ts";
+import { AUTO_RULE, type ItemKey, type Part, type Surface, type View, type ViewInvestigation, type ViewPlan } from "../item/contract.ts";
+import { followUpKey, followUpOf, listedPartText, upstreamSource } from "../effects/followup-template.ts";
+import { knownSlug } from "../owners.ts";
 import { planLines } from "../task/plan.ts";
+import { outsideTitle } from "../task/contract.ts";
 import { fenceFor } from "../task/investigate.ts";
 
 export const MARKER = "<!-- autocraft:pr-status -->";
@@ -14,8 +17,107 @@ export const QUEUE_EXACT = 10;
 
 export type StatusText = { line: string; body: string };
 
-export const partLine = (p: Pick<Part, "n" | "title" | "state">): string =>
-  `- ${p.state === "dropped" ? t("**{n}** {title} (dropped)", { n: p.n, title: p.title }) : p.state === "fixed" ? t("**{n}** {title} (fixed)", { n: p.n, title: p.title }) : p.state === "listed" ? t("**{n}** {title} (follow-up)", { n: p.n, title: p.title }) : `**${p.n}** ${p.title}`}`;
+/**
+ * What the item does with its parts, for their labels: `fix`, the parts the open question's fix commands name (for a fix-up, every
+ * planned part and every listed one without a placement: it leaves a part that belongs upstream to its follow-up); `merges`, a yes
+ * to it merges; `approved`, the item is approved for merge (mergeApproved). Plain data,
+ * so a Discord result carries it.
+ */
+export type PartsShown = {
+  fix: number[];
+  approved: boolean;
+  merges: boolean;
+  /**
+   * The listed parts the follow-up filing does not file: a low-severity one (never filed), or one it refuses (its text names the
+   * product or the pipeline's account; only checked with `login`, as the filing checks it), or a duplicate title.
+   */
+  unfiled: number[];
+};
+
+/**
+ * Whether the filing refuses a listed part's follow-up (followUpOf, the filer's own check). A part it may file upstream is also
+ * checked as the upstream filing words it, with the item's repo named as the filed pull request's: a refusal in either is kept.
+ */
+function refusedPart(item: ItemKey, p: Pick<Part, "title" | "detail" | "file" | "line" | "placement" | "class">, login: string): boolean {
+  const up = p.placement?.upstream;
+  const elsewhere = up !== undefined && up !== item.repo && p.placement?.issueIn === "upstream"
+    ? upstreamSource(item.repo, item.number, knownSlug(item.repo)) : undefined;
+  const texts = up === undefined ? [{ named: false, from: undefined }]
+    : [true, false].flatMap((named) => [undefined, elsewhere].map((from) => ({ named, from })));
+  return texts.some(({ named, from }) => followUpOf({
+    number: item.number, title: p.title, cls: p.class, login, file: p.file ?? null, line: p.line ?? null, ...(from && { from }),
+    text: listedPartText(p.detail || p.title, { ...(up && { upstream: up }), named, repo: item.repo }),
+  }).refused !== null);
+}
+
+export function partsShown(v: Pick<View, "item" | "kind" | "goal" | "people" | "question" | "parts">, o: { login?: string } = {}): PartsShown {
+  const runs = v.question?.yesRuns ?? [];
+  const fixes = runs.filter((c) => c.word === "fix");
+  const all = fixes.some((c) => c.parts === null);
+  const fix = all ? v.parts.filter((p) => (p.state === "listed" && !p.placement) || p.state === "planned").map((p) => p.n) : [...new Set(fixes.flatMap((c) => c.parts ?? []))];
+  const unfiled: number[] = [];
+  const titles = new Set<string>();
+  for (const p of v.parts) {
+    if (p.state !== "listed" || fix.includes(p.n)) continue;
+    const key = followUpKey(p.title);
+    if ((!p.blocking && p.severity === "low") || (o.login !== undefined && refusedPart(v.item, p, o.login)) || (p.filedAs === undefined && titles.has(key))) {
+      unfiled.push(p.n);
+    } else {
+      titles.add(key);
+    }
+  }
+  return { fix, approved: v.kind === "pr" && v.goal === "merge" && v.people.approvedBy !== null, merges: runs.some((c) => c.word === "merge"), unfiled };
+}
+
+/**
+ * One part's line. A listed part the open question fixes has no tag; one it leaves is tagged a follow-up only where the filing files
+ * it: on an item approved for merge, which files it at the merge, or when a yes merges without it, and not one it does not file (PartsShown.unfiled).
+ */
+export const partLine = (p: Pick<Part, "n" | "title" | "state"> & Partial<Pick<Part, "outside" | "droppedWhy" | "droppedBy" | "fixedAt" | "filedAs" | "filedIn">>, s: PartsShown): string => {
+  const followUp = p.state === "listed" && !s.fix.includes(p.n) && !s.unfiled.includes(p.n) && (s.approved || s.merges);
+  if (p.outside) return `- **${p.n}** ${outsideProse(p.title)} (${outsideTag(p, followUp)})`;
+  return `- ${p.state === "dropped" ? t("**{n}** {title} (dropped)", { n: p.n, title: p.title }) : p.state === "fixed" ? t("**{n}** {title} (fixed)", { n: p.n, title: p.title }) : followUp ? t("**{n}** {title} (follow-up)", { n: p.n, title: p.title }) : `**${p.n}** ${p.title}`}`;
+};
+
+/** The characters of a not-changed reason the status comment shows; the item page shows it whole. */
+const OUTSIDE_REASON_SHOWN = 300;
+
+/**
+ * An outside part's tag: who raised it, linked to the thread or review, and the outcome the fix-up gave it (fixed in its push, not
+ * changed with the reason, a follow-up with its issue once filed). AutoCraft answers outside findings here, never in their threads.
+ */
+function outsideTag(p: Pick<Part, "state"> & Partial<Pick<Part, "outside" | "droppedWhy" | "droppedBy" | "fixedAt" | "filedAs" | "filedIn">>, followUp: boolean): string {
+  const o = p.outside!;
+  const login = outsideProse(o.login);
+  const from = o.url && SAFE_URL.test(o.url) ? t("from [{login}]({url})", { login, url: o.url }) : t("from {login}", { login });
+  if (p.state === "fixed") return p.fixedAt ? t("{from}; fixed in {sha}", { from, sha: p.fixedAt.slice(0, 7) }) : t("{from}; fixed", { from });
+  if (p.state === "dropped") {
+    if (p.droppedBy) return t("{from}; dropped by {login}", { from, login: outsideProse(p.droppedBy) });
+    const why = (p.droppedWhy ?? "").replace(/\s+/g, " ").trim();
+    return t("{from}; not changed: {reason}", { from, reason: outsideProse(why.length > OUTSIDE_REASON_SHOWN ? `${why.slice(0, OUTSIDE_REASON_SHOWN - 1)}…` : why) });
+  }
+  if (p.state === "listed" && p.filedAs !== undefined) return t("{from}; follow-up {ref}", { from, ref: p.filedIn ? `${p.filedIn}#${p.filedAs}` : `#${p.filedAs}` });
+  if (followUp) return t("{from}; follow-up", { from });
+  return from;
+}
+
+/**
+ * The open outside findings no fix-up worked through before the merge (View.outsideLeft): why, then each one by who raised it and
+ * where, linked to its thread or review. None of the finding's own text is shown.
+ */
+export function outsideLeftLines(l: NonNullable<View["outsideLeft"]>): string {
+  const head = l.why === "fixes-off" ? t("Open findings of other reviewers that no fix-up worked through (automatic fixes are off for this repository):")
+    : l.why === "cannot-push" ? t("Open findings of other reviewers that no fix-up worked through (AutoCraft cannot push to this branch: the author's fork does not allow edits by maintainers):")
+    : l.why === "failed" ? t("Open findings of other reviewers that no fix-up worked through (the fix-up for them did not finish):")
+    : t("Open findings of other reviewers that no fix-up worked through (their fix-ups for this approval are used up):");
+  return [head, ...l.findings.map((f) => {
+    const where = outsideProse(outsideTitle(f));
+    return `- ${f.url && SAFE_URL.test(f.url) ? `[${where}](${f.url})` : where}`;
+  })].join("\n");
+}
+
+/** A link an outside finding's own address may take in the comment: a plain https address. */
+const SAFE_URL = /^https:\/\/[^\s<>()[\]`]+$/;
 
 /** A plan of more lines than this is folded under its heading. */
 export const PLAN_OPEN_LINES = 8;
@@ -51,6 +153,23 @@ function verdictText(v: ViewInvestigation["investigation"]["verdict"]): string {
   }
 }
 
+/**
+ * The most characters of one model prose text of an investigation the status comment shows, and of all of an investigation's prose
+ * together: its fields keep up to 20,000 characters each (src/task/investigate.ts), and the comment has a size limit. The item page
+ * shows them whole.
+ */
+export const INVESTIGATION_PROSE_MAX = 1500;
+export const INVESTIGATION_PROSE_TOTAL = 10_000;
+
+/**
+ * Text that came from another reviewer, or a model's words about it, in the comment: prose, with no link either. Brackets and
+ * backticks are escaped, so no Markdown link or code span forms, and a web or email address is shown as code (a backtick in a web
+ * address as %60, which names the same address), so GitHub does not link it.
+ */
+const outsideProse = (s: string): string => prose(s)
+  .replace(/((?<![A-Za-z0-9])(?:[a-z][a-z0-9+.-]*:\/\/|www\.)\S*)|([\w.+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)|[[\]`]/gi,
+    (m: string, url: string | undefined, mail: string | undefined) => (url ? `\`${url.replace(/`/g, "%60")}\`` : mail ? `\`${mail}\`` : `\\${m}`));
+
 /** Model prose in the comment: one line, no mentions or HTML, and no item reference (`#12`), which would link and notify that item. */
 const prose = (s: string): string => plain(s.replace(/\s+/g, " ").trim()).replace(/(?<![A-Za-z0-9&/])(?:[\w.-]+\/[\w.-]+)?#(\d+)(?![A-Za-z0-9])/g, "issue $1");
 /** Model text as inline code: one line, with no backtick to end the span. */
@@ -63,14 +182,24 @@ const inline = (s: string): string => `\`${s.replace(/\s+/g, " ").trim().replace
  */
 export function investigationSection(v: ViewInvestigation): string {
   const inv = v.investigation;
+  // The prose is cut at INVESTIGATION_PROSE_MAX a text and INVESTIGATION_PROSE_TOTAL in all, in the order the blocks are built; a text
+  // with no room left shows as "…".
+  let left = INVESTIGATION_PROSE_TOTAL;
+  const fit = (s: string): string => {
+    const whole = prose(s), room = Math.min(INVESTIGATION_PROSE_MAX, left);
+    if (whole.length <= room) { left -= whole.length; return whole; }
+    left -= room;
+    const cut = whole.slice(0, room);
+    return `${/[\ud800-\udbff]$/.test(cut) ? cut.slice(0, -1) : cut}…`;
+  };
   const head = t("Bug investigation: {verdict}", { verdict: verdictText(inv.verdict) });
   const blocks = [
-    ...(inv.rootCause ? [[`**${t("Root cause:")}** ${prose(inv.rootCause.text)}`, ...inv.rootCause.locations.map((l) => `- ${inline(`${l.file}:${l.line}`)}${l.evidence ? ` ${prose(l.evidence)}` : ""}`)].join("\n")] : []),
-    ...(inv.fix ? [`**${t("Fix direction:")}** ${prose(inv.fix)}`] : []),
-    ...(inv.fixedBy ? [`**${t("Fixed by:")}** ${prose(inv.fixedBy)}`] : []),
-    ...(inv.reason ? [`**${t("Reason:")}** ${prose(inv.reason)}`] : []),
-    ...(inv.tried?.length ? [[`**${t("Tried:")}**`, ...inv.tried.map((s, i) => `${i + 1}. ${prose(s)}`)].join("\n")] : []),
-    ...(inv.question ? [`**${t("Question for the reporter:")}** ${prose(inv.question)}`] : []),
+    ...(inv.rootCause ? [[`**${t("Root cause:")}** ${fit(inv.rootCause.text)}`, ...inv.rootCause.locations.map((l) => `- ${inline(`${l.file}:${l.line}`)}${l.evidence ? ` ${fit(l.evidence)}` : ""}`)].join("\n")] : []),
+    ...(inv.fix ? [`**${t("Fix direction:")}** ${fit(inv.fix)}`] : []),
+    ...(inv.fixedBy ? [`**${t("Fixed by:")}** ${fit(inv.fixedBy)}`] : []),
+    ...(inv.reason ? [`**${t("Reason:")}** ${fit(inv.reason)}`] : []),
+    ...(inv.tried?.length ? [[`**${t("Tried:")}**`, ...inv.tried.map((s, i) => `${i + 1}. ${fit(s)}`)].join("\n")] : []),
+    ...(inv.question ? [`**${t("Question for the reporter:")}** ${fit(inv.question)}`] : []),
     ...inv.reproduction.flatMap((r) => [`**${t("Reproduction:")}** ${inline(r.command)}`, ...(r.output ? [codeBlock(r.output)] : [])]),
     ...(inv.test ? [`**${t("Failing test:")}** ${inline(inv.test.path)}, ${t("run with")} ${inline(inv.test.command)}`, codeBlock(inv.test.content), ...(inv.test.output ? [codeBlock(inv.test.output)] : [])] : []),
   ];
@@ -90,8 +219,9 @@ function shown(s: string): string {
 }
 
 /**
- * A description change a fix suggested for a part on a PR AutoCraft did not open (Part.suggested): the new title, and for each
- * edit the wording it replaces on one line and the new wording quoted. Model text, so no mentions, HTML or item references.
+ * A description change a fix suggested for a part on a PR AutoCraft did not open (Part.suggested), as the view's parts hold it
+ * (an applied suggestion, and every one on a merged or closed PR, is gone from them): the new title, and for each edit the
+ * wording it replaces on one line and the new wording quoted. Model text, so no mentions, HTML or item references.
  * The comment has a size limit, so each text is cut at SUGGESTED_TEXT_MAX and the edits stop once the section is `max` characters;
  * the rest are counted, not shown.
  */
@@ -117,13 +247,44 @@ export function suggestedSection(n: number, s: NonNullable<Part["suggested"]>, m
 function queueLine(q: NonNullable<View["queue"]>): string {
   if (q.car) return t("In car {index} of the merge train.", { index: q.car.index + (q.car.pr ? ` (#${q.car.pr.number})` : "") });
   if (q.batch !== null) return t("In merge batch {batch}.", { batch: q.batch });
-  return q.place <= QUEUE_EXACT ? t("Place {place} in the merge queue.", { place: q.place }) : t("In the merge queue.");
+  return q.place <= QUEUE_EXACT ? t("Place {place} in the merge train.", { place: q.place }) : t("In the merge train.");
 }
 
-function peopleLine(p: View["people"]): string | null {
-  // One clause per person, naming each role they hold in order: "Started and approved by a, held by b."
+/** The approved version of the PR that a merge car landed while the PR's newer commits did not (View.landed). */
+function landedLine(l: NonNullable<View["landed"]>, state: View["state"]): string {
+  const v = { head: l.head.slice(0, 7), sha: l.sha.slice(0, 7) };
+  return state === "closed" ? t("The approved version at {head} was merged as {sha}. The newer commits were not merged.", v)
+    : t("The approved version at {head} was merged as {sha}. The newer commits are not merged and stay open in this pull request.", v);
+}
+
+/** The downstream consumers the newest full review found the change breaks: "Breaks: app (12 uses), tool (1 use)." */
+export function breaksLine(breaks: NonNullable<View["breaks"]>): string {
+  const list = breaks.map((b) => (b.uses === 1 ? t("{consumer} (1 use)", { consumer: b.consumer }) : t("{consumer} ({uses} uses)", { consumer: b.consumer, uses: b.uses }))).join(", ");
+  return t("Breaks: {list}.", { list });
+}
+
+/** The surfaces as the approval line names them. */
+const SURFACE_NAME: Record<Surface, string> = { github: "GitHub", discord: "Discord", agent: "MCP", dashboard: "AutoCraft", cli: "CLI" };
+
+/**
+ * Who approved the merge, at what date and time (UTC) and on which surface: "Approved for merge by @a at 2026-12-21 10:34 UTC via Discord." Null when
+ * no person approved it on a surface (the automatic rule, red main, the cut-over), which the people line names instead.
+ */
+export function approvalLine(p: View["people"]): string | null {
+  const via = p.approval?.via;
+  if (!p.approvedBy || p.approvedBy === AUTO_RULE || !via || !(via in SURFACE_NAME)) return null;
+  const at = new Date(p.approval!.at);
+  if (Number.isNaN(at.getTime())) return null;
+  return t("Approved for merge by {login} at {time} UTC via {surface}.", {
+    login: `@${p.approvedBy.replace(/ \(trusted\)$/, "")}`, time: at.toISOString().slice(0, 16).replace("T", " "), surface: SURFACE_NAME[via as Surface],
+  });
+}
+
+function peopleLine(p: View["people"], approvalShown: boolean): string | null {
+  // One clause per person, naming each role they hold in order: "Started and approved by a, held by b." The approval line, when
+  // shown, names the approver instead.
   const roles: [string, string | null | undefined][] = [
-    [t("started"), p.startedBy], [t("approved"), p.approvedBy], [t("held"), p.heldBy], [t("answered"), p.answeredBy],
+    [t("started"), p.startedBy], [t("approved"), approvalShown ? null : p.approvedBy], [t("held"), p.heldBy], [t("answered"), p.answeredBy],
   ];
   const byLogin = new Map<string, string[]>();
   for (const [role, login] of roles) if (login) byLogin.set(login, [...(byLogin.get(login) ?? []), role]);
@@ -135,18 +296,26 @@ function peopleLine(p: View["people"]): string | null {
 
 /**
  * The comment for a view. `slug`: the name the app is mentioned by (no `@`), null when unknown; `base`: the dashboard's
- * address. No logins are mentioned: an edit notifies nobody. `line` is what the comment says except the dashboard link and the commands line, so the comment is edited exactly when that text changes;
+ * address. The only login mentioned is the merge approver's (approvalLine); GitHub sends no notification for a mention an edit adds. `line` is what the comment says except the dashboard link and the commands line, so the comment is edited exactly when that text changes;
  * the commands line goes out with the next edit.
  */
-export function statusText(v: View, o: { slug: string | null; base: string | null }): StatusText {
+export function statusText(v: View, o: { slug: string | null; base: string | null; login?: string }): StatusText {
   // The state's public form (View.public): no runner, login, slot, quota or infrastructure detail, no counts and not what ends the
   // wait, which live on the item page, so the comment is not edited at every check that settles. A state whose public form is
   // only its label prints the label once.
   const out: string[] = [v.public === `${v.label}.` ? `**${v.label}.**` : `**${v.label}.** ${v.public}`];
-  const people = peopleLine(v.people);
+  const approval = approvalLine(v.people);
+  const people = peopleLine(v.people, approval !== null);
   if (people) out.push(people);
+  if (approval) out.push(approval);
   if (v.queue) out.push(queueLine(v.queue));
-  if (v.parts.length) out.push([t("Parts:"), ...v.parts.map(partLine)].join("\n"));
+  if (v.landed) out.push(landedLine(v.landed, v.state));
+  if (v.parts.length) {
+    const s = partsShown(v, { login: o.login });
+    out.push([t("Parts:"), ...v.parts.map((p) => partLine(p, s))].join("\n"));
+  }
+  if (v.outsideLeft) out.push(outsideLeftLines(v.outsideLeft));
+  if (v.breaks?.length) out.push(breaksLine(v.breaks));
   let suggestedLeft = SUGGESTED_TOTAL_MAX;
   for (const p of v.parts) {
     if (!p.suggested || p.state === "dropped") continue;
@@ -160,6 +329,7 @@ export function statusText(v: View, o: { slug: string | null; base: string | nul
   if (v.question && !v.question.offGithub) {
     const q = [`**${t("Question:")}** ${v.question.text}`];
     if (o.slug && v.question.yesRuns.length) q.push(t("Reply `@{slug} yes` to run: {commands}.", { slug: o.slug, commands: v.question.yesLine }));
+    else if (o.slug && v.question.carries) q.push(t("Reply `@{slug} yes` to {commands}.", { slug: o.slug, commands: v.question.yesLine }));
     else if (o.slug) q.push(t("Reply to `@{slug}` with what to do.", { slug: o.slug }));
     for (const x of v.question.options) q.push(`- ${x.label}`);
     out.push(q.join("\n"));

@@ -6,6 +6,7 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 import { resolveKeys, type KeySource } from "../keys.ts";
 import * as control from "../control/fragments.ts";
 import type { HiddenRepos } from "../control/types.ts";
@@ -113,14 +114,17 @@ export async function embedDiffExists(db: Db, model: string): Promise<boolean> {
   return !!(await queryDb(db).get(embedDiffQuery(db, false, model).limit(1)));
 }
 
-/** Deletes the vectors of untracked repos and of items not in the mirror. */
+/**
+ * Deletes the vectors of untracked repos and of items not in the mirror: one statement that takes only the row locks of the vectors
+ * it deletes (only the embed job, one at a time, writes them), sent in one round trip with its transaction.
+ */
 export async function pruneEmbeddingRows(db: Db): Promise<number> {
   const k = kOf(db);
-  return Number((await queryDb(db).run(k.deleteFrom("main.item_embeddings").where((eb: any) => eb.or([
+  return await retryRows(db, () => atomically(db, 1, async () => Number((await queryDb(db).run(k.deleteFrom("main.item_embeddings").where((eb: any) => eb.or([
     eb("main.item_embeddings.repo", "not in", eb.selectFrom("main.tracked_repos").select("name")),
     eb.not(eb.exists(eb.selectFrom("main.items as i").select(one(eb))
       .whereRef("i.repo", "=", "main.item_embeddings.repo").whereRef("i.number", "=", "main.item_embeddings.number"))),
-  ])))).changes);
+  ])))).changes)));
 }
 
 /** Row count, highest rowid and the tracked repo names (comma-joined) of one read. */
@@ -153,7 +157,8 @@ export async function embeddingPage(db: Db, model: string, after: number, limit:
 type PairScope = { repo?: string; refs?: KeySource };
 
 /**
- * Unchecked pairs whose items still have the hashed text and of which at least one is open, in the pipeline scope. Each item's state is a
+ * Unchecked pairs whose items still have the hashed text and of which at least one is open, in the pipeline scope (a tracked repo
+ * whose AutoCraft Enabled switch is on). Each item's state is a
  * scalar subquery keyed on (repo, number, embed_hash): Postgres cannot know that the item hash matches the pair's hash, so as a join it
  * estimated one row and planned the second item as a scan of the repo's items per pair; a scalar subquery is one index probe per pair and
  * side. The CTE is materialized so the scope filter applies to its rows, not to every pair.
@@ -163,7 +168,7 @@ const uncheckedQuery = (db: Db, scope: PairScope) => kOf(db).with((cte: any) => 
     eb.selectFrom("items as ia").select("ia.state").whereRef("ia.repo", "=", "p.repo").whereRef("ia.number", "=", "p.a").whereRef("ia.embed_hash", "=", "p.a_hash").as("a_state"),
     eb.selectFrom("items as ib").select("ib.state").whereRef("ib.repo", "=", "p.repo").whereRef("ib.number", "=", "p.b").whereRef("ib.embed_hash", "=", "p.b_hash").as("b_state")])
   .where("p.verdict", "is", null)
-  .where("p.repo", "in", (eb: any) => eb.selectFrom("tracked_repos").select("name"))
+  .where("p.repo", "in", (eb: any) => eb.selectFrom("tracked_repos").select("name").where("enabled", "=", 1))
   .$if(!!scope.repo, (b: any) => b.where("p.repo", "=", scope.repo!))
   .$if(!!scope.refs, (b: any) => b.where((eb: any) => eb.or(["a", "b"].map((side) =>
     eb.exists(eb.selectFrom(resolveKeys(db, scope.refs!, `k${side}`)).select(one(eb)).whereRef(`k${side}.repo`, "=", "p.repo").whereRef(`k${side}.number`, "=", `p.${side}`)))))))
