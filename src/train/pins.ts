@@ -202,20 +202,28 @@ async function fullCommits(git: Git, commits: readonly string[]): Promise<string
   return [...new Set(full)].sort();
 }
 
-/** The pin disputes of merging `head` onto `onto` when a manifest or lockfile among `paths` conflicts. A pin by branch or tag is none. */
-export async function pinDisputes(git: Git, up: Upstreams, onto: string, head: string, paths: readonly string[]): Promise<PinDispute[]> {
+/**
+ * The pin disputes of merging `head` onto `onto` (merge base `base`) when a manifest or lockfile among `paths` conflicts: a tracked dependency
+ * that both sides changed the pin of since `base`, to different commits. A pin that only one side changed is the merge's, as git's three-way
+ * merge has it, so it is no dispute. A pin by branch or tag is none.
+ */
+export async function pinDisputes(git: Git, up: Upstreams, onto: string, head: string, paths: readonly string[], base: string): Promise<PinDispute[]> {
   if (!paths.some(holdsPins)) return [];
   const out: PinDispute[] = [];
   for (const reader of READERS.filter((r) => r.repin)) {
     const files = new Set(await pinPathsChanged(git, onto, head, reader));
-    const [a, b] = await Promise.all([pinsAt(git, onto, reader, files), pinsAt(git, head, reader, files)]);
+    const [a, b, z] = await Promise.all([pinsAt(git, onto, reader, files), pinsAt(git, head, reader, files), pinsAt(git, base, reader, files)]);
     for (const slug of [...new Set(a.map((p) => p.repo))].sort()) {
       const upstream = up.tracked.get(slug);
       const written = [commitsOn(a, slug), commitsOn(b, slug)] as const;
+      const first = commitsOn(z, slug).join();
       if (!upstream || !written[1].length || written[0].join() === written[1].join() || [...a, ...b].some((p) => p.repo === slug && p.how !== "rev")) continue;
+      // Only one side moved it: that side's pin is the merge's.
+      if (written[0].join() === first || written[1].join() === first) continue;
       const h = await historyOf(up, upstream);
-      const [x, y] = [await fullCommits(h.git, written[0]), await fullCommits(h.git, written[1])];
-      if (x.join() === y.join()) continue;
+      const [x, y, w] = [await fullCommits(h.git, written[0]), await fullCommits(h.git, written[1]), await fullCommits(h.git, commitsOn(z, slug))];
+      // A short `rev` and the full commit it abbreviates are one pin.
+      if (x.join() === y.join() || x.join() === w.join() || y.join() === w.join()) continue;
       out.push({ slug, upstream, commit: await highestNeeded(h.git, h.head, [...x, ...y]), onto: x, head: y });
     }
   }
@@ -225,7 +233,7 @@ export async function pinDisputes(git: Git, up: Upstreams, onto: string, head: s
 /**
  * What is wrong with the pins of merge `made` on the disputed dependencies: each is pinned once, by `rev`, at the commit the dispute names. Where it
  * names none, at a side's own pin, or at a commit of the first-parent history of the dependency's default branch that holds every pin
- * of the onto side that is on that branch. A manifest or lockfile that cannot be read may hide a pin, so it is a problem too.
+ * of either side that is on that branch; when one of the onto side's pins is not on it, only a side's own pin. A manifest or lockfile that cannot be read may hide a pin, so it is a problem too.
  */
 export async function disputeProblems(git: Git, up: Upstreams, made: string, disputes: readonly PinDispute[]): Promise<string[]> {
   const out: string[] = [];
@@ -253,7 +261,11 @@ export async function disputeProblems(git: Git, up: Upstreams, made: string, dis
       if (c.startsWith("?")) { out.push(`${d.slug} is pinned at ${c.slice(1)}, which names no single commit of it: pin the full commit`); continue; }
       if (d.onto.includes(c) || d.head.includes(c)) continue;
       if (!await onFirstParent(c)) { out.push(`${d.slug} is pinned at ${pinned}, which is not on the first-parent history of its default branch`); continue; }
-      for (const was of d.onto) if (await has(was) && !await isAncestor(h.git, was, c)) out.push(`${d.slug} is pinned at ${pinned}, which does not hold ${was.slice(0, 12)}, the default branch's pin`);
+      // A pin of the receiving side that the branch does not hold cannot be shown to be preserved by a third commit.
+      for (const was of d.onto) if (!await has(was)) out.push(`${d.slug} is pinned at ${pinned}, which neither side pins, and the default branch's pin ${was.slice(0, 12)} is not on its default branch, so it cannot be checked that the commit holds it: pin one side's own commit`);
+      for (const [side, pins] of [["the default branch's", d.onto], ["the pull request's", d.head]] as const) {
+        for (const was of pins) if (await has(was) && !await isAncestor(h.git, was, c)) out.push(`${d.slug} is pinned at ${pinned}, which does not hold ${was.slice(0, 12)}, ${side} pin`);
+      }
     }
   }
   return out;
