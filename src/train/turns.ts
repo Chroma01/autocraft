@@ -20,14 +20,14 @@ export function onlyBelow(v: View, verdict: Verdict, entry: Entry): boolean {
 /**
  * When a verdict on a car that is gone last named this entry for a failure that nothing speaks against yet. What the code under that car
  * or the default branch fails too, or passed when it ran again, is not the entry's; of a broken machine the model knows nothing.
- * `going`: cars of the line that are replaced in this step, and count as gone.
+ * `going`: only the verdicts on these cars count, which are replaced in this step. An older one has had its say: the entry rides again.
  */
-function suspectedAt(v: View, entry: Entry, going: Car[] = []): number | null {
+function suspectedAt(v: View, entry: Entry, going?: Car[]): number | null {
   const { verdicts, jobs, tips, train, head } = v.s;
   const at = verdicts.filter((verdict) => {
     const { sha, signature, cause, confidence, entries } = verdict;
     if (cause !== "entry" || confidence < CONFIDENT || !entries.includes(entry.id) || entry.admittedAt >= verdict.at) return false;
-    if (isCarCheck(signature) || signature.endsWith("\n(setup)") || v.line.some(({ car }) => car.tip.sha === sha && !going.includes(car)) || onlyBelow(v, verdict, entry)) return false;
+    if (isCarCheck(signature) || signature.endsWith("\n(setup)") || (going ? !going.some(({ tip }) => tip.sha === sha) : v.line.some(({ car }) => car.tip.sha === sha)) || onlyBelow(v, verdict, entry)) return false;
     const built = jobs.flatMap((job) => (job.kind === "build" && job.result?.tip.sha === sha ? [job.result] : []))[0];
     const trees = [...baseTrees(v.line.map(({ car }) => car)), ...(head.is === "known" ? [head.value.tree] : []), ...(built ? [built.base.tree, ...(built.sync ? [built.sync.tree] : [])] : [])];
     const other = new Set([...entry.cleared.flatMap(failuresIn), ...namedIn(tips, trees, train), ...goneSince(signature, tips.find((tip) => tip.sha === sha), train)]);
@@ -36,7 +36,7 @@ function suspectedAt(v: View, entry: Entry, going: Car[] = []): number | null {
   return at.length ? Math.max(...at) : null;
 }
 
-/** Whether an entry of these cars, which are replaced in this step, was named so. */
+/** Whether a verdict on one of these cars, which are replaced in this step, named the entry so. */
 export function isSuspected(v: View, id: number, going: Car[]): boolean {
   const entry = entryOf(v, id);
   return entry !== undefined && suspectedAt(v, entry, going) !== null;

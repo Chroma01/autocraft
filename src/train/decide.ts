@@ -172,7 +172,7 @@ function headFirst(v: View, line: Placed[]): boolean {
 /**
  * The same cars without what went out, in one transaction once the lowest with members is built. The members of those that are not built yet
  * wait, and formCar takes the build that is asked for here. While paused it makes no car, so the line is replaced as a whole. After a second
- * loss the bottom is halved. A car above the lowest goes before its run has ended, and what its verdicts name so far is not proven: that
+ * loss the bottom is halved. A car above the lowest may go before its run has ended, and what its verdicts name so far is not proven: that
  * entry waits for its turn again (inTurn), or it would break the successor for all others in it.
  */
 function replace(v: View, from: number, cause: "conflict" | "member out" | "split", why: string): void {

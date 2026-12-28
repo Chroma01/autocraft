@@ -512,6 +512,7 @@ test("a car replaced because of the one below it leaves behind whom a verdict na
   assert.deepEqual(above(names(3)), [[2], [4]]);
   assert.deepEqual(above(names(3, 2)), [[2], [4]], "of two that clash, the one in the failed car");
   assert.deepEqual(above({ ...names(3), confidence: 0.6 }), [[2], [3, 4]]);
+  assert.deepEqual(above({ ...names(3), sha: "old" }), [[2], [3, 4]], "named in a car that is gone, it keeps its place in one that does not fail");
 });
 
 test("an entry that a verdict names whose car is gone rides after those who waited then, unless the failure is not its own", () => {
