@@ -2,7 +2,7 @@
 // the push check call, then the push through src/github/write.ts. A refusal names every problem.
 import type { Db } from "../db/index.ts";
 import { AUTO_RULE, startedByPerson } from "../item/contract.ts";
-import { GATE_STEPS, type GateInput, type GateProblem, type GateProblemCode, type GateResult, type GateStep, type LicenceFailure, type Task, type TaskKind } from "./contract.ts";
+import { GATE_STEPS, TEST_REFUSALS, type GateInput, type GateProblem, type GateProblemCode, type GateResult, type GateStep, type LicenceFailure, type Task, type TaskKind } from "./contract.ts";
 import { loadItems, refKey } from "../data/mirror/index.ts";
 import { loadItemRow, openQuestion } from "../data/item/index.ts";
 import { loadTask } from "../data/task/index.ts";
@@ -442,7 +442,7 @@ export type ChangeContext = {
   /**
    * Each changed Rust or test file whole, at the base, at the commit, at each of the input's other parents and at the merge base
    * of the base with each of them (null: no such file there; "unreadable": the clone could not give it, or no merge base could
-   * be found). Read only when the change's hunks lose a test (testLosses) or a conflict resolution's hunks show a module: the
+   * be found). Read only when the change's hunks lose a test (testLosses) or a conflict resolution changes a Rust file: the
    * losses are judged on them (judgeTests).
    */
   rust: Map<string, FileSides>;
@@ -558,8 +558,9 @@ export async function changeContext(tree: TreeReader, input: GateInput, o: { nod
   };
   const rust = new Map<string, FileSides>();
   const l = testLosses(input.diff);
-  // A resolution can take a module out of its attribute, or put one under it, with no line of either changed (misplaced in judgeTests).
-  const resolvesMods = input.task.kind === "conflict" && input.diff.some((f) => RUST_FILE.test(f.path) && /\b(mod|cfg)\b/.test(f.patch));
+  // A resolution can take a module out of its attribute, or put one under it, with no line of either changed (misplaced in judgeTests),
+  // or empty a test whose name and attributes stay, with no such line in its hunks (emptied).
+  const resolvesMods = input.task.kind === "conflict" && input.diff.some((f) => RUST_FILE.test(f.path));
   if (l.files.length || l.cfgs.length || l.tests.length || l.mods.length || resolvesMods) {
     // What a parent lacks is the parent's removal only where the merge base still had it: else the pull request added it.
     const bases = await Promise.all(parents.map(async (q) => {
@@ -637,8 +638,9 @@ const normalized = (s: string): string => s.replace(/\s+/g, " ").trim();
  * would be a change outside the pull request's purpose). A rename is no loss either: a test that went while a new test with
  * the same signature and body came, or a test file whose content, or whose every test, is still there after the change.
  * A conflict resolution is judged by the file it leaves, not by the lines it changes: git puts an attribute line both sides have once,
- * or a module both sides add twice, so no such line is a loss where every module and configuration attribute is as the merge of both
- * sides has it (mergedMods).
+ * or a module or test both sides add twice, so no such line is a loss where every module, test function and configuration attribute
+ * is as the merge of both sides has it (mergedMods), per declaration, in each file whose hunks show it. Each file is judged on its own
+ * sides; one that could not be read leaves its own losses standing, not those of the others.
  * Without the whole files (unreadable), every loss stands.
  */
 function judgeTests(input: GateInput, ctx: ChangeContext) {
@@ -665,30 +667,47 @@ function judgeTests(input: GateInput, ctx: ChangeContext) {
   };
   const cfgsOf = (w: Whole, path: string, target: string | null): string =>
     (w.cfgs.get(path) ?? []).filter((k) => target === null || k.endsWith(`@${target}`)).toSorted().join("\n");
-  const resolved = new Map<string, MergedMods[]>();
-  /** A conflict resolution's Rust file against both sides of the merge, by other parent; null when that cannot be told. */
+  const resolved = new Map<string, MergedMods[] | null>();
+  /**
+   * A conflict resolution's Rust file against both sides of the merge, by other parent, from that file's own sides: another file of
+   * the change that could not be read does not stop it. Null when this file could not be read on a side, a parent has several merge
+   * bases with the base, or the task resolves no conflict.
+   */
   const mergedAt = (path: string): MergedMods[] | null => {
-    if (input.task.kind !== "conflict" || !parents.length || !commit || !base || ctx.rust.get(path)?.manyBases) return null;
-    const src = (w: Whole): string => w.files.get(path) ?? "";
-    const sides = parents.map((p, i) => (p && forks[i] ? [p, forks[i]!] as const : null));
-    if (sides.some((s) => s === null)) return null;
-    if (!resolved.has(path)) resolved.set(path, sides.map((s) => mergedMods(src(commit), src(base), src(s![0]), src(s![1]))));
+    const s = ctx.rust.get(path);
+    if (input.task.kind !== "conflict" || !(input.parents ?? []).length || !s || s.manyBases) return null;
+    if (!resolved.has(path)) {
+      const text = (x: Side | undefined): string | null => (x === "unreadable" || x === undefined ? null : x ?? "");
+      const now = text(s.commit), ours = text(s.base);
+      const sides = (input.parents ?? []).map((_, i) => [text(s.parents[i]), text(s.mergeBases[i])] as const);
+      resolved.set(path, now === null || ours === null || sides.some(([p, f]) => p === null || f === null) ? null : sides.map(([p, f]) => mergedMods(now, ours, p!, f!)));
+    }
     return resolved.get(path)!;
   };
-  /** Whether the configuration attributes of a resolved file, and so the one on `target`, are as the merge has them. */
-  const cfgAsMerged = (path: string, target: string | null): boolean =>
-    mergedAt(path)?.every((m) => m.cfg(target?.startsWith("mod ") ? target.slice(4) : null)) ?? false;
-  /** Whether the resolution leaves the declarations of module `name` as the merge has them, in every file it changes. */
-  const modAsMerged = (name: string): boolean => {
-    const said = [...ctx.rust.keys()].filter((p) => RUST_FILE.test(p)).map((p) => mergedAt(p)?.map((m) => m.mod(name)) ?? [false]).flat();
+  /** The test functions and test modules each changed Rust file's own hunks show, before or after the change. */
+  const shown = new Map(input.diff.filter((f) => RUST_FILE.test(f.path)).map((f) => {
+    const r = rustAttrChange(f.patch, { testFile: TEST_PATH.test(f.path) });
+    return [f.path, { tests: new Set([...r.testsBefore, ...r.testsAfter]), mods: new Set([...r.testModsBefore, ...r.testModsAfter]) }] as const;
+  }));
+  /**
+   * Whether the resolution leaves `name` as the merge has it in every file whose hunks show it (`ask` reads one file's resolution of
+   * it). A file there that could not be read says no; one where no side has it says nothing.
+   */
+  const asMerged = (has: (s: { tests: Set<string>; mods: Set<string> }) => boolean, ask: (m: MergedMods) => boolean | null): boolean => {
+    const said = [...shown].filter(([, s]) => has(s)).flatMap(([p]) => mergedAt(p)?.map(ask) ?? [false]);
     return said.includes(true) && !said.includes(false);
   };
+  /** Whether the configuration attributes of a resolved file, and so the one on `target`, are as the merge has them. */
+  const cfgAsMerged = (path: string, target: string | null): boolean => mergedAt(path)?.every((m) => m.cfg(target)) ?? false;
   return {
-    test: (name: string): boolean => everyParent((p, c, f) => n(p.tests, name) > n(c.tests, name) || n(f.tests, name) <= n(p.tests, name)) && !renamedTo(name),
-    mod: (name: string): boolean => everyParent((p, c, f) => n(p.mods, name) > n(c.mods, name) || n(f.mods, name) <= n(p.mods, name)) && !modAsMerged(name),
+    test: (name: string): boolean => everyParent((p, c, f) => n(p.tests, name) > n(c.tests, name) || n(f.tests, name) <= n(p.tests, name))
+      && !asMerged((s) => s.tests.has(name), (m) => m.test(name)) && !renamedTo(name),
+    mod: (name: string): boolean => everyParent((p, c, f) => n(p.mods, name) > n(c.mods, name) || n(f.mods, name) <= n(p.mods, name))
+      && !asMerged((s) => s.mods.has(name), (m) => m.mod(name)),
     cfg: (c: { path: string; target: string | null }): boolean =>
       everyParent((p, w, f) => cfgsOf(p, c.path, c.target) !== cfgsOf(w, c.path, c.target) || cfgsOf(f, c.path, c.target) === cfgsOf(p, c.path, c.target)) && !cfgAsMerged(c.path, c.target),
     misplaced: [...ctx.rust.keys()].filter((p) => RUST_FILE.test(p)).flatMap((path) => [...new Set(mergedAt(path)?.flatMap((m) => m.misplaced) ?? [])].map((name) => ({ path, name }))),
+    emptied: [...ctx.rust.keys()].filter((p) => RUST_FILE.test(p)).flatMap((path) => [...new Set(mergedAt(path)?.flatMap((m) => m.emptied) ?? [])].map((name) => ({ path, name }))),
     file: (path: string): boolean => {
       if (!everyParent((p, _c, f) => p.files.has(path) || !f.files.has(path))) return false;
       const was = base?.files.get(path);
@@ -853,11 +872,16 @@ export function mechanical(input: GateInput, ctx: ChangeContext): GateProblem[] 
   const lost = testLosses(input.diff), judged = judgeTests(input, ctx);
   for (const p of lost.files) if (judged.file(p) && !asks.deletes(p, fileName(p))) add("test-deleted", `the test file ${p} is deleted`, { path: p });
   for (const c of lost.cfgs)
-    if (judged.cfg(c) && !asks.cfg(c.target)) add("test-deleted", `${c.path}:${c.line} changes \`${c.text}\`${c.target ? ` on ${c.target}` : ""}, which decides whether tests are compiled`, { path: c.path, line: c.line });
+    if (judged.cfg(c) && !asks.cfg(c.target)) add("test-deleted", `${c.path}:${c.line} changes \`${c.text}\`${c.target ? ` on ${c.target}` : ""}${TEST_REFUSALS.cfg}`, { path: c.path, line: c.line });
   for (const { path, name } of judged.misplaced)
-    if (!asks.cfg(`mod ${name}`)) add("test-deleted", `${path} has mod ${name} under other \`cfg\` attributes than either side of the merge, which decides whether tests are compiled`, { path });
-  for (const name of lost.tests) if (judged.test(name) && !asks.deletes(name)) add("test-deleted", `test \`${name}\` is removed or no longer marked as a test`);
-  for (const name of lost.mods) if (judged.mod(name) && !asks.deletes(`mod ${name}`)) add("test-deleted", `test module \`${name}\` is removed, renamed or no longer under cfg(test)`);
+    if (!asks.cfg(`mod ${name}`)) add("test-deleted", `${path} has mod ${name} under other \`cfg\` attributes than either side of the merge${TEST_REFUSALS.cfg}`, { path });
+  // A conflict resolution may take out or rename a test the option a person chose names to (TaskTrigger.chose): that option was the
+  // model's words, so they count for nothing else.
+  const chose = input.task.kind === "conflict" ? asked(input.task.trigger.chose ?? null) : null;
+  const deletes = (name: string): boolean => asks.deletes(name) || !!chose?.deletes(name);
+  for (const name of lost.tests) if (judged.test(name) && !deletes(name)) add("test-deleted", `test \`${name}\`${TEST_REFUSALS.test}`);
+  for (const name of lost.mods) if (judged.mod(name) && !deletes(`mod ${name}`)) add("test-deleted", `test module \`${name}\`${TEST_REFUSALS.mod}`);
+  for (const { path, name } of judged.emptied) if (!asks.deletes(name)) add("test-deleted", `${path} empties test \`${name}\`, which has a body on its side of the merge`, { path });
   return out;
 }
 

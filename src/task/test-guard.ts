@@ -304,9 +304,9 @@ const namesCfg = (attr: { t: string }[]): boolean => attr.some((x) => /^(cfg|cfg
 const PAIR: Record<string, string> = { "p:)": "p:(", "p:]": "p:[", "p:}": "p:{" };
 
 /**
- * How a conflict resolution leaves the modules and the configuration attributes of one Rust file (mergedMods). git puts an attribute
- * line that both sides have once, or on one side of its markers, and a module both sides add twice, so what the resolution does is
- * told by the file it leaves, not by the lines it changes.
+ * How a conflict resolution leaves the modules, the test functions and the configuration attributes of one Rust file (mergedMods).
+ * git puts an attribute line that both sides have once, or on one side of its markers, and a module or test both sides add twice,
+ * so what the resolution does is told by the file it leaves, not by the lines it changes.
  */
 export type MergedMods = {
   /**
@@ -314,11 +314,26 @@ export type MergedMods = {
    * attributes. Null: neither side nor the resolution declares one.
    */
   mod: (name: string) => boolean | null;
-  /** Everything a configuration attribute decides on is so, and a module of this name, when it is one, has the same attributes wherever the file declares it. */
-  cfg: (name: string | null) => boolean;
+  /**
+   * Every test function of this name is as the merge of both sides has it, as `mod` judges modules, by where it is, its name and its
+   * attributes, not its body; or, of a test both sides replaced, the other side's replacement is there instead. Null: neither side
+   * nor the resolution has one.
+   */
+  test: (name: string) => boolean | null;
+  /** Everything a configuration attribute decides on is so, and a target module (`mod <name>`) has the same attributes wherever the file declares it. */
+  cfg: (target: string | null) => boolean;
   /** The modules that have configuration attributes neither side has them under, or have lost theirs. */
   misplaced: string[];
+  /** The test functions the resolution leaves with an empty body where a side has it with a body. */
+  emptied: string[];
 };
+
+/** Whether an outer attribute's tokens (`#`, `[`, ..., `]`) mark a test function: its path's last segment is `test`, as rustAttrChange reads it. */
+function marksTest(attr: { t: string }[]): boolean {
+  let last = ident(attr[2]?.t);
+  for (let k = 3; attr[k]?.t === "p::" && attr[k + 1]?.t === "~:"; k += 3) last = ident(attr[k + 2]?.t) ?? last;
+  return last === "test";
+}
 
 /**
  * Reads a resolved Rust file (`now`) against both sides and their merge base. The merge has of a thing what the side that changed it
@@ -328,7 +343,10 @@ export type MergedMods = {
  * - what else has a configuration attribute, with all that opens the blocks around it: by its name where the file has that name once
  *   there, else by its whole text (`match` arms of one pattern, two versions of one function);
  * - the names that are not under an attribute though the file has them under one too, and the other way round, so that no code moves
- *   under an attribute or out of one: none is there more often than the merge has it.
+ *   under an attribute or out of one: none is there more often than the merge has it;
+ * - each test function, by where it is, its name and its outer attributes, not its body.
+ * Where a declaration is counts only the configuration attributes around it, not the other inner attributes (`#![allow(...)]`) a side
+ * adds to the file or a module.
  * A file that does not lex or a bracket that does not match tells nothing, so nothing is as merged.
  */
 export function mergedMods(now: string, ours: string, theirs: string, fork: string): MergedMods {
@@ -352,6 +370,14 @@ export function mergedMods(now: string, ours: string, theirs: string, fork: stri
     const heads = new Map<number, Counts>(), texts = new Map<number, Counts>(), nameless = new Set<number>();
     /** The names at each place; the names with and without an attribute of their own; the items by name and the attributes they are under. */
     const named: Counts = new Map(), bare: Counts = new Map(), guarded = new Set<number>(), under = new Map<number, Counts>();
+    /** The test functions in file order: where each is, its key (place, name, outer attributes), and whether its body is empty. */
+    const tests: TestDecl[] = [];
+    /** The test function whose `fn` is at `i`, at `place` under the outer attributes `attrs`. */
+    const testAt = (i: number, name: string, place: number, attrs: number): TestDecl => {
+      let j = i + 2;
+      while (j < code.length && code[j]!.t !== "p:{" && code[j]!.t !== "p:;") j = OPEN.has(code[j]!.t) ? (closing(code, j) + 1 || code.length) : j + 1;
+      return { name, place, key: pair(place, pair(id(`fn ${name}`), attrs)), empty: code[j]?.t === "p:{" && code[j + 1]?.t === "p:}" };
+    };
     /** The last token of the attribute at `i`, or -1. */
     const attrEnd = (i: number): number => {
       const at = code[i + 1]?.t === "p:!" ? i + 2 : i + 1;
@@ -381,7 +407,9 @@ export function mergedMods(now: string, ours: string, theirs: string, fork: stri
      * name (null once ended), and whether that has an attribute.
      */
     const block = (open: string, around: number, ctx: number, items: boolean, macro: boolean) =>
-      ({ open, around, ctx, items, macro, seg: 0, all: 0, cfg: 0, first: 0, kind: null as "code" | "items" | null, name: 0 as number | null, guard: false });
+      ({ open, around, ctx, items, macro, seg: 0, all: 0, cfg: 0, first: 0, kind: null as "code" | "items" | null, name: 0 as number | null, guard: false, attrs: 0, test: false });
+    /** What a statement's end leaves of its outer attributes. */
+    const noAttrs = { attrs: 0, test: false };
     const open = [block("", 0, 0, true, false)];
     for (let i = 0; i <= code.length; i++) {
       const b = open[open.length - 1]!, up = open[open.length - 2], t = code[i]?.t ?? "", attr = attrEnd(i);
@@ -403,7 +431,7 @@ export function mergedMods(now: string, ours: string, theirs: string, fork: stri
           add(inner(texts, place), x.seg);
           if (!x.first) nameless.add(place);
         }
-        Object.assign(x, { all: pair(x.all, x.seg), seg: 0, cfg: 0, first: 0, kind: null, name: 0, guard: false });
+        Object.assign(x, { all: pair(x.all, x.seg), seg: 0, cfg: 0, first: 0, kind: null, name: 0, guard: false, ...noAttrs });
       };
       const mod = b.items && !b.macro && !b.seg ? modAt(i) : null;
       if (mod) {
@@ -416,11 +444,12 @@ export function mergedMods(now: string, ours: string, theirs: string, fork: stri
       } else if (attr >= 0) {
         const tokens = code.slice(i, attr + 1), a = chain(tokens), cfg = namesCfg(tokens);
         i = attr;
-        if (tokens[1]!.t !== "p:!") Object.assign(b, { seg: pair(b.seg, a), ...(cfg && { cfg: pair(b.cfg, a), name: 0, guard: true }) });
+        if (tokens[1]!.t !== "p:!") Object.assign(b, { seg: pair(b.seg, a), attrs: pair(b.attrs, a), test: b.test || marksTest(tokens), ...(cfg && { cfg: pair(b.cfg, a), name: 0, guard: true }) });
         else {
-          Object.assign(b, { around: pair(b.around, a), all: pair(b.all, a) });
+          // Only a configuration attribute decides what the code after it is: a lint one, which a side may add to the whole file, does not move it.
+          b.all = pair(b.all, a);
           if (!cfg) continue;
-          b.ctx = pair(b.ctx, a);
+          Object.assign(b, { around: pair(b.around, a), ctx: pair(b.ctx, a) });
           if (up) up.cfg = pair(up.cfg, a);
           else add(inner(heads, 0), a);
         }
@@ -435,24 +464,29 @@ export function mergedMods(now: string, ours: string, theirs: string, fork: stri
         if (!up || b.open !== PAIR[t]) { if (up || t) return null; break; }
         open.pop();
         up.seg = pair(up.seg, pair(id(t), b.all));
-        if (t === "p:}") Object.assign(up, { kind: null, name: 0, guard: false });
+        if (t === "p:}") Object.assign(up, { kind: null, name: 0, guard: false, ...noAttrs });
         // In a macro's body, and before what goes on with it (`else`, a match guard, the `in` of a loop, an operator), a block does not end the statement.
         if (t === "p:}" && !up.macro && /^(p:#$|i:(?!(else|as|if|in|where)$))/.test(code[i + 1]?.t ?? "")) endSeg(up);
       } else {
         b.seg = pair(b.seg, id(t));
+        if (t === "i:fn") {
+          const name = ident(code[i + 1]?.t);
+          if (b.test && name !== null) tests.push(testAt(i, name, b.around, b.attrs));
+          Object.assign(b, noAttrs);
+        }
         const next = t === "p:;" || t === "p:,";
         b.kind ??= /^i:(fn|struct|enum|union|const|static|type|macro_rules)$/.test(t) ? "code" : /^i:(impl|trait)$/.test(t) ? "items" : null;
         if (next || /^p:[=<>]$/.test(t) || (t === "p::" && code[i + 1]?.t !== "~:")) { if (b.name) endName(); }
         else if (b.name !== null && t !== "i:pub") b.name = pair(t === "i:fn" ? 0 : b.name, id(t));
-        if (next) Object.assign(b, { kind: null, name: 0, guard: false });
+        if (next) Object.assign(b, { kind: null, name: 0, guard: false, ...noAttrs });
         if (t === "p:;" && !b.macro) endSeg(b);
       }
     }
-    return { mods, cfgMods, modCfgs, heads, texts, nameless, named, bare, guarded, under };
+    return { mods, cfgMods, modCfgs, heads, texts, nameless, named, bare, guarded, under, tests };
   };
 
   const [n, o, t, f] = [now, ours, theirs, fork].map(read);
-  if (!n || !o || !t || !f) return { mod: () => false, cfg: () => false, misplaced: [] };
+  if (!n || !o || !t || !f) return { mod: () => false, test: () => false, cfg: () => false, misplaced: [], emptied: [] };
   type Side = typeof n;
   const all = [n, o, t, f];
   const merged = (of: (s: Side) => number): boolean => (of(n) === of(o) && (of(t) === of(o) || of(t) === of(f))) || (of(n) === of(t) && of(o) === of(f));
@@ -472,12 +506,56 @@ export function mergedMods(now: string, ours: string, theirs: string, fork: stri
     })
     && [...keysOf((s) => s.guarded)].every((name) => count(n.bare, name) <= most((s) => count(s.bare, name)))
     && ![...n.under.keys()].some((name) => strays((s) => s.under.get(name)));
+  /** The keys of the test functions at `place` of a side, in file order. */
+  const order = (s: Side, place: number): number[] => s.tests.filter((d) => d.place === place).map((d) => d.key);
+  const times = (keys: number[], key: number): number => keys.filter((k) => k === key).length;
+  /**
+   * Whether the test `key`, which one side added and the resolution lacks, is that side's replacement of a test of the merge base that
+   * both sides took out: in the gap between the same two neighbours that the merge base and both sides have once, the merge base had a
+   * test neither side kept, and the other side has new tests there, all of which the resolution has. Those took its place.
+   */
+  const replaced = (key: number, place: number): boolean => {
+    const [at, so, st, sn] = [f, o, t, n].map((s) => order(s, place)) as [number[], number[], number[], number[]];
+    const shared = new Set([...new Set(at)].filter((k) => times(at, k) === 1 && times(so, k) === 1 && times(st, k) === 1));
+    /** What `keys` has between the neighbours `prev` and `next` (null: the start or the end); null when they are not in that order there. */
+    const between = (keys: number[], prev: number | null, next: number | null): number[] | null => {
+      const from = prev === null ? -1 : keys.indexOf(prev), to = next === null ? keys.length : keys.indexOf(next);
+      return from < to ? keys.slice(from + 1, to) : null;
+    };
+    for (const [side, other] of [[so, st], [st, so]] as const) {
+      const i = side.indexOf(key);
+      if (times(side, key) !== 1 || times(other, key)) continue;
+      const prev = side.slice(0, i).findLast((k) => shared.has(k)) ?? null, next = side.slice(i + 1).find((k) => shared.has(k)) ?? null;
+      const gone = between(at, prev, next)?.filter((k) => !so.includes(k) && !st.includes(k)) ?? [];
+      const instead = between(other, prev, next)?.filter((k) => !at.includes(k)) ?? [];
+      if (gone.length && instead.length && instead.every((k) => sn.includes(k))) return true;
+    }
+    return false;
+  };
+  const test = (name: string): boolean | null => {
+    const named = (s: Side) => s.tests.filter((d) => d.name === name);
+    if (!all.some((s) => named(s).length)) return null;
+    // Two tests of one name at one place (under other `cfg`s) have other keys; one that swaps its attributes with the other's is no
+    // loss here, and kept's comparison of their whole texts tells it.
+    return [...new Set(all.flatMap((s) => named(s).map((d) => d.place)))].every((place) => {
+      const at = (s: Side) => named(s).filter((d) => d.place === place);
+      return [...new Set(all.flatMap((s) => at(s).map((d) => d.key)))].every((key) => merged((s) => at(s).filter((d) => d.key === key).length) || replaced(key, place));
+    });
+  };
   return {
     mod: (name) => (all.some((s) => s.mods.has(name)) ? mergedAt((s) => s.mods.get(name)) : null),
+    test,
     misplaced: [...n.modCfgs.keys()].filter((name) => strays((s) => s.modCfgs.get(name))),
-    cfg: (name) => kept && (name === null || (n.modCfgs.get(name)?.size ?? 0) <= 1),
+    cfg: (target) => kept && (!target?.startsWith("mod ") || (n.modCfgs.get(target.slice(4))?.size ?? 0) <= 1),
+    emptied: [...new Set(n.tests.filter((d) => d.empty).filter((d) => {
+      const there = [o, t].flatMap((s) => s.tests.filter((e) => e.key === d.key));
+      return there.some((e) => !e.empty) && !there.some((e) => e.empty);
+    }).map((d) => d.name))],
   };
 }
+
+/** A test function as mergedMods reads it (`place` and `key` are ids over the four files). */
+type TestDecl = { name: string; place: number; key: number; empty: boolean };
 
 /** What a whole Rust file holds of tests, read as rustAttrChange reads a hunk side. */
 export type RustTests = {

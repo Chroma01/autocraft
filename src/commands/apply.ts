@@ -231,8 +231,8 @@ const withLine = (given: string | null, line: string): string => (given?.trim() 
  */
 function againTrigger(trigger: TaskTrigger): TaskTrigger {
   const { said: _said, replyTo: _replyTo, questionId: _q, asked: _asked, chose: _chose, afterUpdate: _after, routeAs: _route, answers: _answers, ...kept } = trigger;
-  // A resolution for a car is judged by its own faults, also when the task that asked was from before that rule.
-  return kept.batchResolve && kept.base !== undefined ? { ...kept, ownFaults: true } : kept;
+  // A resolution for a car is judged by its own faults and its tests by the file it leaves, also when the task that asked was from before those rules.
+  return kept.batchResolve && kept.base !== undefined ? { ...kept, ownFaults: true, testsByFile: true } : kept;
 }
 
 const refText = (row: ItemRow): string => `${row.item.repo}#${row.item.number}`;

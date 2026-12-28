@@ -1736,7 +1736,7 @@ function ownSideConflict(f: PrFacts, onto: string | null): Next {
   if (workTries(t) >= WORK_TRIES_MAX && (t?.own ?? 0) < workTries(t)) return ownSideConflictRoute(f);
   const why = onto ? `${f.landing.resolution ? "The conflict's resolution" : "The branch"} does not merge onto ${short(onto)} in the merge train: it is resolved onto it`
     : "The branch conflicts with the default branch and cannot take its merge from AutoCraft: the conflict is resolved for a merge car";
-  return start(f, "conflict", null, { batchResolve: true, ...(onto ? { base: onto, ownFaults: true } : {}) }, why);
+  return start(f, "conflict", null, { batchResolve: true, ...(onto ? { base: onto, ownFaults: true, testsByFile: true } : {}) }, why);
 }
 
 /**
