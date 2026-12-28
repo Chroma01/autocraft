@@ -54,7 +54,7 @@ import { exec, fixupDir, Git } from "../github/git.ts";
 import { eitherSourceSetting } from "../worker/tarball.ts";
 import { loadTrackedRepos, ownPushLanded, readConfig, repoGates, REPO_SETTINGS, settingKey, SETTINGS } from "../data/control/index.ts";
 import {
-  GATE_REFUSALS_MAX, GATE_STEPS, GATE_STAGE_PREFIX, GIVEN_BACK, HARNESS_KINDS, HeadMovedError, implementedParts, isIssueReview, NO_ROOM, REPORT_LOST, LOGIN_CUTS_MAX, OUTCOMES, deniedPush, SESSION_LIMIT_DEFAULTS, STOPS_CONTINUED_MAX,
+  GATE_REFUSALS_MAX, GATE_REFUSED_PREFIX, GATE_STEPS, GATE_STAGE_PREFIX, GIVEN_BACK, HARNESS_KINDS, HeadMovedError, implementedParts, isIssueReview, NO_ROOM, REPORT_LOST, LOGIN_CUTS_MAX, OUTCOMES, deniedPush, SESSION_LIMIT_DEFAULTS, STOPS_CONTINUED_MAX,
   type CannotBlock, type OutcomeEnd, type GateInfra, type GateInput, type GateProblem, type GateRecord, type GateResult, type ItemSession, type InfraEnd, type ItemStanding, type KindModule, type PassContext, type PassPlan, type PassRecord, type RunEnd, type SessionForm, type SessionInput, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd, type StoppedEnd, type TurnCut, type TurnStopLimit,
   type OutsideFinding, type OutsideRef, type SessionReport, type Task, type TaskRun, type TaskState, type TextProblem, type LintFix, type TurnState,
 } from "./contract.ts";
@@ -1695,7 +1695,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
       const outside = await outsideRefusal(task, c.input, g.problems, (id) => (c.deps.inputs?.reviewedDiff ?? inputDeps.reviewedDiff)(db, id));
       if (outside) return outside;
       const prot = g.problems.find((p) => p.code === "protected-path");
-      return keepOutside(failed(`the gate refused the change ${refusals + 1} times: ${why}`, prot ? { rule: "protected-file", detail: prot.path ?? prot.detail } : undefined), end);
+      return keepOutside(failed(`${GATE_REFUSED_PREFIX}${refusals + 1} times: ${why}`, prot ? { rule: "protected-file", detail: prot.path ?? prot.detail } : undefined), end);
     }
     refusals++;
     followUp(refusalMessage(g.problems), refusalMessage(g.problems, { fresh: true }));

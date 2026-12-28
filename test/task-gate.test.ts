@@ -345,29 +345,73 @@ test("a conflict resolution may give a test module the cfg line one side has it 
   await refused(swapped, shared("b_tests", "a_tests"), "mod a_tests", "ci-fix");
 });
 
-test("a resolution's test modules are judged by the file it leaves: under cfg(test) as on their own side, each once, and none lost", async () => {
+test("a resolution's test modules and test functions are judged by the file it leaves: per declaration, under cfg(test) as on their own side, each once, and none lost", async () => {
   const MAIN = "d".repeat(40), FORK = "e".repeat(40), dir = mkdtempSync(join(SCRATCH, "merge-"));
   const at = (name: string) => join(dir, name);
   const git = (...args: string[]) => spawnSync("git", args, { cwd: dir, encoding: "utf8" }).stdout;
+  /**
+   * `big`: another Rust file of the change, which the clone cannot give on any side (over its size limit); `hidden`: src/lib.rs on the
+   * default branch, which the clone cannot give; `kind`: the task's kind; `chose`: the words of the option a person's yes chose.
+   */
+  type Row = { big?: true; hidden?: true; kind?: TaskKind; chose?: string; moved?: { ours: string; result: string } };
+  const BIG = "src/generated.rs", MOVED = "src/moved.rs";
   /** What the gate says of a resolution whose session starts at the file git leaves, markers and all. */
-  const refusals = async (fork: string, ours: string, theirs: string, result: string) => {
+  const refusals = async (fork: string, ours: string, theirs: string, result: string, o: Row = {}) => {
     const sides: Record<string, string> = { fork, ours, theirs, result };
     for (const [name, text] of Object.entries(sides)) writeFileSync(at(name), text);
     writeFileSync(at("seed"), git("merge-file", "-p", "ours", "fork", "theirs"));
     const patch = git("diff", "--no-index", "--no-color", "seed", "result").split("\n").slice(4).join("\n");
     const shas: Record<string, string> = { [BASE]: ours, [MAIN]: theirs, [FORK]: fork, [PUSHED]: result };
+    // A file the clone has but cannot give is there for `cat-file -e`.
+    const there = (spec: string | undefined) => !!spec && (spec.endsWith(`:${BIG}`) || (spec === `${MAIN}:src/lib.rs`));
+    // A file only the pull request has, and the resolution has or lacks: absent on the default branch and at the merge base.
+    const movedTo: Record<string, string> = o.moved ? { [BASE]: o.moved.ours, [PUSHED]: o.moved.result } : {};
     const reader: TreeReader = {
-      git: async (args) => (args[0] === "merge-base" ? { code: 0, stdout: `${FORK}\n` } : { code: args[0] === "cat-file" ? 1 : 0, stdout: "Cargo.toml\nsrc/lib.rs" }),
-      file: async (sha, path) => (path === "src/lib.rs" ? { ok: true, content: shas[sha]! } : path === "Cargo.toml" ? { ok: true, content: MANIFEST } : { ok: false }),
+      git: async (args) => (args[0] === "merge-base" ? { code: 0, stdout: `${FORK}\n` } : args[0] === "cat-file" ? { code: there(args[2]) ? 0 : 1, stdout: "" } : { code: 0, stdout: "Cargo.toml\nsrc/lib.rs" }),
+      file: async (sha, path) => (path === "src/lib.rs" && !(o.hidden && sha === MAIN) ? { ok: true, content: shas[sha]! } : path === MOVED && movedTo[sha] !== undefined ? { ok: true, content: movedTo[sha]! } : path === "Cargo.toml" ? { ok: true, content: MANIFEST } : { ok: false }),
     };
-    const i: GateInput = { ...input(taskOf("conflict"), [{ path: "src/lib.rs", status: "modified", patch }]), parents: [MAIN] };
+    // The hunks of that file change a line that names no test.
+    const diff: GateInput["diff"] = [{ path: "src/lib.rs", status: "modified", patch }, ...(o.big ? [{ path: BIG, status: "modified" as const, patch: "@@ -1 +1 @@\n-pub const N: u8 = 1;\n+pub const N: u8 = 2;" }] : []),
+      ...(o.moved ? [{ path: MOVED, status: "modified" as const, patch: "@@ -1 +1 @@\n-pub mod page;\n+pub mod page;" }] : [])];
+    const i: GateInput = { ...input({ ...taskOf(o.kind ?? "conflict"), trigger: o.chose ? { chose: o.chose } : {} }, diff), parents: [MAIN] };
     return mechanical(i, await changeContext(reader, i)).map((p) => p.detail);
   };
   const file = (...parts: string[]) => ["pub mod page;", ...parts, "pub fn last() {}", ""].join("\n");
+  /** The same file under an inner lint attribute that one side adds to it. */
+  const linted = (...parts: string[]) => `#![allow(clippy::module_inception)]\n${file(...parts)}`;
   const under = (name: string) => `#[cfg(test)]\n#[path = "${name}.rs"]\nmod ${name};`, [a, b, c] = [under("a_tests"), under("b_tests"), under("c_tests")];
   const inline = (...tests: string[]) => `#[cfg(test)]\nmod tests {\n    use super::*;\n${tests.map((name) => `    #[test]\n    fn ${name}() {}\n`).join("")}}`;
   const helper = (body: string) => `#[cfg(test)]\nfn helper() -> u8 { ${body} }`;
-  const cases: [what: string, passes: boolean, fork: string, ours: string, theirs: string, result: string][] = [
+  const m = (name: string) => `#[cfg(test)]\nmod ${name};`;
+  /** A test module of test functions; `t` one of them, with its body. */
+  const tests = (...fns: string[]) => file(`#[cfg(test)]\nmod tests {\n    use super::*;\n${fns.join("")}}`);
+  const t = (name: string, body = "assert!(true);") => `    #[test]\n    fn ${name}() {\n        ${body}\n    }\n`;
+  /** A file of one test at its top, as an integration test is. */
+  const top = (body: string) => `#[test]\nfn a() {\n    ${body}\n}\n`;
+  // Both sides add a test of one name, which git leaves in the conflict on both sides.
+  const twice = [tests(t("a")), tests(t("a"), t("x", "one();"), t("p")), tests(t("a"), t("q"), t("x", "one();")), tests(t("a"), t("q"), t("x", "one();"), t("p"))] as const;
+  // Each side replaces test `t` of the merge base by one of its own.
+  const replaced = (keep: "ours" | "theirs") => {
+    const [ours, theirs] = [tests(t("a"), t("x", "mine();"), t("z")), tests(t("a"), t("y", "theirs();"), t("z"))];
+    return [tests(t("a"), t("t", "old();"), t("z")), ours, theirs, keep === "ours" ? ours : theirs] as const;
+  };
+  // Each side replaces `t`, and the side named also adds `x2` there; the resolution keeps only the other side's replacement.
+  const replacedAndAdded = (adds: "ours" | "theirs") => {
+    const fork = tests(t("a"), t("t", "old();"), t("z"));
+    const [ours, theirs] = [tests(t("a"), t("x", "mine();"), t("z")), tests(t("a"), t("y", "theirs();"), t("z"))];
+    return adds === "ours"
+      ? [fork, tests(t("a"), t("x", "mine();"), t("x2", "more();"), t("z")), theirs, theirs] as const
+      : [fork, ours, tests(t("a"), t("y", "theirs();"), t("y2", "more();"), t("z")), ours] as const;
+  };
+  // The pull request adds `x` and `w` where the default branch adds `y`; the resolution keeps `y` alone.
+  const dropped = (...ours: string[]) => [tests(t("a")), tests(t("a"), ...ours), tests(t("a"), t("y", "two();")), tests(t("a"), t("y", "two();"))] as const;
+  // The resolution keeps the pull request's `x` and drops the default branch's `y` (its attribute keeps the dropped one in the hunk).
+  const keptX = [tests(t("a")), tests(t("a"), t("x", "one();")), tests(t("a"), t("y", "two();").replace("    #[test]", "    #[should_panic]\n    #[test]")), tests(t("a"), t("x", "one();"))] as const;
+  // The pull request takes test module `tests` out of src/lib.rs into src/moved.rs while the default branch changes `t` in it; the
+  // resolution drops it from src/lib.rs, and keeps it in src/moved.rs or not. The hunks of src/moved.rs name no test.
+  const moved = (keep: boolean, o: Row = {}) => [tests(t("a"), t("t", "old();")), tests(t("a")), tests(t("a"), t("t", "new();")), tests(t("a")), { ...o, moved: { ours: tests(t("t", "old();")), result: keep ? tests(t("t", "old();")) : file() } }] as const;
+  const option = "Keep the default branch's test `y` and drop the pull request's test `x`, which it replaces.";
+  const cases: [what: string, passes: boolean, fork: string, ours: string, theirs: string, result: string, o?: Row][] = [
     ["one attribute line shared by two new modules", true, file(), file("#[cfg(test)]\nmod a_tests;"), file("#[cfg(test)]\nmod b_tests;"), file("#[cfg(test)]\nmod a_tests;\n#[cfg(test)]\nmod b_tests;")],
     ["a module both sides add, which the marked file has twice", true, file(c), file(a, b, c), file(b, c), file(a, b, c)],
     ["an inline module both sides add tests to, below new modules", true, file(inline("old")), file(a, helper("1"), inline("old", "one")), file(b, inline("old", "two")), file(a, b, helper("1"), inline("old", "one", "two"))],
@@ -376,11 +420,90 @@ test("a resolution's test modules are judged by the file it leaves: under cfg(te
     ["a module lost", false, file(c), file(a, c), file(b, c), file(b, c)],
     ["product code under cfg(test)", false, file("mod render;"), file(a, "mod render;"), file(b, "mod render;"), file(a, b, "#[cfg(test)]\nmod render;")],
     ["product code moved into a module only tests compile", false, file("pub fn product() {}", inline("old")), file(a, "pub fn product() {}", inline("old")), file(b, "pub fn product() {}", inline("old")), file(b, a, inline("old").replace("use super::*;", "pub fn product() {}"))],
+    // 1. Both sides add a test module at one place: the cfg line git leaves once outside the conflict is given to both.
+    ["case 1, beside a file the clone cannot give", true, file(), file(m("entry_alerts_tests")), file(m("units_tests")), file(m("entry_alerts_tests"), m("units_tests")), { big: true }],
+    ["case 1, the pull request's module second, in a file the default branch puts under an inner lint attribute", true, file(), file(m("units_tests")), linted(m("entry_alerts_tests")), linted(m("entry_alerts_tests"), m("units_tests"))],
+    // 2. Both sides declare one module or test, and the resolution keeps one.
+    ["case 2, a module in the conflict and in the list git merged, beside a file the clone cannot give", true, file(m("c_tests")), file(m("a_tests"), m("c_tests")), file(m("b_tests"), m("c_tests"), m("a_tests")), file(m("a_tests"), m("b_tests"), m("c_tests")), { big: true }],
+    ["case 2, a module twice in the conflict, in a file the pull request puts under an inner lint attribute", true, file(), linted(m("a_tests"), m("x_tests")), file(m("b_tests"), m("a_tests")), linted(m("a_tests"), m("b_tests"), m("x_tests"))],
+    ["case 2, a test function twice in the conflict", true, ...twice],
+    ["case 2, a test function twice in the conflict, beside a file the clone cannot give", true, ...twice, { big: true }],
+    // 3. rustfmt sorts the list: the pull request's module moves below the default branch's, and the attribute lines with it.
+    ["case 3, a sorted list", true, file(m("b_tests"), m("d_tests")), file(m("b_tests"), m("z_tests"), m("d_tests")), linted(m("b_tests"), m("c_tests"), m("d_tests")), linted(m("b_tests"), m("c_tests"), m("d_tests"), m("z_tests")), { big: true }],
+    // 4. Both sides replace one test: the version of either side takes the other's place.
+    ["case 4, the default branch's replacement kept", true, ...replaced("theirs")],
+    ["case 4, the pull request's replacement kept", true, ...replaced("ours")],
+    // 5. The option a person chose names the test the resolution drops.
+    ["case 5, the chosen option names the test", true, ...dropped(t("x", "one();")), { chose: option }],
+    ["case 5, a second test the chosen option does not name", false, ...dropped(t("x", "one();"), t("w", "three();")), { chose: option }],
+    ["case 5, the chosen option keeps `y`, and the resolution drops it and keeps `x`", false, ...keptX, { chose: option }],
+    ["case 5, the chosen option drops `x` and takes `y`, and the resolution drops `y`", false, ...keptX, { chose: "Drop the pull request's test `x` and take the default branch's test `y`." }],
+    ["case 5, the chosen option drops `x`, not `y`, and the resolution drops `y`", false, ...keptX, { chose: "Drop `x`, not `y`." }],
+    ["case 5, the chosen option drops `x` rather than `y`, and the resolution drops `y`", false, ...keptX, { chose: "Drop `x` rather than `y`." }],
+    ["case 5, the chosen option names the test in a clause about the test", true, ...dropped(t("x", "one();")), { chose: "Drop the test that the pull request adds, `x`, and use the default branch's `y`." }],
+    ["case 5, the option's words in a task that resolves no conflict", false, ...dropped(t("x", "one();")), { chose: option, kind: "ci-fix" }],
+    // What stays refused.
+    ["a test function one side adds, missing", false, ...dropped(t("x", "one();"))],
+    ["case 4, the pull request also adds a test beside its replacement, the default branch's replacement kept alone", false, ...replacedAndAdded("ours")],
+    ["case 4, the default branch also adds a test beside its replacement, the pull request's replacement kept alone", false, ...replacedAndAdded("theirs")],
+    ["case 4, three tests for the one the pull request took out, the default branch's replacement kept alone", false, tests(t("a"), t("t", "old();"), t("z")), tests(t("a"), t("x", "one();"), t("w", "two();"), t("v", "three();"), t("z")), tests(t("a"), t("y", "theirs();"), t("z")), tests(t("a"), t("y", "theirs();"), t("z"))],
+    ["case 4, a test both sides added taken for the replacement of the one the pull request lost", false, tests(t("a"), t("t", "old();")), tests(t("a"), t("c", "both();"), t("x", "one();")), tests(t("a"), t("c", "both();")), tests(t("a"), t("c", "both();"))],
+    ["case 4, a test the default branch kept under a new attribute, the pull request's replacement missing", false, tests(t("a"), t("t", "old();"), t("z")), tests(t("a"), t("x", "one();"), t("z")), tests(t("a"), t("t", "old();").replace("#[test]", "#[test]\n    #[should_panic]"), t("z")), tests(t("a"), t("t", "old();").replace("#[test]", "#[test]\n    #[should_panic]"), t("z"))],
+    ["case 4, a test the default branch kept under a new attribute beside a new test of its own, the pull request's replacement missing", false, tests(t("a"), t("t", "old();"), t("z")), tests(t("a"), t("x", "one();"), t("z")), tests(t("a"), t("t", "old();").replace("#[test]", "#[test]\n    #[should_panic]"), t("y", "two();"), t("z")), tests(t("a"), t("t", "old();").replace("#[test]", "#[test]\n    #[should_panic]"), t("y", "two();"), t("z"))],
+    ["a test the pull request replaced while the default branch kept it, its replacement missing", false, tests(t("a"), t("t", "old();"), t("z")), tests(t("a"), t("x", "new();"), t("z")), tests(t("a"), t("t", "changed();"), t("z")), tests(t("a"), t("t", "changed();"), t("z"))],
+    ["a test both sides change, emptied", false, tests(t("a", "one();")), tests(t("a", "two();")), tests(t("a", "three();")), tests(t("a", ""))],
+    ["a test both sides change, emptied, in a file of tests alone, whose hunk names no module", false, top("one();"), top("two();"), top("three();"), top("")],
+    ["a helper both sides change, emptied", true, top("one();").replace("#[test]\n", ""), top("two();").replace("#[test]\n", ""), top("three();").replace("#[test]\n", ""), top("").replace("#[test]\n", "")],
+    ["a placeholder the merge base has empty, which the default branch fills in, left empty", false, tests(t("a", "")), tests(t("a", "")), tests(t("a", "one();")), tests(t("a", ""))],
+    ["a test both sides add, empty on the pull request and with a body on the default branch, left empty", false, tests(t("a")), tests(t("a"), t("x", "")), tests(t("a"), t("x", "one();")), tests(t("a"), t("x", ""))],
+    ["a test both sides add, empty on one side, kept with the body", true, tests(t("a")), tests(t("a"), t("x", "")), tests(t("a"), t("x", "one();")), tests(t("a"), t("x", "one();"))],
+    ["a test the default branch empties, kept so", true, tests(t("a", "one();")), tests(t("a", "two();")), tests(t("a", "")), tests(t("a", ""))],
+    ["a test no longer marked as a test", false, tests(t("a")), tests(t("a"), t("x", "one();")), tests(t("a"), t("y", "two();")), tests(t("a"), "    fn x() {\n        one();\n    }\n", t("y", "two();"))],
+    ["a test ignored", false, tests(t("a")), tests(t("a"), t("x", "one();")), tests(t("a"), t("y", "two();")), tests(t("a"), t("x", "one();").replace("#[test]", "#[test]\n    #[ignore]"), t("y", "two();"))],
+    // The pull request moved its test module from src/lib.rs into src/moved.rs; the default branch changed test `t` there.
+    ["a test module the pull request moved to another changed file, kept there", true, ...moved(true)],
+    ["a test module the pull request moved to another changed file, dropped there by the resolution", false, ...moved(false)],
+    ["a test module the pull request moved to another changed file, dropped there, beside a file the clone cannot give", false, ...moved(false, { big: true })],
+    ["case 2, a test function twice, in a task that resolves no conflict", false, ...twice, { kind: "ci-fix" }],
+    ["case 2, a test function twice, in a file the clone cannot give on the default branch", false, ...twice, { hidden: true }],
+    ["case 2, a module twice in the conflict, in a task that resolves no conflict", false, file(), file(m("a_tests"), m("x_tests")), file(m("b_tests"), m("a_tests")), file(m("a_tests"), m("b_tests"), m("x_tests")), { kind: "ci-fix" }],
   ];
   for (const [what, passes, ...files] of cases) {
     const found = await refusals(...files);
     assert.equal(found.length === 0, passes, `${what}: ${JSON.stringify(found)}`);
   }
+});
+
+test("a yes to a conflict session's recommended option that drops a test it names: the gate takes the choice for that test, and the session runs again judged as the train's", async () => {
+  const MAIN = "d".repeat(40), FORK = "e".repeat(40), CAR = "f".repeat(40);
+  const asker: Task = { ...taskOf("conflict"), id: 40, state: "done", outcome: "needs-decision", trigger: { batchResolve: true, base: CAR } };
+  const question: Question = {
+    id: 9, item: asker.item, kind: "decision", text: "Both sides replace test t: which to keep?", options: [], cause: { kind: "decision", head: BASE, taskId: 40 }, taskId: 40, askedAt: AT, inbox: ["mira"], state: "open",
+    recommendation: [{ word: "answer", instructions: "Keep the default branch's test `y` and drop the pull request's test `x`, which it replaces." }],
+  };
+  const row = { item: asker.item, kind: "pr", state: "asking", goal: "merge", fullReview: false, started: MIRA, approved: MIRA, acceptedHead: BASE, seenHead: null, weight: 5, parts: [],
+    authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, ignored: [],
+    carry: null, afterReview: null, version: 1, updatedAt: AT } as unknown as ItemRow;
+  const a = applyCommands(row, [{ word: "yes" }], MIRA, { question, head: BASE, seenHead: null, live: { pushing: null, readOnly: [] }, asker });
+  const spec = [...a.tasks, ...a.row.requests][0]!;
+  assert.equal(spec.kind, "conflict");
+  assert.ok(spec.trigger.chose?.includes("`x`") && spec.trigger.ownFaults && spec.trigger.testsByFile, JSON.stringify(spec.trigger));
+  const lib = (...fns: string[]) => `#[cfg(test)]\nmod tests {\n${fns.map((n) => `    #[test]\n    fn ${n}() {\n        ${n}();\n    }\n`).join("")}}\n`;
+  const patch = "@@ -1,13 +1,7 @@\n #[cfg(test)]\n mod tests {\n     #[test]\n-<<<<<<< ours\n-    fn x() {\n-        x();\n-    }\n-    #[test]\n-    fn w() {\n-        w();\n-    }\n-=======\n     fn y() {\n         y();\n     }\n->>>>>>> theirs\n }";
+  const judged = async (ours: string) => {
+    const shas: Record<string, string> = { [BASE]: ours, [MAIN]: lib("y"), [FORK]: "", [PUSHED]: lib("y") };
+    const reader: TreeReader = {
+      git: async (args) => (args[0] === "merge-base" ? { code: 0, stdout: `${FORK}\n` } : { code: args[0] === "cat-file" ? 1 : 0, stdout: "Cargo.toml\nsrc/lib.rs" }),
+      file: async (sha, path) => (path === "src/lib.rs" ? { ok: true, content: shas[sha]! } : path === "Cargo.toml" ? { ok: true, content: MANIFEST } : { ok: false }),
+    };
+    const ran: Task = { ...taskOf("conflict", spec.instruction, spec.requestedBy), trigger: spec.trigger };
+    const i: GateInput = { ...input(ran, [{ path: "src/lib.rs", status: "modified", patch: ours.includes("fn w") ? patch : patch.replace(/-    #\[test\]\n-    fn w\(\) \{\n-        w\(\);\n-    \}\n/, "") }]), parents: [MAIN] };
+    return mechanical(i, await changeContext(reader, i)).filter((p) => p.code === "test-deleted").map((p) => p.detail);
+  };
+  assert.deepEqual(await judged(lib("x")), []);
+  // The option names `x` only: a second test it drops is still refused.
+  const both = await judged(lib("x", "w"));
+  assert.ok(both.some((d) => d.includes("`w`")) && !both.some((d) => d.includes("`x`")), JSON.stringify(both));
 });
 
 test("a cancelled task, a held item or a goal nobody set gets no push", async () => {
