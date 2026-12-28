@@ -362,6 +362,14 @@ test("a resolution's test modules and test functions are judged by the file it l
     const [ours, theirs] = [tests(t("a"), t("x", "mine();"), t("z")), tests(t("a"), t("y", "theirs();"), t("z"))];
     return [tests(t("a"), t("t", "old();"), t("z")), ours, theirs, keep === "ours" ? ours : theirs] as const;
   };
+  // Each side replaces `t`, and the side named also adds `x2` there; the resolution keeps only the other side's replacement.
+  const replacedAndAdded = (adds: "ours" | "theirs") => {
+    const fork = tests(t("a"), t("t", "old();"), t("z"));
+    const [ours, theirs] = [tests(t("a"), t("x", "mine();"), t("z")), tests(t("a"), t("y", "theirs();"), t("z"))];
+    return adds === "ours"
+      ? [fork, tests(t("a"), t("x", "mine();"), t("x2", "more();"), t("z")), theirs, theirs] as const
+      : [fork, ours, tests(t("a"), t("y", "theirs();"), t("y2", "more();"), t("z")), ours] as const;
+  };
   // The pull request adds `x` and `w` where the default branch adds `y`; the resolution keeps `y` alone.
   const dropped = (...ours: string[]) => [tests(t("a")), tests(t("a"), ...ours), tests(t("a"), t("y", "two();")), tests(t("a"), t("y", "two();"))] as const;
   const option = "Keep the default branch's test `y` and drop the pull request's test `x`, which it replaces.";
@@ -393,6 +401,8 @@ test("a resolution's test modules and test functions are judged by the file it l
     ["case 5, the option's words in a task that resolves no conflict", false, ...dropped(t("x", "one();")), { chose: option, kind: "ci-fix" }],
     // What stays refused.
     ["a test function one side adds, missing", false, ...dropped(t("x", "one();"))],
+    ["case 4, the pull request also adds a test beside its replacement, the default branch's replacement kept alone", false, ...replacedAndAdded("ours")],
+    ["case 4, the default branch also adds a test beside its replacement, the pull request's replacement kept alone", false, ...replacedAndAdded("theirs")],
     ["a test the pull request replaced while the default branch kept it, its replacement missing", false, tests(t("a"), t("t", "old();"), t("z")), tests(t("a"), t("x", "new();"), t("z")), tests(t("a"), t("t", "changed();"), t("z")), tests(t("a"), t("t", "changed();"), t("z"))],
     ["a test both sides change, emptied", false, tests(t("a", "one();")), tests(t("a", "two();")), tests(t("a", "three();")), tests(t("a", ""))],
     ["a test both sides change, emptied, in a file of tests alone, whose hunk names no module", false, top("one();"), top("two();"), top("three();"), top("")],

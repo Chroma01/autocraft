@@ -316,8 +316,9 @@ export type MergedMods = {
   mod: (name: string) => boolean | null;
   /**
    * Every test function of this name is as the merge of both sides has it, as `mod` judges modules, by where it is, its name and its
-   * attributes, not its body; or, of a test both sides replaced, the other side's replacement is there instead. Null: neither side
-   * nor the resolution has one.
+   * attributes, not its body; or, of a test both sides replaced, the other side's replacement is there instead. A side's tests missing
+   * at one replaced place are excused only as many as the merge base's tests both sides took out there, and as the other side's new
+   * tests there; when more are missing, none is. Null: neither side nor the resolution has one.
    */
   test: (name: string) => boolean | null;
   /** Everything a configuration attribute decides on is so, and a target module (`mod <name>`) has the same attributes wherever the file declares it. */
@@ -512,7 +513,9 @@ export function mergedMods(now: string, ours: string, theirs: string, fork: stri
   /**
    * Whether the test `key`, which one side added and the resolution lacks, is that side's replacement of a test of the merge base that
    * both sides took out: in the gap between the same two neighbours that the merge base and both sides have once, the merge base had a
-   * test neither side kept, and the other side has new tests there, all of which the resolution has. Those took its place.
+   * test neither side kept, and the other side has new tests there, all of which the resolution has. Those took its place. Each such
+   * test of the merge base excuses one missing test of a side, and so does each new test of the other side there: when the side has
+   * more new tests missing in that gap than either count, none of them is excused.
    */
   const replaced = (key: number, place: number): boolean => {
     const [at, so, st, sn] = [f, o, t, n].map((s) => order(s, place)) as [number[], number[], number[], number[]];
@@ -528,7 +531,9 @@ export function mergedMods(now: string, ours: string, theirs: string, fork: stri
       const prev = side.slice(0, i).findLast((k) => shared.has(k)) ?? null, next = side.slice(i + 1).find((k) => shared.has(k)) ?? null;
       const gone = between(at, prev, next)?.filter((k) => !so.includes(k) && !st.includes(k)) ?? [];
       const instead = between(other, prev, next)?.filter((k) => !at.includes(k)) ?? [];
-      if (gone.length && instead.length && instead.every((k) => sn.includes(k))) return true;
+      /** The side's new tests in that gap that the resolution lacks, `key` among them. */
+      const missing = between(side, prev, next)?.filter((k) => !at.includes(k) && !sn.includes(k)) ?? [];
+      if (gone.length && instead.length && instead.every((k) => sn.includes(k)) && missing.length <= Math.min(gone.length, instead.length)) return true;
     }
     return false;
   };
