@@ -62,7 +62,9 @@ const heldBy = <E extends ExpressionBuilder<DB, "merge_lanes">>(eb: E, holder: L
 const busyAsleep = (db: Db, at: string) => {
   const k = queryDb(db).k;
   return k.selectFrom((eb) => eb.selectFrom("item_state").select("repo").where("merge_head", "is not", null)
-    .union(eb.selectFrom("merge_batches").select("repo").where("state", "in", ACTIVE_BATCH)).as("b"))
+    .union(eb.selectFrom("merge_batches").select("repo").where("state", "in", ACTIVE_BATCH))
+    .union(eb.selectFrom("train_entries").select("repo").where("state", "=", "waiting"))
+    .union(eb.selectFrom("train_tips").select("repo").where("branch", "=", 1)).as("b"))
     .select("b.repo")
     .where("b.repo", "in", (eb) => eb.selectFrom("tracked_repos").select("name"))
     .where((eb) => eb.not(eb.exists(eb.selectFrom("merge_lanes as l").select(eb.lit(1).as("one")).whereRef("l.repo", "=", "b.repo")
@@ -204,6 +206,9 @@ export async function finishMergeLane(db: Db, o: { repo: string; holder: LaneHol
     const busy = eb.or([
       eb.exists(eb.selectFrom("item_state").select(eb.lit(1).as("one")).where("item_state.repo", "=", o.repo).where("item_state.merge_head", "is not", null)),
       eb.exists(eb.selectFrom("merge_batches").select(eb.lit(1).as("one")).where("merge_batches.repo", "=", o.repo).where("merge_batches.state", "in", ACTIVE_BATCH)),
+      // Of src/train: an entry whose PR left the queue, and the branch of a car that ended.
+      eb.exists(eb.selectFrom("train_entries").select(eb.lit(1).as("one")).where("train_entries.repo", "=", o.repo).where("train_entries.state", "=", "waiting")),
+      eb.exists(eb.selectFrom("train_tips").select(eb.lit(1).as("one")).where("train_tips.repo", "=", o.repo).where("train_tips.branch", "=", 1)),
     ]);
     // A queue row the pass did not read: queued (or queued again at another head) meanwhile.
     const queuedAfter = o.queued === undefined ? null : eb.exists(eb.selectFrom("item_state").select(eb.lit(1).as("one"))

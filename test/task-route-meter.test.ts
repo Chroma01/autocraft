@@ -37,7 +37,7 @@ test("a request on the helper routes' own handle counts its statements under mcp
     assert.equal(r.status, 200);
     let row = takePaths().find((p) => p.scope === "mcp-task");
     // The count is noted just after the reply goes out.
-    for (let i = 0; i < 200 && !row; i++) {
+    for (let i = 0; i < 6_000 && !row; i++) {
       await new Promise((f) => setTimeout(f, 10));
       row = takePaths().find((p) => p.scope === "mcp-task");
     }

@@ -371,9 +371,10 @@ both("a push check whose bound runner stays full until its queue limit, or is of
       const offlineId = await queuedCheck();
       while (!done && shift < PUSH_CHECK_QUEUE_WAIT_MS) {
         shift += 5_000;
-        await sleep(20);
+        // Past the rule's time the clock goes slower, so a slow machine's check looks before the queue limit.
+        await sleep(shift < GIVE_BACK_AFTER_MS ? 20 : 300);
       }
-      for (let i = 0; i < 500 && !done; i++) await sleep(10);
+      for (let i = 0; i < 6_000 && !done; i++) await sleep(10);
       assert.ok(shift >= GIVE_BACK_AFTER_MS, "not given back before the runner was offline for GIVE_BACK_AFTER_MS");
       assert.ok(shift < PUSH_CHECK_QUEUE_WAIT_MS, "given back before the queue limit");
       assert.ok(out instanceof InfraError && out.layer === "runner", `a runner infra error, not ${String(out)}`);

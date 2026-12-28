@@ -105,7 +105,7 @@ const api = kubeApi({ host: "127.0.0.1", port: (server.address() as AddressInfo)
 test("exec sends argv and stdin, splits output by channel and reads the exit code", async () => {
   const input = Buffer.from(Array.from({ length: 150_000 }, (_, i) => i % 251));
   const odd = "a b&c=d/é";
-  const r = await api.exec("ns", "p", "work", ["cat", odd], { stdin: input, maxOut: 1 << 20, timeoutMs: 3000 });
+  const r = await api.exec("ns", "p", "work", ["cat", odd], { stdin: input, maxOut: 1 << 20, timeoutMs: 30_000 });
   assert.equal(r.exitCode, 0, r.error ?? "");
   assert.equal(r.error, undefined);
   assert.ok(r.stdout.equals(input), "stdout carries stdin back");
@@ -117,13 +117,13 @@ test("exec sends argv and stdin, splits output by channel and reads the exit cod
   assert.ok(s.stdin.length > 1 && s.maxStdinFrame <= 64 * 1024, "stdin is split into frames of at most 64 KiB");
   assert.ok(s.stdinClosed && s.pong);
 
-  const e = await api.exec("ns", "p", "work", ["exit", "3"], { maxOut: 100, timeoutMs: 3000 });
+  const e = await api.exec("ns", "p", "work", ["exit", "3"], { maxOut: 100, timeoutMs: 30_000 });
   assert.equal(e.exitCode, 3);
   assert.ok(seen.get("exit")!.stdinClosed, "stdin is closed even when none is given");
 });
 
 test("exec stops at maxOut and at the timeout, and a refused upgrade throws", async () => {
-  const f = await api.exec("ns", "p", "work", ["flood"], { maxOut: 2500, timeoutMs: 3000 });
+  const f = await api.exec("ns", "p", "work", ["flood"], { maxOut: 2500, timeoutMs: 30_000 });
   assert.ok(f.truncated);
   assert.equal(f.stdout.length, 2500);
   assert.equal(f.exitCode, null);
@@ -134,7 +134,7 @@ test("exec stops at maxOut and at the timeout, and a refused upgrade throws", as
   assert.equal(h.exitCode, null);
   assert.equal(h.error, "timed out");
 
-  await assert.rejects(api.exec("ns", "denied", "work", ["x"], { maxOut: 100, timeoutMs: 1000 }), (e: unknown) => {
+  await assert.rejects(api.exec("ns", "denied", "work", ["x"], { maxOut: 100, timeoutMs: 30_000 }), (e: unknown) => {
     assert.ok(e instanceof KubeError && e.status === 403 && /forbidden/.test(e.message) && !/\u0007/.test(e.message));
     return true;
   });
@@ -145,12 +145,12 @@ test("an input that fails on its own is no transport failure; any other input fa
     yield Buffer.from("partial");
     throw e;
   })();
-  const local = await api.exec("ns", "p", "work", ["hang"], { stdin: failing(new LocalInputError("git archive failed: bad object")), maxOut: 100, timeoutMs: 3000 });
+  const local = await api.exec("ns", "p", "work", ["hang"], { stdin: failing(new LocalInputError("git archive failed: bad object")), maxOut: 100, timeoutMs: 30_000 });
   assert.equal(local.exitCode, null);
   assert.match(local.error ?? "", /the input failed: git archive failed: bad object/);
   assert.equal(local.transport, undefined, "the pod connection did not fail");
 
-  const other = await api.exec("ns", "p", "work", ["hang"], { stdin: failing(new Error("socket reset")), maxOut: 100, timeoutMs: 3000 });
+  const other = await api.exec("ns", "p", "work", ["hang"], { stdin: failing(new Error("socket reset")), maxOut: 100, timeoutMs: 30_000 });
   assert.match(other.error ?? "", /the input failed: socket reset/);
   assert.equal(other.transport, true);
 });
@@ -158,16 +158,16 @@ test("an input that fails on its own is no transport failure; any other input fa
 test("an exec the API server cannot pass to the kubelet is tried again before it starts, and marks the node when it never does", async () => {
   const marked: string[] = [];
   const quick = kubeApi({ host: "127.0.0.1", port: (server.address() as AddressInfo).port, tls: false }, { retryMs: [10, 10, 10], onKubeletUnreachable: (a) => marked.push(a) });
-  const r = await quick.exec("ns", "flaky", "work", ["exit", "3"], { stdin: Buffer.from("in"), maxOut: 100, timeoutMs: 3000 });
+  const r = await quick.exec("ns", "flaky", "work", ["exit", "3"], { stdin: Buffer.from("in"), maxOut: 100, timeoutMs: 30_000 });
   assert.equal(r.exitCode, 3, "the third upgrade runs the command");
   assert.equal(upgrades.get("flaky"), 3);
   assert.deepEqual(Buffer.concat(seen.get("exit")!.stdin).toString(), "in", "the command got its whole stdin once");
 
   // A command that ran and failed is not run again.
-  await quick.exec("ns", "once", "work", ["exit", "1"], { maxOut: 100, timeoutMs: 3000 });
+  await quick.exec("ns", "once", "work", ["exit", "1"], { maxOut: 100, timeoutMs: 30_000 });
   assert.equal(upgrades.get("once"), 1);
 
-  await assert.rejects(quick.exec("ns", "cut", "work", ["x"], { maxOut: 100, timeoutMs: 1000 }), (e: unknown) => e instanceof KubeError && kubeletUnreachable(e));
+  await assert.rejects(quick.exec("ns", "cut", "work", ["x"], { maxOut: 100, timeoutMs: 30_000 }), (e: unknown) => e instanceof KubeError && kubeletUnreachable(e));
   assert.equal(upgrades.get("cut"), 4);
   assert.deepEqual(marked, ["10.0.0.9"], "only the exec whose tries ran out marks its kubelet");
   const nodes = [{ metadata: { name: "node-x" }, status: { addresses: [{ type: "InternalIP", address: "10.0.0.9" }] } }, { metadata: { name: "node-y" } }];

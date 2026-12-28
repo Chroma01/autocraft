@@ -3,20 +3,19 @@
 // questions, history lines and effects must end the same. On SQLite only: on Postgres the simulator does not repeat its own runs
 // (a task step in flight waits on socket answers and wake-up notifications, which settle() does not wait for), so two runs of one
 // history differ there whatever the reducer does. test/round-guard.test.ts covers the round's guarded write on Postgres.
-// ROUND_EQUAL_SEEDS (a count, or `a-b`) changes the run.
+// The histories run in child processes (test/sim/round-equal.ts), a few seeds each, as many at once as the suite's CPUs
+// (AUTOCRAFT_TEST_CPUS, set by scripts/test.ts), or the CPUs less two: one after another they take longer than a test file may
+// (scripts/test.ts --file-timeout) on a busy CI machine. ROUND_EQUAL_SEEDS (a count, or `a-b`) changes the run.
 import assert from "node:assert/strict";
-import { isDeepStrictEqual } from "node:util";
-import { after, before, test } from "node:test";
-import type { Db } from "./helpers/raw-db.ts";
-import { useRounds } from "../src/item/batch.ts";
-import { testDatabase } from "./test-db.ts";
-import { coreSimDeps } from "./core-sim.ts";
-import { randomHistory } from "./sim/generate.ts";
-import { useSettleTurns } from "./sim/clock.ts";
-import { realSteps, runScenario } from "./sim/run.ts";
-import { simWorld } from "./sim/world.ts";
+import { spawn } from "node:child_process";
+import { availableParallelism } from "node:os";
+import { fileURLToPath } from "node:url";
+import { test } from "node:test";
+import type { RoundsResult } from "./sim/round-equal.ts";
 
-const START = "2026-12-01T08:00:00.000Z";
+const SCRIPT = fileURLToPath(new URL("./sim/round-equal.ts", import.meta.url));
+const CHUNK = 2;
+const CPUS = Math.max(1, Math.min(availableParallelism() - 2, Number(process.env.AUTOCRAFT_TEST_CPUS) || Infinity));
 
 function seedList(): number[] {
   const spec = process.env.ROUND_EQUAL_SEEDS ?? "20";
@@ -25,66 +24,34 @@ function seedList(): number[] {
   return Array.from({ length: hi - lo + 1 }, (_, i) => lo + i);
 }
 
-/**
- * Columns left out: those set from the wall clock as well as the simulator's (src/effects/outbox.ts runOutbox `clock`), and the item
- * row's count of its writes, as a round writes the row once for several events of a merge pass.
- */
-const LEFT_OUT: Record<string, readonly string[]> = { effects: ["next_at", "leased_until"], item_state: ["version"] };
-
-/** The tables the reducer writes, each row without its id, in a stable order. */
-const TABLES: Record<string, string> = {
-  item_state: "SELECT * FROM item_state ORDER BY repo, number",
-  tasks: "SELECT * FROM tasks ORDER BY repo, number, created_at, kind, scope, id",
-  questions: "SELECT * FROM questions ORDER BY repo, number, asked_at, id",
-  item_events: "SELECT * FROM item_events ORDER BY repo, number, id",
-  effects: "SELECT * FROM effects ORDER BY repo, number, effect_key, id",
-};
-
-async function dump(db: Db): Promise<Record<string, unknown[]>> {
-  const out: Record<string, unknown[]> = {};
-  for (const [name, text] of Object.entries(TABLES)) {
-    const rows = (await db.prepare(text).all()) as Record<string, unknown>[];
-    out[name] = rows.map(({ id: _id, ...rest }) => Object.fromEntries(Object.entries(rest).filter(([k]) => !LEFT_OUT[name]?.includes(k)).map(([k, v]) => [k, typeof v === "bigint" ? Number(v) : v])));
-  }
-  return out;
+function runChunk(seeds: number[]): Promise<RoundsResult[]> {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, ["--no-warnings", SCRIPT, ...seeds.map(String)], { stdio: ["ignore", "pipe", "pipe"] });
+    let out = "", err = "";
+    child.stdout.on("data", (d: Buffer) => { out += d; });
+    child.stderr.on("data", (d: Buffer) => { err = (err + d).slice(-4000); });
+    child.on("close", (code) => {
+      const got = out.split("\n").filter((l) => l.startsWith("ROUNDS ")).map((l) => JSON.parse(l.slice(7)) as RoundsResult);
+      // A child that died part-way reports its missing seeds as failed runs.
+      for (const seed of seeds) {
+        if (got.some((r) => r.seed === seed)) continue;
+        got.push({ seed, found: [`seed ${seed}: the history process exited ${code}: ${err.trim().slice(-800)}`] });
+      }
+      resolve(got);
+    });
+  });
 }
-
-async function run(seed: number, rounds: boolean): Promise<Record<string, unknown[]>> {
-  const forkWorkflows = seed % 2 === 0;
-  const h = randomHistory(seed, forkWorkflows && seed % 4 === 0 ? { fork: true, conflicting: true, approved: true } : {});
-  const t = await testDatabase("", "sqlite");
-  const origError = console.error;
-  console.error = () => undefined;
-  useRounds(rounds);
-  try {
-    const db = await t.open({ app: true });
-    const world = simWorld(db, START);
-    await coreSimDeps(world, { realMerge: true, forkWorkflows });
-    await runScenario(world, h.scenario, realSteps);
-    return await dump(db as unknown as Db);
-  } finally {
-    useRounds(true);
-    console.error = origError;
-    await t.close();
-  }
-}
-
-before(() => { useSettleTurns(300); });
-after(() => { useRounds(true); useSettleTurns(null); });
 
 test("rounds end every random history as each item's own step does", { timeout: 30 * 60_000 }, async () => {
-  const found: string[] = [];
-  for (const seed of seedList()) {
-    const own = await run(seed, false);
-    const rounds = await run(seed, process.env.ROUND_EQUAL_CONTROL !== "1");
-    for (const name of Object.keys(TABLES)) {
-      const a = own[name]!, b = rounds[name]!;
-      if (isDeepStrictEqual(a, b)) continue;
-      const i = a.findIndex((r, j) => !isDeepStrictEqual(r, b[j]));
-      const x = (a[i] ?? {}) as Record<string, unknown>, y = (b[i] ?? {}) as Record<string, unknown>;
-      const keys = [...new Set([...Object.keys(x), ...Object.keys(y)])].filter((k) => !isDeepStrictEqual(x[k], y[k]));
-      found.push(`seed ${seed} ${name} (${a.length} rows own, ${b.length} in rounds), first at ${i}: ${keys.map((k) => `${k}: ${JSON.stringify(x[k])?.slice(0, 200)} vs ${JSON.stringify(y[k])?.slice(0, 200)}`).join("; ")}`);
-    }
-  }
+  const seeds = seedList();
+  const chunks: number[][] = [];
+  for (let i = 0; i < seeds.length; i += CHUNK) chunks.push(seeds.slice(i, i + CHUNK));
+  const results: RoundsResult[] = [];
+  await Promise.all(Array.from({ length: Math.min(CPUS, chunks.length) }, async () => {
+    for (let c = chunks.shift(); c; c = chunks.shift()) results.push(...(await runChunk(c)));
+  }));
+  results.sort((a, b) => a.seed - b.seed);
+  assert.equal(results.length, seeds.length);
+  const found = results.flatMap((r) => r.found);
   assert.deepEqual(found.slice(0, 10), [], `${found.length} tables differ`);
 });

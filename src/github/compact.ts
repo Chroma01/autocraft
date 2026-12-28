@@ -175,8 +175,8 @@ export const groupExecUntil = (stop?: AbortSignal): Exec => (cmd, args, opts = {
     }, 10_000);
   }, opts.timeoutMs ?? EXEC_TIMEOUT_MS);
   const done = (): void => { clearTimeout(limit); clearTimeout(hard); process.off("exit", onExit); stop?.removeEventListener("abort", onExit); };
-  p.stdout.on("data", (d) => (stdout += d));
-  p.stderr.on("data", (d) => (stderr += d));
+  p.stdout.setEncoding("utf8").on("data", (d) => (stdout += d));
+  p.stderr.setEncoding("utf8").on("data", (d) => (stderr += d));
   p.on("error", (e) => { done(); reject(e); });
   p.on("close", (code, signal) => {
     done();

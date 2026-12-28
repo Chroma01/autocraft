@@ -20,6 +20,15 @@ const PANIC = /panicked at (?:'.*?', |".*?", )?((?:[A-Za-z]:)?[^\s:'"]+\.rs):(\d
 const THREAD = /thread '([^'\n]*)'(?: \(\d+\))? panicked at /;
 const TEST_NAME = /^[A-Za-z_]\w*(::[A-Za-z_]\w*)*$/;
 const ERROR = /^\s*error(\[E\d+\])?:/;
+// nextest's line for a test, or for one try of it: status, time, counter (`(───)`: another try follows), test binary, name. It has many
+// statuses (`SIGTERM`, `FAIL + LEAK`, `TRY 2 ABRT`), so only the passing ones are listed. `LEAK`: it passed and left a process behind.
+const NEXTEST_RESULT = /^\s*([A-Z][A-Z0-9+\/ -]{0,30}?)\s+\[\s*[\d.]+m?s\]\s+(?:(\([^)]*\))\s+)?\S+\s+(\S+)\s*$/;
+const NEXTEST_PASS = /^(?:(?:TRY \d+ )?(?:PASS|LEAK)|FLAKY \d+\/\d+)$/;
+const LIBTEST = /^\s*test (\S+)(?: - should panic)? \.\.\. (ok|FAILED)\b/;
+/** The line before the output of each test binary (cargo), or of each test (nextest without capture). */
+const BINARY = /^\s*(?:(?:Running|Doc-tests)\s+\S|(?:TRY \d+ )?START\s+(?:\([^)]*\)\s+)?\S+\s+\S+\s*$)/;
+/** The line between the located lines kept and the tail, in a log that task/ci-logs.ts cut. */
+export const CUT_NOTE = "[... log cut: the lines above name where it failed; the end of the step follows ...]";
 /**
  * A runner's checkout prefix (`/home/runner/work/<repo>/<repo>/`, `D:\a\<repo>\<repo>\`), cut so the path is the repo's.
  * Only an absolute path has one: a relative path such as `crates/work/x/y/lib.rs` is already the repo's.
@@ -35,6 +44,34 @@ export function repoPath(raw: string): string | null {
   return p;
 }
 
+/** The test in a nextest result line, whether it passed, and whether the line counts the test (`(3/120)`), as only its last try does. */
+function nextestResult(line: string): { test: string; passed: boolean; counted: boolean } | null {
+  const [, status, counter, test] = NEXTEST_RESULT.exec(line) ?? [];
+  return status && test ? { test, passed: NEXTEST_PASS.test(status), counted: /^\(\s*\d+\/\s*\d+\)$/.test(counter ?? "") } : null;
+}
+
+/**
+ * Whether the panic of `test` on line `at` is of a test that passed: one that panics on purpose does, and its output names the panic. Two
+ * test binaries can each have a test of one name, so the result must stand in the part of the log the panic is in (the output under one
+ * nextest result, or of one test binary), and nothing in the log may say that a test of this name did not pass.
+ */
+function passes(lines: Iterable<string>): (at: number, test: string) => boolean {
+  const passed = new Set<string>(), failed = new Set<string>();
+  const partOf: number[] = [];
+  let part = 0, isList = false;
+  for (const line of lines) {
+    const result = nextestResult(line);
+    if (result || line === CUT_NOTE || BINARY.test(line)) part++;
+    partOf.push(part);
+    const [, test, said] = LIBTEST.exec(line) ?? [];
+    for (const one of [result, test ? { test, passed: said === "ok" } : null]) if (one) one.passed ? passed.add(`${part} ${one.test}`) : failed.add(one.test);
+    const listed = isList ? CARGO_NAME.exec(line)?.[1] : undefined;
+    if (listed) failed.add(listed);
+    else if (line.trim()) isList = CARGO_FAILURES.test(line);
+  }
+  return (at, test) => passed.has(`${partOf[at]} ${test}`) && !failed.has(test);
+}
+
 /** The error and panic locations of a failure's log text, first seen first, without repeats; at most `max`. */
 export function failureLocations(text: string, max = Infinity): Location[] {
   return testLocations(text, max).places.map((l) => ({ file: l.file, line: l.line, what: l.what }));
@@ -43,7 +80,8 @@ export function failureLocations(text: string, max = Infinity): Location[] {
 /**
  * failureLocations with the panicking test's name (`main`, no test thread, and names that are no Rust path are null), and
  * whether more than `max` were named (`capped`). `byTest`: one place per named test and per location of an unnamed one, so two
- * tests that panic at one line are both kept (a comparison of failures needs every test; a trace needs every line once).
+ * tests that panic at one line are both kept (a comparison of failures needs every test; a trace needs every line once). The panic of a
+ * test that the log reports as passed is no failure; one of a test without a reported result is.
  */
 export function testLocations(text: string, max = Infinity, byTest = false): { places: TestLocation[]; capped: boolean } {
   const out: TestLocation[] = [];
@@ -60,11 +98,13 @@ export function testLocations(text: string, max = Infinity, byTest = false): { p
     out.push({ file, line: n, what, test });
   };
   let sinceError = Infinity;
-  for (const line of text.replace(ANSI, "").split(/\r?\n/)) {
+  const lines = text.replace(ANSI, "").split(/\r?\n/);
+  const isPass = passes(lines);
+  for (const [i, line] of lines.entries()) {
     sinceError = ERROR.test(line) ? 0 : sinceError + 1;
     const p = PANIC.exec(line);
-    if (p) {
-      const name = THREAD.exec(line)?.[1] ?? null;
+    const name = p && (THREAD.exec(line)?.[1] ?? null);
+    if (p && !(name && isPass(i, name))) {
       add(p[1]!, p[2]!, "panic", name && name !== "main" && TEST_NAME.test(name) ? name : null);
     }
     // A `-->` belongs to the diagnostic above it; only an error's counts (a warning names lines that compiled).
@@ -84,6 +124,9 @@ const LINE_SCAN = 2000;
 export function locatedLines(at: (i: number) => string, from: number, to: number, max: number): number[] {
   const out: number[] = [];
   const seen = new Set<string>();
+  // The log is untrusted: a line is cut before the regexes, so one huge line costs no more than LINE_SCAN characters.
+  const read = (i: number) => at(i).slice(0, LINE_SCAN).replace(ANSI, "");
+  const isPass = passes((function* () { for (let i = from; i < to; i++) yield read(i); })());
   let lastError = -Infinity;
   const fresh = (raw: string, line: string): boolean => {
     const file = repoPath(raw);
@@ -93,12 +136,11 @@ export function locatedLines(at: (i: number) => string, from: number, to: number
     return true;
   };
   for (let i = from; i < to && seen.size < max; i++) {
-    // The log is untrusted: a line is cut before the regexes, so one huge line costs no more than LINE_SCAN characters.
-    const line = at(i).slice(0, LINE_SCAN).replace(ANSI, "");
+    const line = read(i);
     if (ERROR.test(line)) lastError = i;
     const p = PANIC.exec(line);
     if (p) {
-      if (fresh(p[1]!, p[2]!)) out.push(i);
+      if (!isPass(i - from, THREAD.exec(line)?.[1] ?? "") && fresh(p[1]!, p[2]!)) out.push(i);
       continue;
     }
     const a = ARROW.exec(line);
@@ -113,7 +155,7 @@ export function locatedLines(at: (i: number) => string, from: number, to: number
 const CARGO_FAILURES = /^failures:\s*$/;
 const CARGO_NAME = /^\s+([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)\s*$/;
 const CARGO_RESULT = /^test result: FAILED\b/;
-// nextest's lines for a failed test: `FAIL [   0.004s] my-crate tests::a`, also `TRY 2 FAIL`, `SIGSEGV`, `TIMEOUT` and `(  3/120)` counters.
+// nextest's lines for a failed test, also without a counter: `FAIL [   0.004s] my-crate tests::a`, also `TRY 2 FAIL`, `SIGSEGV`, `TIMEOUT` and `(  3/120)` counters.
 const NEXTEST = /^\s*(?:TRY \d+ )?(?:FAIL|TIMEOUT|SIGSEGV|SIGABRT|SIGBUS|SIGKILL|ABORT|LEAK-FAIL)\s+\[\s*[\d.]+m?s\]\s+(?:\(\s*\d+\/\s*\d+\)\s+)?\S+\s+(\S+)\s*$/;
 
 // cargo's line for each test binary that failed (also one that crashed without a summary), and its `error: N targets failed:` list.
@@ -297,8 +339,9 @@ export function summaryTests(text: string): string[] | null {
   const out = new Set<string>(node?.tests ?? []);
   let found = node !== null;
   for (let i = 0; i < lines.length; i++) {
-    const n = NEXTEST.exec(lines[i]!);
-    if (n) { found = true; if (TEST_NAME.test(n[1]!)) out.add(n[1]!); continue; }
+    const result = nextestResult(lines[i]!);
+    const n = NEXTEST.exec(lines[i]!)?.[1] ?? (result?.counted && !result.passed ? result.test : null);
+    if (n) { found = true; if (TEST_NAME.test(n)) out.add(n); continue; }
     if (!CARGO_FAILURES.test(lines[i]!)) continue;
     const names: string[] = [];
     let j = i + 1;

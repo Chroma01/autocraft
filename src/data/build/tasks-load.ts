@@ -41,6 +41,14 @@ export async function loadTaskStates(db: Db, ids: IdSource): Promise<Map<number,
   return new Map(rows.map((r) => [r.id, { state: r.state as TaskState, step: r.step, endedAt: r.ended_at }]));
 }
 
+/** The tasks of `step` in a repo that are open, and those at `head` that ended, in any way, at or after `endedSince`, newest first. 1 statement. */
+export async function loadStepTasksIn(db: Db, repo: string, step: string, head: string, endedSince: string): Promise<{ id: number; head: string; state: TaskState; queuedAt: number }[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("build_tasks").select(["id", "head_sha", "state", "queued_at"]).where("repo", "=", repo).where("step", "=", step)
+    .where((eb) => eb.or([eb("state", "not in", [...TERMINAL]), eb.and([eb("ended_at", ">=", endedSince), eb("head_sha", "=", head)])])).orderBy("id", "desc"), { label: "build.loadStepTasksIn" });
+  return rows.map((r) => ({ id: Number(r.id), head: r.head_sha, state: r.state as TaskState, queuedAt: Date.parse(r.queued_at) }));
+}
+
 /** Of tasks `ids`, those not in a terminal state (Postgres: locked for share inside a write), for a park on them (src/runner/park.ts). 1 statement. */
 export async function unendedTasksOf(db: Db, ids: number[]): Promise<number[]> {
   if (!ids.length) return [];

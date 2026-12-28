@@ -12,7 +12,7 @@ import {
 import { callOriginOf, callOriginsQuery, callsOf, callsQuery, type CallOrigin, type CallSummary } from "../runners/index.ts";
 import { itemsFrom, itemsQuery, refKey, reposOf, reposQuery, type ItemOf, type RepoRow } from "../mirror/index.ts";
 import { triesKey, type By, type ItemKey, type RouteRow, type Tries, type TriesKey, type Via } from "../../item/contract.ts";
-import { GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraEnd, type InfraLayer, type ItemSession, type PassRecord, type ReviewSteer, type RunEnd, type SessionLimit, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd, type Break, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger, type TurnCounts, type TurnState } from "../../task/contract.ts";
+import { countsAsTry, GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraEnd, type InfraLayer, type ItemSession, type PassRecord, type ReviewSteer, type RunEnd, type SessionLimit, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd, type Break, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger, type TurnCounts, type TurnState } from "../../task/contract.ts";
 import { earlierTasksOf, earlierTasksQuery, earlierTriesOf, earlierTriesQuery, liveSessionsQuery, runRecordOf, runRecordQuery, sessionRowsOf, sessionsQuery, type EarlierTask, type EarlierTry } from "./sessions.ts";
 import { settingsQuery } from "../control/settings.ts";
 import { sameTakeover } from "../../task/takeover-text.ts";
@@ -226,6 +226,19 @@ export const tasksAllQuery = (db: Db, pairs: readonly (readonly [string, number]
 export async function tasksOfAll(db: Db, items: readonly ItemKey[]): Promise<Map<string, Task[]>> {
   if (!items.length) return new Map();
   return tasksFrom(await queryDb(db).all(tasksAllQuery(db, items.map((i): [string, number] => [i.repo, i.number])), { label: "task.tasksOfAll" }));
+}
+
+/**
+ * The items' tasks of `kind` whose model session was asked at least once (ids), whatever became of the task: a run of it noted a call.
+ * The task alone does not say so, since a retry clears its session. A call that no Task Runner took (NO_ROOM, GIVEN_BACK) asked nobody. 1 statement.
+ */
+export async function askedSessions(db: Db, items: readonly ItemKey[], kind: TaskKind): Promise<Set<number>> {
+  if (!items.length) return new Set();
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("tasks as t").innerJoin("task_runs as r", "r.task_id", "t.id").select("t.id").distinct()
+    .where(kx.refIn(db, "t", items.map((i): [string, number] => [i.repo, i.number]))).where("t.kind", "=", kind).where("r.first_call_id", "is not", null)
+    .where((eb) => eb.or([eb("r.turns", ">", 0), eb("r.error", "is", null), eb.and([eb("r.error", "not like", `${NO_ROOM}%`), eb("r.error", "not like", `${GIVEN_BACK}%`)])])), { label: "task.askedSessions" });
+  return new Set(rows.map((r) => Number(r.id)));
 }
 
 /** The latest `limit` tasks of each of `pairs`, oldest first (tasksOfMany's statement). */
@@ -708,6 +721,11 @@ function triesOfRows(taskRows: readonly TriesTaskRow[], runRows: readonly TriesR
     if (t.state === "queued" || t.state === "running") live.add(Number(t.id));
     const e = (out[key] ??= { head, since, work: 0, infra: 0 });
     if (!counted(t as { id: number; state: string; head_at_start: string | null; created_at: string })) continue;
+    if (t.state === "done" && !countsAsTry({ kind: t.kind as TaskKind, trigger })) {
+      // It still ends the hold of an unclean update, as below.
+      if (t.outcome !== "failed" && out.update?.unclean) delete out.update.unclean;
+      continue;
+    }
     triesLeft.set(Number(t.id), Number(t.tries));
     e.work += Number(t.tries);
     // An end that leaves the trigger in place counts as one failed work try (design 3.4); `tries` is raised only by failed runs.

@@ -3,19 +3,19 @@
 // sends markers left behind back to the session, and pushes the resolved tree as the merge commit. Through the reducer, a
 // failed update on a conflicting PR starts `conflict` and asks nothing; a question these kinds report must read as commands.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { EMPTY_TREE, exec, Git, type Exec, type ExecResult } from "../src/github/git.ts";
 import { CloneIncompleteError } from "../src/build/clone-repair.ts";
-import { gate, type GateDeps } from "../src/task/gate.ts";
+import { gate, gateDeps, type GateDeps } from "../src/task/gate.ts";
 import type { GateInput, GateProblem, SessionReport, Task, TaskRun } from "../src/task/contract.ts";
 import type { ResolutionReviewInput } from "../src/prompts/tasks.ts";
 import type { SessionDeps, TurnRequest } from "../src/task/session.ts";
-import type { Seed, WorkspaceDeps } from "../src/task/workspace.ts";
+import { commitDiff, type Seed, type WorkspaceDeps } from "../src/task/workspace.ts";
 import { resolvedRef, runConflict } from "../src/task/kinds/conflict.ts";
-import { runCiFix } from "../src/task/kinds/ci-fix.ts";
+import { mergedSeed, runCiFix } from "../src/task/kinds/ci-fix.ts";
 import type { TreeReader } from "../src/task/protected.ts";
 import { cutDetail, defaultHeadOf, LINT_DETAIL_MAX, reportEnd, runUpdate, updateKind, type MergeSide, type MergeSource } from "../src/task/kinds/update.ts";
 import { TAKEOVER_BEHIND_COMMITS } from "../src/task/takeover-text.ts";
@@ -25,14 +25,16 @@ import { ownEdges, reviewFacts, unbuildableBase } from "../src/item/facts.ts";
 import { loadItemRow, openQuestion, questionsOf } from "../src/data/item/index.ts";
 import { endRun, endsWithoutProgress, insertRun, insertTask, loadRun, loadTask, moveTask, pinMergedDefault, tasksOf, triesAt, updateSession } from "../src/data/task/index.ts";
 import { saveSettings } from "../src/data/control/settings.ts";
-import { failQueuedTasks } from "../src/data/build/index.ts";
+import { failQueuedTasks, loadTasks } from "../src/data/build/index.ts";
+import { taskEnded } from "../src/data/build/ended.ts";
+import { storeArtifact, tempPath } from "../src/build/artifacts.ts";
 import { awaitBuildTask, GateCannot, gateTaskOnce, LINT_STEP, lintNotRun } from "../src/task/build-check.ts";
 import { readLint } from "../src/task/lint/index.ts";
 import { downloadAndExtract, SourceRefused, sourceFailure, TarError } from "../src/worker/tarball.ts";
 import { taskStep } from "../src/runner/core-steps.ts";
 import { JobScope } from "../src/runner/job-scope.ts";
 import { ParkedError, parkJob, withParking } from "../src/runner/park.ts";
-import { carFixesAt, loadLanding, resolutionAt } from "../src/data/landing/index.ts";
+import { addResolution, carFixesAt, loadLanding, resolutionAt } from "../src/data/landing/index.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { testDatabase } from "./test-db.ts";
@@ -921,6 +923,29 @@ test("a conflict resolved for a batch passes the same gate and goes to AutoCraft
   }
 });
 
+test("a repair of a pull request whose conflict was resolved on a car starts without the car's other pull requests", async () => {
+  const root = mkdtempSync(join(tmpdir(), "merge-kinds-"));
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  try {
+    const r = await repo(root);
+    const commit = async (from: string, files: Record<string, string>, parents: string[]): Promise<string> => {
+      const list = Object.entries(files).map(([path, content]) => ({ path, mode: "100644", content }));
+      return await r.git.commitMerge(await r.git.withFiles(`${from}^{tree}`, list, join(root, `index-${Math.random()}`)), parents, "c\n", who);
+    };
+    const car = await commit(r.main, { "other.txt": "from another pull request\n" }, [r.main]);
+    const resolved = await commit(car, { "a.txt": "uno\ntwo\nthree\n", "b.txt": "y\n" }, [r.conflicting, car]);
+    await addResolution(db, { ...item, head: r.conflicting }, { commit: resolved, base: car, taskId: null, at: run.claimedAt });
+    const seed = await mergedSeed(db, { ...task("ci-fix", r.conflicting), trigger: { failingChecks: ["test"], ciAt: r.main } }, { source: async () => r.side(r.conflicting), identity: async () => who });
+    assert.ok(seed);
+    assert.deepEqual((await r.git.must(["ls-tree", "--name-only", seed.commit])).trim().split("\n"), ["a.txt", "b.txt"], "nothing of the other pull request");
+    assert.equal(await r.git.must(["cat-file", "blob", `${seed.commit}:a.txt`]), "uno\ntwo\nthree\n", "the conflict is resolved");
+  } finally {
+    await t.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("a batch resolution that adds a line neither side has is reviewed before it is kept, and a finding keeps it from the batch; taking one side needs no review", async () => {
   const root = mkdtempSync(join(tmpdir(), "merge-kinds-"));
   const t = await testDatabase();
@@ -974,6 +999,92 @@ test("a batch resolution that adds a line neither side has is reviewed before it
     assert.ok(await resolutionAt(db, item, r.conflicting), "the resolution is kept for the batch");
   } finally {
     await t.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a resolution whose code needs the version that the merge train sets is compiled with it and stored without it", { timeout: 120_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "merge-kinds-"));
+  const before = { clones: process.env.AUTOCRAFT_FIXUP_DIR, artifacts: process.env.AUTOCRAFT_ARTIFACT_DIR };
+  process.env.AUTOCRAFT_FIXUP_DIR = root;
+  process.env.AUTOCRAFT_ARTIFACT_DIR = join(root, "artifacts");
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  try {
+    await putRepos(db, { name: "demo" });
+    const git = new Git(exec, root, "demo");
+    await git.init();
+    const revs = ["0", "1", "2"].map((digit) => digit.repeat(40));
+    const files = (version: number, code: string) => ({ "Cargo.toml": `[dependencies]\nlib = { git = "https://github.com/acme/lib", rev = "${revs[version]}" }\n`, "Cargo.lock": `lock ${version}\n`, "src/lib.rs": code });
+    const commit = async (of: Record<string, string>, parents: string[]) =>
+      await git.commitMerge(await git.withFiles(EMPTY_TREE, Object.entries(of).map(([path, content]) => ({ path, mode: "100644", content })), join(root, `index-${Math.random()}`)), parents, "c\n", who);
+    const old = await commit(files(0, "fn old() {}\n"), []);
+    const main = await commit(files(1, "fn main_side() {}\n"), [old]), head = await commit(files(2, "fn needs_newer() {}\n"), [old]);
+    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'home-org/demo')").run(head);
+    await db.run(db.k.insertInto("main_ci").values({ repo: "demo", head_sha: main, branch: "main", state: "green", failing: "[]", checks: "[]", committed_at: run.claimedAt, headline: null, first_seen_at: run.claimedAt, state_changed_at: run.claimedAt, updated_at: run.claimedAt }));
+    await leased(db, "conflict", head);
+    // The session takes main's side of the pins, as its prompt says, and the pull request's code.
+    const workspace: WorkspaceDeps = {
+      async workspaceFor(_db, s, seed) { return { id: "1", repo: s.item.repo, head: seed.ref! }; },
+      async placeInputs() {},
+      async readChange(_db, _ws, base) {
+        const made = await commit(files(1, "fn needs_newer() {}\n"), [base]);
+        return { commit: made, diff: await commitDiff(git, base, made) };
+      },
+      async releaseWorkspace() {},
+    };
+    let prompt = "";
+    const session: SessionDeps = {
+      async turn(request) { prompt = request.prompt; return { callId: "1", report: { outcome: "pushed", summary: "Resolve" } satisfies SessionReport, cost: 0 }; },
+      taskState: async () => "running", workspace, recordGate: async () => {},
+      inputs: {
+        item: async () => ({ title: "Newer lib", body: "", comments: [] }), parts: async () => [], question: async () => null,
+        prDiff: async () => ({ ok: true, text: "diff --git a/src/lib.rs b/src/lib.rs\n" }), ciLogs: async () => [], ownerStatements: async () => [],
+      },
+    };
+    const kept: GateInput[] = [];
+    const running = runConflict(db, { ...task("conflict", head), trigger: { batchResolve: true } }, run, {
+      session, gate: { ...gateSeams([], [], git), lint: gateDeps.lint }, identity: async () => who, resolutionReview: async () => [],
+      source: async () => ({ git, head, defaultBranch: "main", defaultHead: main }),
+      pins: async () => [{ ecosystem: "cargo", upstream: "lib", slug: "acme/lib", commit: revs[2]!, crates: ["lib"] }],
+      resolutionPush: async (_db, i) => { kept.push(i); return { ok: true, head: i.commit, remote: "acme/demo", branch: "autocraft/resolved-7" }; },
+    });
+    let ended: unknown;
+    void running.then((end) => { ended = end; }, (e: unknown) => { ended = e; });
+    /** The next build task, ended as passed with `artifacts`. */
+    const pass = async (artifacts: Record<string, string>) => {
+      for (;;) {
+        const row = await db.get(db.k.selectFrom("build_tasks").select("id").where("state", "=", "queued"));
+        if (row) {
+          const got = (await loadTasks(db, [row.id], { patch: true })).get(row.id)!;
+          await db.run(db.k.updateTable("build_tasks").set({ state: "running" }).where("id", "=", row.id));
+          for (const [name, text] of Object.entries(artifacts)) {
+            const file = await tempPath(row.id);
+            writeFileSync(file, text);
+            await storeArtifact(db, row.id, name, file);
+          }
+          const results = got.plan.map((one) => ({ step: one.name, exitCode: 0, durationMs: 1, timedOut: false }));
+          await db.run(db.k.updateTable("build_tasks").set({ state: "done", results: JSON.stringify(results), ended_at: new Date().toISOString() }).where("id", "=", row.id));
+          await taskEnded(db, [row.id]);
+          return got;
+        }
+        assert.equal(ended, undefined, `the run ended without the build task: ${JSON.stringify(ended)}`);
+        await new Promise((next) => setTimeout(next, 5));
+      }
+    };
+    const lock = await pass({ "Cargo.lock": "lock for the car\n" });
+    assert.ok(lock.headSha === main && lock.patch?.includes(`+lib = { git = "https://github.com/acme/lib", rev = "${revs[2]}" }`), lock.patch ?? "");
+    const lint = await pass({ "clippy.txt": '{"reason":"build-finished","success":true}\n' });
+    assert.ok(lint.step === LINT_STEP && lint.headSha === main);
+    for (const line of [`rev = "${revs[2]}"`, "+lock for the car", "+fn needs_newer() {}"]) assert.ok(lint.patch?.includes(line), `${line} in ${lint.patch}`);
+    const end = await running;
+    assert.ok(end.end === "outcome" && end.outcome === "pushed", JSON.stringify(end));
+    assert.equal(await git.must(["show", `${kept[0]!.commit}:Cargo.toml`]), files(1, "")["Cargo.toml"]);
+    assert.equal(await git.must(["show", `${kept[0]!.commit}:Cargo.lock`]), "lock 1\n");
+    assert.ok(prompt.includes(revs[2]!), "the session is told the version");
+  } finally {
+    await t.close();
+    for (const [name, was] of [["AUTOCRAFT_FIXUP_DIR", before.clones], ["AUTOCRAFT_ARTIFACT_DIR", before.artifacts]] as const) if (was === undefined) delete process.env[name]; else process.env[name] = was;
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -1337,6 +1448,12 @@ test("a queued PR the train finds not merging onto a car's base gets one conflic
     assert.equal(r.next.task.trigger.batchResolve, true);
     assert.equal(r.next.task.trigger.base, base, "the resolution is made onto the car's base");
     assert.equal((await loadItemRow(db, pr))?.mergeQueued, null, "out of the queue while it is resolved");
+    // What the train tells of a version the PR has moved on from replaces nothing that holds for the head.
+    const older = { item: pr, head: "0".repeat(40) };
+    for (const event of [{ ...older, kind: "needs-resolution" as const, base: "9".repeat(40) }, { ...older, kind: "refused" as const, reason: "a person must resolve it", canClear: false }]) {
+      await reduceItem(db, { ...needs, at: at(3), event }, deps);
+      assert.equal((await loadItemRow(db, pr))?.mergeRefused?.conflict?.main, base, event.kind);
+    }
     // The train tells it again while the conflict task runs: still one conflict task.
     await reduceItem(db, { ...needs, at: at(4) }, deps);
     await recheckItem(db, pr, at(5), "recheck", { deps });

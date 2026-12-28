@@ -81,14 +81,19 @@ test("jobs that run for many pulses cost nothing but the pulse, one statement fo
       probe.hold = true;
       const ids = await w.queue("long-probe", n);
       assert.deepEqual(await w.worker.pass(), ids);
-      // Past the first pulse, which has the settings read again.
-      await sleep(500);
       const PULSES = 10;
-      const rounds = probe.rounds;
       const isPulse = (sql: string): boolean => /with "v" as/.test(sql);
       const sent: string[] = [];
       const stop = w.db.observe((e) => { if (e.kind === "query") sent.push(e.sql); });
-      for (const end = Date.now() + 30_000; sent.filter(isPulse).length < PULSES; await sleep(5)) assert.ok(Date.now() < end, `only ${sent.length} pulses in 30 s`);
+      const pulses = async (n: number) => {
+        for (const end = Date.now() + 60_000; sent.filter(isPulse).length < n; await sleep(5)) assert.ok(Date.now() < end, `only ${sent.filter(isPulse).length} pulses in 60 s`);
+      };
+      // Past the first pulse, which has the settings read again, and what it set off.
+      await pulses(3);
+      await sleep(500);
+      sent.length = 0;
+      const rounds = probe.rounds;
+      await pulses(PULSES);
       stop();
       assert.deepEqual(sent.filter((s) => !isPulse(s)).map((s) => s.slice(0, 200)), [], `${n} jobs send nothing beside the pulse`);
       assert.ok(probe.rounds - rounds > PULSES * n, "the jobs looked at their flags and noted items all the while");

@@ -5,7 +5,7 @@ type Code = { t: string; line: number }[];
 const OPEN = new Set(["p:(", "p:[", "p:{"]), CLOSE = new Set(["p:)", "p:]", "p:}"]);
 
 /** The index of the token that closes the bracket opened at `i`, or -1. */
-function closing(code: Code, i: number): number {
+function closing(code: readonly { t: string }[], i: number): number {
   let depth = 0;
   for (let j = i; j < code.length; j++) {
     if (OPEN.has(code[j]!.t)) depth++;
@@ -20,7 +20,7 @@ const ident = (t: string | undefined): string | null => (t?.startsWith("i:") ? t
 const COMPOUND = new Set(["->", "=>", "==", "!=", "<=", ">=", "&&", "||", "<<", ">>", "+=", "-=", "*=", "/=", "%=", "^=", "&=", "|=", "..", "::", "..=", "...", "<<=", ">>="]);
 const RUST_SPACE = /[ \t\n\r\v\f\u0085\u200e\u200f\u2028\u2029]/;
 const IDENT = /[\p{L}\p{N}_]/u;
-const CHAR_LIT = /^'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[^\n])|[^\\'\n])'/;
+const CHAR_LIT = /^'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[^\n])|[^\\'\n])'/u;
 const trimLines = (t: string) => t.split("\n").map((l) => l.trimEnd()).join("\n");
 
 /**
@@ -106,7 +106,7 @@ function rustTokenSpans(src: string): { t: string; at: number }[] | null {
     }
     const glued = lastPunctEnd === i && (COMPOUND.has(run.slice(-1) + ch) || COMPOUND.has(run.slice(-2) + ch));
     out.push(`${glued ? "~" : "p:"}${ch}`);
-    run = lastPunctEnd === i ? run + ch : ch;
+    run = lastPunctEnd === i ? run.slice(-1) + ch : ch;
     lastPunctEnd = i + 1;
     i++;
   }
@@ -297,6 +297,186 @@ export function rustAttrChange(patch: string, o: { testFile?: boolean } = {}): R
     }
   }
   return out;
+}
+
+/** Whether an attribute's tokens name `cfg` or `cfg_attr` anywhere. */
+const namesCfg = (attr: { t: string }[]): boolean => attr.some((x) => /^(cfg|cfg_attr)$/.test(ident(x.t) ?? ""));
+const PAIR: Record<string, string> = { "p:)": "p:(", "p:]": "p:[", "p:}": "p:{" };
+
+/**
+ * How a conflict resolution leaves the modules and the configuration attributes of one Rust file (mergedMods). git puts an attribute
+ * line that both sides have once, or on one side of its markers, and a module both sides add twice, so what the resolution does is
+ * told by the file it leaves, not by the lines it changes.
+ */
+export type MergedMods = {
+  /**
+   * Every declaration of a module of this name is as the merge of both sides has it: none missing, none back, each under its
+   * attributes. Null: neither side nor the resolution declares one.
+   */
+  mod: (name: string) => boolean | null;
+  /** Everything a configuration attribute decides on is so, and a module of this name, when it is one, has the same attributes wherever the file declares it. */
+  cfg: (name: string | null) => boolean;
+  /** The modules that have configuration attributes neither side has them under, or have lost theirs. */
+  misplaced: string[];
+};
+
+/**
+ * Reads a resolved Rust file (`now`) against both sides and their merge base. The merge has of a thing what the side that changed it
+ * has, and what both sides made the same. Compared are:
+ * - each module declaration, by where it is, its name and its configuration and path attributes; not by its content, which both sides
+ *   may have changed;
+ * - what else has a configuration attribute, with all that opens the blocks around it: by its name where the file has that name once
+ *   there, else by its whole text (`match` arms of one pattern, two versions of one function);
+ * - the names that are not under an attribute though the file has them under one too, and the other way round, so that no code moves
+ *   under an attribute or out of one: none is there more often than the merge has it.
+ * A file that does not lex or a bracket that does not match tells nothing, so nothing is as merged.
+ */
+export function mergedMods(now: string, ours: string, theirs: string, fork: string): MergedMods {
+  // A token, and a pair of earlier ids, has one id over all four files: equal ids are equal token sequences.
+  const ids = new Map<string | number, number>();
+  const id = (key: string | number): number => { const had = ids.get(key) ?? ids.size + 1; if (had > ids.size) ids.set(key, had); return had; };
+  const pair = (a: number, b: number): number => id(a * 2 ** 26 + b);
+  const chain = (tokens: { t: string }[]): number => tokens.reduce((n, x) => pair(n, id(x.t)), 0);
+  type Counts = Map<number, number>;
+  const count = (m: Counts | undefined, key: number): number => m?.get(key) ?? 0;
+  const add = (m: Counts, key: number): void => { m.set(key, count(m, key) + 1); };
+  const inner = <K>(m: Map<K, Counts>, key: K): Counts => m.get(key) ?? m.set(key, new Map()).get(key)!;
+
+  const read = (src: string) => {
+    const spans = rustTokenSpans(src);
+    if (!spans) return null;
+    const code = spans.filter((x) => !/^c:/i.test(x.t));
+    /** Module declarations by name, and of those with a configuration attribute the ids; the configuration attributes by name. */
+    const mods = new Map<string, Counts>(), cfgMods = new Set<number>(), modCfgs = new Map<string, Counts>();
+    /** What has a configuration attribute, by place and name: the ids with the attributes, and those of the whole text. */
+    const heads = new Map<number, Counts>(), texts = new Map<number, Counts>(), nameless = new Set<number>();
+    /** The names at each place; the names with and without an attribute of their own; the items by name and the attributes they are under. */
+    const named: Counts = new Map(), bare: Counts = new Map(), guarded = new Set<number>(), under = new Map<number, Counts>();
+    /** The last token of the attribute at `i`, or -1. */
+    const attrEnd = (i: number): number => {
+      const at = code[i + 1]?.t === "p:!" ? i + 2 : i + 1;
+      return code[i]?.t === "p:#" && code[at]?.t === "p:[" ? closing(code, at) : -1;
+    };
+    /** The module declaration that starts at `start`, attributes first, up to its `;` or into its body, past the attributes at the top of that. */
+    const modAt = (start: number): { name: string; end: number; opens: boolean; cfg: number; head: number } | null => {
+      let i = start, cfg = 0, own = 0;
+      const attrs = (top: boolean): void => {
+        for (let end = attrEnd(i); end >= 0 && (code[i + 1]!.t === "p:!") === top; i = end + 1, end = attrEnd(i)) {
+          const attr = code.slice(i, end + 1).filter((x) => x.t !== "p:!"), a = chain(attr), isCfg = namesCfg(attr);
+          if (isCfg) cfg = pair(cfg, a);
+          if (isCfg || attr[2]?.t === "i:path") own = pair(own, a);
+        }
+      };
+      attrs(false);
+      if (code[i]?.t === "i:pub") i = code[i + 1]?.t === "p:(" ? closing(code, i + 1) + 1 : i + 1;
+      const name = ident(code[i + 1]?.t), after = code[i + 2]?.t, opens = after === "p:{";
+      if (code[i]?.t !== "i:mod" || name === null || (after !== "p:;" && !opens)) return null;
+      i += 3;
+      if (opens) attrs(true);
+      return { name, end: i - 1, opens, cfg, head: pair(id(`mod ${name}`), own) };
+    };
+    /**
+     * An open bracket: what is around its content, the configuration attributes that is under, whether it holds items; the statement
+     * being read, its configuration attributes, its first name, what kind of item it is, and the statements before it; its leading
+     * name (null once ended), and whether that has an attribute.
+     */
+    const block = (open: string, around: number, ctx: number, items: boolean, macro: boolean) =>
+      ({ open, around, ctx, items, macro, seg: 0, all: 0, cfg: 0, first: 0, kind: null as "code" | "items" | null, name: 0 as number | null, guard: false });
+    const open = [block("", 0, 0, true, false)];
+    for (let i = 0; i <= code.length; i++) {
+      const b = open[open.length - 1]!, up = open[open.length - 2], t = code[i]?.t ?? "", attr = attrEnd(i);
+      if (open.length > 256 || ids.size > 2 ** 23) return null;
+      const endName = (): void => {
+        if (b.name) {
+          add(named, pair(b.around, b.name));
+          if (b.guard) guarded.add(b.name);
+          else add(bare, b.name);
+          if (b.items && b.kind) add(inner(under, b.name), b.cfg ? pair(b.ctx, b.cfg) : b.ctx);
+          b.first ||= b.name;
+        }
+        b.name = null;
+      };
+      const endSeg = (x: typeof b): void => {
+        if (x.cfg) {
+          const place = pair(x.around, x.first);
+          add(inner(heads, place), x.cfg);
+          add(inner(texts, place), x.seg);
+          if (!x.first) nameless.add(place);
+        }
+        Object.assign(x, { all: pair(x.all, x.seg), seg: 0, cfg: 0, first: 0, kind: null, name: 0, guard: false });
+      };
+      const mod = b.items && !b.macro && !b.seg ? modAt(i) : null;
+      if (mod) {
+        const key = pair(b.around, mod.head);
+        add(inner(mods, mod.name), key);
+        if (mod.cfg) cfgMods.add(key);
+        add(inner(modCfgs, mod.name), mod.cfg);
+        i = mod.end;
+        if (mod.opens) open.push(block("p:{", key, mod.cfg ? pair(b.ctx, mod.cfg) : b.ctx, true, false));
+      } else if (attr >= 0) {
+        const tokens = code.slice(i, attr + 1), a = chain(tokens), cfg = namesCfg(tokens);
+        i = attr;
+        if (tokens[1]!.t !== "p:!") Object.assign(b, { seg: pair(b.seg, a), ...(cfg && { cfg: pair(b.cfg, a), name: 0, guard: true }) });
+        else {
+          Object.assign(b, { around: pair(b.around, a), all: pair(b.all, a) });
+          if (!cfg) continue;
+          b.ctx = pair(b.ctx, a);
+          if (up) up.cfg = pair(up.cfg, a);
+          else add(inner(heads, 0), a);
+        }
+      } else if (OPEN.has(t)) {
+        if (b.name || t === "p:{") endName();
+        const macro = b.macro || code[i - 1]?.t === "p:!" || code[i - 2]?.t === "p:!";
+        const ctx = b.cfg ? pair(b.ctx, b.cfg) : b.ctx;
+        open.push(block(t, pair(pair(b.around, b.seg), id(t)), macro && !b.macro ? pair(ctx, id("macro")) : ctx, b.items && t === "p:{" && b.kind !== "code", macro));
+      } else if (CLOSE.has(t) || !t) {
+        if (b.name) endName();
+        endSeg(b);
+        if (!up || b.open !== PAIR[t]) { if (up || t) return null; break; }
+        open.pop();
+        up.seg = pair(up.seg, pair(id(t), b.all));
+        if (t === "p:}") Object.assign(up, { kind: null, name: 0, guard: false });
+        // In a macro's body, and before what goes on with it (`else`, a match guard, the `in` of a loop, an operator), a block does not end the statement.
+        if (t === "p:}" && !up.macro && /^(p:#$|i:(?!(else|as|if|in|where)$))/.test(code[i + 1]?.t ?? "")) endSeg(up);
+      } else {
+        b.seg = pair(b.seg, id(t));
+        const next = t === "p:;" || t === "p:,";
+        b.kind ??= /^i:(fn|struct|enum|union|const|static|type|macro_rules)$/.test(t) ? "code" : /^i:(impl|trait)$/.test(t) ? "items" : null;
+        if (next || /^p:[=<>]$/.test(t) || (t === "p::" && code[i + 1]?.t !== "~:")) { if (b.name) endName(); }
+        else if (b.name !== null && t !== "i:pub") b.name = pair(t === "i:fn" ? 0 : b.name, id(t));
+        if (next) Object.assign(b, { kind: null, name: 0, guard: false });
+        if (t === "p:;" && !b.macro) endSeg(b);
+      }
+    }
+    return { mods, cfgMods, modCfgs, heads, texts, nameless, named, bare, guarded, under };
+  };
+
+  const [n, o, t, f] = [now, ours, theirs, fork].map(read);
+  if (!n || !o || !t || !f) return { mod: () => false, cfg: () => false, misplaced: [] };
+  type Side = typeof n;
+  const all = [n, o, t, f];
+  const merged = (of: (s: Side) => number): boolean => (of(n) === of(o) && (of(t) === of(o) || of(t) === of(f))) || (of(n) === of(t) && of(o) === of(f));
+  /** The most the merge can have of what both sides add. */
+  const most = (of: (s: Side) => number): number => of(o) + of(t) - of(f);
+  const keysOf = <T>(of: (s: Side) => Iterable<T> | undefined): Set<T> => new Set(all.flatMap((s) => [...of(s) ?? []]));
+  const mergedAt = (of: (s: Side) => Counts | undefined, only: (key: number) => boolean = () => true): boolean =>
+    [...keysOf((s) => of(s)?.keys())].every((key) => !only(key) || merged((s) => count(of(s), key)));
+  const isCfg = (key: number): boolean => all.some((s) => s.cfgMods.has(key));
+  /** Whether the resolution has something under `key` more often than the merge can, which has it under another key too. */
+  const strays = (of: (s: Side) => Counts | undefined): boolean => [...of(n) ?? []].some(([key, k]) => k > most((s) => count(of(s), key))
+    && [o, t, f].some((s) => [...of(s)?.keys() ?? []].some((other) => other !== key)));
+  const kept = [...keysOf((s) => s.mods.keys())].every((name) => mergedAt((s) => s.mods.get(name), isCfg))
+    && [...keysOf((s) => s.heads.keys())].every((place) => {
+      const alone = all.every((s) => count(s.named, place) <= 1 && !s.nameless.has(place));
+      return mergedAt((s) => (alone ? s.heads : s.texts).get(place));
+    })
+    && [...keysOf((s) => s.guarded)].every((name) => count(n.bare, name) <= most((s) => count(s.bare, name)))
+    && ![...n.under.keys()].some((name) => strays((s) => s.under.get(name)));
+  return {
+    mod: (name) => (all.some((s) => s.mods.has(name)) ? mergedAt((s) => s.mods.get(name)) : null),
+    misplaced: [...n.modCfgs.keys()].filter((name) => strays((s) => s.modCfgs.get(name))),
+    cfg: (name) => kept && (name === null || (n.modCfgs.get(name)?.size ?? 0) <= 1),
+  };
 }
 
 /** What a whole Rust file holds of tests, read as rustAttrChange reads a hunk side. */

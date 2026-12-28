@@ -29,6 +29,18 @@ export async function loadUnpushed(db: Db, repo: string, sha: string): Promise<U
   return r ? { repo, sha, parents: JSON.parse(r.parents) as string[], pack: r.pack } : null;
 }
 
+/** The stored commits among `shas`, null for one that is not stored. 1 statement, `alone`, for up to a chunk of them. */
+export async function loadUnpushedAll(db: Db, repo: string, shas: readonly string[]): Promise<Map<string, UnpushedCommit | null>> {
+  const q = queryDb(db);
+  const out = new Map<string, UnpushedCommit | null>(shas.map((s) => [s, null]));
+  for (const part of kx.chunks([...out.keys()])) {
+    for (const r of await q.all(q.k.selectFrom("main.unpushed_commits").select(["sha", "parents", "pack"]).where("repo", "=", repo).where(kx.inList(db, "sha", part)), { alone: true })) {
+      out.set(r.sha, { repo, sha: r.sha, parents: JSON.parse(r.parents) as string[], pack: r.pack });
+    }
+  }
+  return out;
+}
+
 /**
  * Deletes the commits last kept before `before`, except those a live workspace has as its base (a rebuild of its volume is seeded
  * from it again) and those a commit that stays was packed without. Returns how many.

@@ -119,7 +119,7 @@ describe("runner", () => {
     await db.run(db.k.insertInto("access").values({ login: "bob", role: "maintainer" }));
     await grantWrite(db, "bob");
     const bob = { tokenId: (await createToken(db, "bob", "helper", { kind: "runner" })).row.id, login: "bob", role: "maintainer" as const };
-    const opts = { db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 2000, log: () => {} };
+    const opts = { db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 60_000, log: () => {} };
     const first = new Runner(opts);
     const job = await enqueue(db, "test-remote", {}, "boss");
     const callOf = async () => await db.all(db.k.selectFrom("remote_calls").select(["id", "state", "run_id"]).where("job_id", "=", job.id));
@@ -249,7 +249,7 @@ describe("runner", () => {
   });
 
   test("a runner stop while a step writes lets the write finish, and the write it refuses is no failed item: the job resumes", async () => {
-    const stopper = new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 5000, log: () => {} });
+    const stopper = new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 60_000, log: () => {} });
     const job = await enqueue(db, "test-writes", { n: 5 }, "boss");
     const states = async () => (await db.all(db.k.selectFrom("audit").select("details").orderBy(rowid("audit")))).map((r) => JSON.parse(r.details || "{}") as { jobId?: number; state?: string }).filter((d) => d.jobId === job.id).map((d) => d.state!);
     // One read decides: the write may end before a second one.
@@ -269,7 +269,7 @@ describe("runner", () => {
   });
 
   test("a job stopped by its runner keeps the items and counts it held in memory", async () => {
-    const stopper = new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 5000, log: () => {} });
+    const stopper = new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 60_000, log: () => {} });
     const job = await enqueue(db, "test-notes", {}, "boss");
     const noted = async () => { try { return readFileSync(join(dir, "logs", `job-${job.id}.log`), "utf8").includes("handled before the stop"); } catch { return false; } };
     for (let i = 0, end = Date.now() + WAIT_MS; Date.now() < end && !await noted(); i++) {

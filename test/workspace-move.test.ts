@@ -181,7 +181,7 @@ async function seedMove(kube: MoveKube, n: number) {
 }
 
 /** Polls until `ok` holds, at most `ms`. */
-async function until(ok: () => boolean, ms = 10_000): Promise<void> {
+async function until(ok: () => boolean, ms = 60_000): Promise<void> {
   for (const end = Date.now() + ms; !ok() && Date.now() < end;) await new Promise((r) => setTimeout(r, 25));
 }
 

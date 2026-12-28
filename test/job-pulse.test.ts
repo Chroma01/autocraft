@@ -161,7 +161,7 @@ test("a pulse that gets no answer fails in time: its rows are stored once, and a
   await withDb("postgres", async (db) => {
     const [id] = await running(db);
     const times = { ...pulseTimes };
-    Object.assign(pulseTimes, { everyMs: 30, staleMs: 0, answerMs: 200 });
+    Object.assign(pulseTimes, { everyMs: 30, staleMs: 0 });
     const pulse = await open(db, id!);
     const q = queryDb(db);
     try {
@@ -176,11 +176,14 @@ test("a pulse that gets no answer fails in time: its rows are stored once, and a
         await outside(() => noteJobItem(db, id!, "app", 1, "done", quiet));
         look = pulse.cancelled();
         void look.catch(quiet);
+        // Short only while nothing can answer: a slow machine's answers get the usual time.
+        pulseTimes.answerMs = 200;
         for (let i = 0; i < 2; i++) await assert.rejects(renewLeases(db), /no answer/);
+        pulseTimes.answerMs = times.answerMs;
       }, { rows: true });
       assert.equal(await look, true);
       // The statements given up on run on their old connections once the table is free: while one holds the row, a pulse passes it over.
-      for (let i = 0; i < 50 && !((await rowOf(db, id!)).progress === "half" && (await itemsOf(db, id!)).length); i++) await sleep(20);
+      for (let i = 0; i < 3_000 && !((await rowOf(db, id!)).progress === "half" && (await itemsOf(db, id!)).length); i++) await sleep(20);
       await pulse.end();
       assert.deepEqual([(await rowOf(db, id!)).progress, await itemsOf(db, id!)], ["half", [1]]);
     } finally {

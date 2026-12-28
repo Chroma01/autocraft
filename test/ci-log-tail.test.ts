@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { failureLocations } from "../src/core/failure-locations.ts";
 import { loadOwners } from "../src/owners.ts";
-import { parseJobLog, readFailure, STEP_TAIL } from "../src/task/ci-logs.ts";
+import { parseFailedLog, parseJobLog, readFailure, STEP_TAIL } from "../src/task/ci-logs.ts";
 
 const ESC = "\u001b";
 const stamp = (i: number): string => `2026-12-05T03:32:${String(i % 60).padStart(2, "0")}.6127302Z`;
@@ -35,6 +35,20 @@ test("a failed step that ends in a long summary keeps the panic's location in it
   assert.match(step.tail, /ci failed at `test`/, "the end of the step is still there");
 });
 
+test("a panic whose result was cut out of the log is not taken for the test of that name that passed in another binary", () => {
+  const log = (...end: string[]) => [
+    "test tests::a ... FAILED", "", "failures:", "", "---- tests::a stdout ----", "thread 'tests::a' panicked at b/src/lib.rs:9:5:", "boom",
+    ...Array.from({ length: 400 }, () => "x".repeat(80)), "failures:", "    tests::a", "", "test result: FAILED. 1 passed; 1 failed",
+    "     Running unittests src/lib.rs (c)", "test tests::a ... ok", ...end,
+  ].map((line) => `test\tRun tests\t${line}`).join("\n");
+  // With more output after it, the list of the failures and the line that starts the other binary are cut out too.
+  const others = Array.from({ length: 2000 }, (_, i) => `test tests::${i % 2 ? "a" : `t${i}`} ... ok`);
+  for (const end of [[], others]) {
+    const [step] = parseFailedLog(log(...end, "error: 1 target failed:", "    `-p b --lib`"));
+    assert.deepEqual(failureLocations(step!.tail).map((l) => `${l.file}:${l.line}`), ["b/src/lib.rs:9"]);
+  }
+});
+
 test("a merge car's read takes a failed check without \"gate\" in its name while the gate checks still run", async () => {
   loadOwners(() => ({ rows: [{ name: "app", owner: "acme" }], home: null }));
   const checks = {
@@ -62,8 +76,9 @@ test("a hostile huge line above a cut tail is read in bounded time", () => {
   // Many unclosed `panicked at '` on one 520 KB line made the panic pattern rescan the line once per occurrence.
   const hostile = "panicked at '".repeat(40_000);
   const log = [`${stamp(0)} ##[group]Run cargo test`, `${stamp(1)} ${hostile}`, ...Array.from({ length: 200 }, (_, i) => `${stamp(i)} ${"summary line ".repeat(5)}`), `${stamp(2)} ##[error]Process completed with exit code 1.`].join("\n");
-  const started = Date.now();
+  // CPU time: a loaded machine's waits for a processor do not count.
+  const started = process.cpuUsage();
   const [step] = parseJobLog("test", log);
   assert.ok(step && step.tail.length <= STEP_TAIL);
-  assert.ok(Date.now() - started < 2000, "the read does not grow with the square of a line's length");
+  assert.ok(process.cpuUsage(started).user < 2_000_000, "the read does not grow with the square of a line's length");
 });

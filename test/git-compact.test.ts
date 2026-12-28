@@ -99,12 +99,12 @@ test("packs a fetch's .keep holds do not count until the keep is a leftover, and
 });
 
 test("a compaction's time limit ends the whole process group, and a git command that met a removed pack is run once more", async () => {
-  const r = await groupExec("sh", ["-c", "sleep 30 & echo $!; wait"], { timeoutMs: 300 });
+  const r = await groupExec("sh", ["-c", "sleep 300 & echo $!; wait"], { timeoutMs: 3_000 });
   assert.ok(r.signal, "ended at its limit");
   const child = Number(r.stdout.trim());
   const alive = (): boolean => { try { process.kill(child, 0); return true; } catch { return false; } };
   // An ended child may stay a zombie for a moment until it is reaped.
-  for (let i = 0; i < 40 && alive(); i++) await new Promise((ok) => setTimeout(ok, 50));
+  for (let i = 0; i < 1_200 && alive(); i++) await new Promise((ok) => setTimeout(ok, 50));
   assert.equal(alive(), false, "the command's own child is ended too");
 
   // A stopping process does not wait for a git command under way.

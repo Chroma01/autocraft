@@ -42,8 +42,8 @@ export const restMergeable: RestRead = async (repo, number) => {
   return await new Promise((resolve, reject) => {
     const p = spawn("gh", args, { stdio: ["ignore", "pipe", "pipe"], timeout: 30_000, ...(env ? { env } : {}) });
     let out = "", err = "";
-    p.stdout.on("data", (d) => (out += d));
-    p.stderr.on("data", (d) => (err += d));
+    p.stdout.setEncoding("utf8").on("data", (d) => (out += d));
+    p.stderr.setEncoding("utf8").on("data", (d) => (err += d));
     p.on("error", reject);
     p.on("close", (code) => (code === 0 ? resolve(out.trim() === "true" ? "MERGEABLE" : out.trim() === "false" ? "CONFLICTING" : null) : reject(new Error(err.trim().slice(0, 200) || `gh exited ${code}`))));
   });

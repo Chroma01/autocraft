@@ -23,7 +23,7 @@ export { addFactsRows, emptyFactsRows, factsColumns, FACTS_CHUNK, loadFactsRows,
 /** A query another statement reads as one of its columns (kx.readColumns, readFactsContext `carry`). */
 export type { ColumnRead } from "../../db/kx.ts";
 export { emptyRound, loadFactsRound, roundAsks, type RoundAsks, type RoundRows } from "./facts-round.ts";
-export { addInbox, claimDueInbox, claimKept, findInbox, hasStoredEvents, inboxDue, inboxTries, mergeEventsKept, releaseFailedInbox, removeInbox, removeInboxEvents, removeInboxMany, resumeInbox, retryInbox, stuckInbox, type InboxRow, type StuckInbox } from "./inbox.ts";
+export { addInbox, claimDueInbox, claimKept, findInbox, hasStoredEvents, itemsWithPending, inboxDue, inboxTries, mergeEventsKept, releaseFailedInbox, removeInbox, removeInboxEvents, removeInboxMany, resumeInbox, retryInbox, stuckInbox, type InboxRow, type StuckInbox } from "./inbox.ts";
 export { loadSensitive, saveSensitive, type SensitiveAnswer, type SensitiveRow, type SensitiveStored, type SensitiveUnread } from "./sensitive.ts";
 export { addNotes, forgetReplyAuthor, loadMessage, markNotesRead, noteAudience, noteParticipants, unreadNotes, unrepliedMessages, withWriteAccess, type NoteRow } from "./notes.ts";
 
@@ -163,6 +163,33 @@ export async function mergeQueueRows(db: Db, repo: string): Promise<ItemRow[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("item_state").select(STATE_COLS).where("repo", "=", repo).where("merge_head", "is not", null));
   return rows.map((r) => itemRowOf(r as StateDbRow));
+}
+
+/** The repo's rows the merge train of src/train reads: those in the merge queue and those of its live entries. */
+export async function trainItemRows(db: Db, repo: string): Promise<ItemRow[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("item_state").select(STATE_COLS).where("repo", "=", repo).where((eb) => eb.or([
+    eb("merge_head", "is not", null),
+    eb("number", "in", eb.selectFrom("train_entries").select("pr").where("train_entries.repo", "=", repo).where("train_entries.state", "in", ["waiting", "riding"])),
+  ])));
+  return rows.map((r) => itemRowOf(r as StateDbRow));
+}
+
+/** The repo's open PRs that are approved for merge and not in the merge queue: on hold, asked about, or worked on. 1 statement. */
+export async function approvedUnqueued(db: Db, repo: string): Promise<{ number: number; state: State }[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("item_state").select(["number", "state"]).where("state", "in", ["waiting", "working", "asking", "parked"]).where("repo", "=", repo)
+    .where("kind", "=", "pr").where("goal", "=", "merge").where("approved_by", "is not", null).where("merge_head", "is", null).orderBy("number"), { label: "item.approvedUnqueued" });
+  return rows.map((r) => ({ number: Number(r.number), state: r.state as State }));
+}
+
+/** What people read of the last time each of these items was parked, by number. 1 statement. */
+export async function parkedLines(db: Db, repo: string, numbers: readonly number[]): Promise<Map<number, string>> {
+  if (!numbers.length) return new Map();
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("item_events").select(["number", "line"]).where("repo", "=", repo).where(kx.inList(db, "number", numbers, "bigint"))
+    .where("state_after", "=", "parked").where("state_before", "is distinct from", "parked").orderBy("id"), { label: "item.parkedLines" });
+  return new Map(rows.map((r) => [Number(r.number), r.line]));
 }
 
 /**

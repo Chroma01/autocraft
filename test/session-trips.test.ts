@@ -129,10 +129,10 @@ test("a task run's session costs statements per reply and tool call, not per pol
 });
 
 test("without wakes the same hold is polled every poll interval", { timeout: 120_000, skip: sqliteOnly("a Postgres handle always gets its wakes") }, async () => {
-  const woken = await measure({ tools: 2, holdMs: 1000, wakes: true });
-  const polled = await measure({ tools: 2, holdMs: 1000, wakes: false });
+  const woken = await measure({ tools: 2, holdMs: 2_500, wakes: true });
+  const polled = await measure({ tools: 2, holdMs: 2_500, wakes: false });
   assert.equal(polled.end, "replied");
-  console.log(`a 1 s hold: ${woken.stats.statements} statements with wakes, ${polled.stats.statements} polled`);
+  console.log(`a 2.5 s hold: ${woken.stats.statements} statements with wakes, ${polled.stats.statements} polled`);
   assert.ok(polled.stats.statements > 2 * woken.stats.statements, `polled: ${polled.stats.statements}, with wakes: ${woken.stats.statements}`);
 });
 

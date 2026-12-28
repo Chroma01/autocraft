@@ -731,6 +731,7 @@ lib-docs = { git = "https://github.com/acme/lib", rev = "${OLD}" }
   assert.equal(await highestNeeded(g, c3, [c1, c2]), c2, "on one line: the newest");
   assert.equal(await highestNeeded(g, c3, [c3, c1]), c3);
   assert.equal(await highestNeeded(g, c3, [c2, s1]), m, "on two sides of a merge: the merge that joins them");
+  assert.equal(await highestNeeded(g, c3, [c1, s1]), s1, "beside the main line, one that holds the others: not the merge, which brings c2 along");
   assert.equal(await highestNeeded(g, c3, [c2, loose]), null, "a commit off the default branch is not the train's to move");
   // A commit made after the clone (as one on a fork or a branch the cache never fetched): git cannot place it, and nothing is thrown.
   const absent = commit("absent");
@@ -800,14 +801,19 @@ test("a long run of spaces on a Depends on line is read in linear time, and trai
   const gap = " ".repeat(60_000);
   const bodies = [`Depends on${gap}x`, `## Depends on${gap}x`, `## Depends on:${gap}#${gap}x`, `## Depends on\n#1${gap}x`];
   // holdRefs is synchronous, so a timer cannot interrupt a slow one: read the bodies in a child process that the time limit can kill.
+  // The child counts the CPU time of the reading alone, so neither its start nor a loaded machine counts.
   // The old regexes needed tens of seconds on these bodies; linear ones need milliseconds.
   const script = `import { holdRefs } from ${JSON.stringify(new URL("../src/deps/text.ts", import.meta.url).href)};
     const bodies = JSON.parse((await import("node:fs")).readFileSync(0, "utf8"));
-    process.stdout.write(JSON.stringify(bodies.map((b) => holdRefs(b, { repo: "app", number: 9 }, ["app"]).length)));`;
-  const child = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", input: JSON.stringify(bodies), timeout: 10_000 });
+    const from = process.cpuUsage();
+    const found = bodies.map((b) => holdRefs(b, { repo: "app", number: 9 }, ["app"]).length);
+    process.stdout.write(JSON.stringify({ found, cpuMs: process.cpuUsage(from).user / 1000 }));`;
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", input: JSON.stringify(bodies), timeout: 120_000 });
   assert.equal(child.error, undefined, `reading the bodies did not finish within the time limit: ${child.error?.message}`);
   assert.equal(child.status, 0, child.stderr);
-  assert.deepEqual(JSON.parse(child.stdout), bodies.map(() => 0), "none of the lines is a dependency");
+  const { found, cpuMs } = JSON.parse(child.stdout) as { found: number[]; cpuMs: number };
+  assert.ok(cpuMs < 5_000, `read in ${cpuMs} ms`);
+  assert.deepEqual(found, bodies.map(() => 0), "none of the lines is a dependency");
   assert.deepEqual(numbers("Depends on #3 \nBlocked by: #5. \t"), ["app#3", "app#5"]);
   assert.deepEqual(numbers("## Depends on: ## \n- #6 \n##  \n- #7"), ["app#6"], "a heading with trailing spaces opens the section, a bare one ends it");
 });

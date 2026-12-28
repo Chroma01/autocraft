@@ -114,9 +114,10 @@ test("a node:test failure is annotated with its name without the duration, and a
   assert.equal(a!.title, "splits (a) and (b)", "the duration is dropped, the name's own parentheses kept");
   assert.match(a!.message, /AssertionError: boom/);
 
-  const start = Date.now();
+  // CPU time: a loaded machine's waits for a processor do not count.
+  const start = process.cpuUsage();
   const long = finalOutput(failed, `test at test/b.test.ts:3:1\n✖ x${" ".repeat(60_000)}y (2ms)\n`);
-  const took = Date.now() - start;
+  const took = process.cpuUsage(start).user / 1000;
   assert.ok(took < 1000, `read in ${took} ms`);
   assert.ok(long.annotations?.some((x) => x.path === "test/b.test.ts" && x.line === 3), "the long line's failure is annotated");
 });

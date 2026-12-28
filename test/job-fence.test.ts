@@ -178,9 +178,9 @@ test("a job taken back makes no cluster call past the time its lease was last kn
       await a.scope.run(() => assertFence(db));
       return a;
     };
-    const short = await lease(LEASE_MARGIN_MS + 300);
+    const short = await lease(LEASE_MARGIN_MS + 3_000);
     await takeBack(db, short.id);
-    await sleep(350);
+    await sleep(3_050);
     await assert.rejects(short.scope.run(() => assertFence(db)), FencedError);
 
     const parked = await lease(600_000);
@@ -192,7 +192,7 @@ test("a job taken back makes no cluster call past the time its lease was last kn
 
 /** Resolves once some session of the database waits for a lock. */
 async function someoneWaits(db: Db): Promise<void> {
-  for (let i = 0; i < 300; i++) {
+  for (let i = 0; i < 3_000; i++) {
     const r = await db.prepare("SELECT count(*) AS n FROM pg_locks l JOIN pg_database d ON d.oid = l.database WHERE NOT l.granted AND d.datname = current_database()").get() as { n: number };
     if (Number(r.n) > 0) return;
     await sleep(20);

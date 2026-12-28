@@ -648,6 +648,8 @@ test("a park stamps the job's saved-state version and gives up its lease, whethe
 test("with runner_park off the wait stays in the job's process", async () => {
   const s = await setup(false);
   const first = firstRun(s);
+  // On a loaded machine the run can take seconds to queue its call.
+  while (!(await s.calls()).length) await new Promise((r) => setTimeout(r, 20));
   // Past the park's wait in memory, the call is still queued and the job still runs.
   await new Promise((r) => setTimeout(r, 1500));
   assert.equal((await s.job()).state, "running");

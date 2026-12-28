@@ -959,6 +959,8 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
           row.mergeStarted = null;
           // A refusal only a person can clear takes the PR out of its car; one of an older version is not a refusal of the head.
           if (!m.canClear && row.mergeRiding?.head === m.head) row.mergeRiding = null;
+          // What is stored for the head stays: next() reads nothing of an older version's refusal or conflict.
+          if (f?.kind === "pr" && f.github.head !== m.head) break;
           row.mergeRefused = {
             head: m.head, at: event.at, reason: m.reason, canClear: m.canClear,
             ...(m.retryAt ? { retryAt: m.retryAt } : {}), ...(m.main !== undefined ? { main: m.main } : {}), ...(m.batch !== undefined ? { batch: m.batch } : {}),
@@ -968,7 +970,8 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
         }
         // The head, or its resolution, does not merge onto a car's base: next() starts a conflict task onto that base (check 13).
         case "needs-resolution": {
-          const resolution = f?.kind === "pr" && f.github.head === m.head ? f.landing.resolution : null;
+          if (f?.kind === "pr" && f.github.head !== m.head) break;
+          const resolution = f?.kind === "pr" ? f.landing.resolution : null;
           row.mergeRefused = {
             head: m.head, at: event.at, reason: `does not merge onto ${m.base.slice(0, 7)} in the merge train`, canClear: true,
             conflict: { main: m.base, commit: resolution?.commit ?? null },

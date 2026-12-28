@@ -184,8 +184,8 @@ function gitIn(dir: string, args: string[], input: string): Promise<{ code: numb
   return new Promise((ok, fail) => {
     const p = spawn("git", [...HARDENING, ...args], { env: envOf(dir), stdio: ["pipe", "pipe", "pipe"], timeout: EXEC_TIMEOUT_MS });
     let out = "", err = "";
-    p.stdout.on("data", (d) => (out += d));
-    p.stderr.on("data", (d) => (err += d));
+    p.stdout.setEncoding("utf8").on("data", (d) => (out += d));
+    p.stderr.setEncoding("utf8").on("data", (d) => (err += d));
     p.on("error", fail);
     p.on("close", (code) => ok({ code: code ?? 1, out, err }));
     p.stdin.on("error", () => {});

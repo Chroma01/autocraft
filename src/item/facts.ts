@@ -906,10 +906,11 @@ export type StoredChecksRow = { head: string; overall: string; checks: StoredChe
  * The CI summary at `head` (design 2.7 checks 15–18) from the stored checks, with the repo's optional checks read as if
  * they had not run. `unread`: no reading at this head (no row, or a row read at an older head). `unreported`: a reading at
  * this head where nothing ran, on a repo that has CI. `pending`: a check still runs, or runs we approved there have not
- * reported. `transient`: every failing check ended with a transient conclusion. The comparison with the default branch and
- * the fork-run facts are the caller's.
+ * reported. `carTests`: a merge train car tests the head before it lands, so a head whose workflow runs all ended and skipped every
+ * job not on the optional list reads green: the repo runs its CI on the cars only. `transient`: every failing check ended with a
+ * transient conclusion. The comparison with the default branch and the fork-run facts are the caller's.
  */
-export function ciSummary(o: { head: string; stored: StoredChecksRow | null; optional: readonly string[]; noCi: boolean; approvedRunsPending: boolean }): Pick<CiFacts, "head" | "state" | "total" | "running" | "failing" | "failingChecks" | "failingRunIds" | "transient"> {
+export function ciSummary(o: { head: string; stored: StoredChecksRow | null; optional: readonly string[]; noCi: boolean; approvedRunsPending: boolean; carTests?: boolean }): Pick<CiFacts, "head" | "state" | "total" | "running" | "failing" | "failingChecks" | "failingRunIds" | "transient"> {
   if (!o.stored || o.stored.head !== o.head) return { head: o.head, state: "unread", total: 0, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false };
   const isOptional = optionalMatcher(o.optional);
   const checks = o.stored.checks.filter((c) => !isOptional(c.name));
@@ -921,6 +922,7 @@ export function ciSummary(o: { head: string; stored: StoredChecksRow | null; opt
   if (failed.length || overall === "failure") state = "red";
   else if (running || o.approvedRunsPending || overall === "pending") state = "pending";
   else if (checks.some((c) => c.state === "success") || overall === "success") state = "green";
+  else if (o.carTests && checks.some((c) => c.state === "skipped" && c.run !== undefined)) state = "green";
   else state = o.noCi ? "green" : "unreported";
   return {
     head: o.head, state, total: checks.length, running, failingChecks: failed.map((c) => c.name),
@@ -2614,7 +2616,7 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
     const build = known === "unread" ? UNREAD_BUILD
       : known ? ask({ kind: "build-check", item: k, head }) : undefined;
     const raw = build ? null : ciSummary({
-      head, optional: optionalOf(k.repo), noCi: noCi.has(k.repo), approvedRunsPending: !!approval?.approved.length,
+      head, optional: optionalOf(k.repo), noCi: noCi.has(k.repo), carTests: true, approvedRunsPending: !!approval?.approved.length,
       stored: stored ? { head: stored.head_oid, overall: stored.overall, checks: parseStoredChecks(stored.checks) } : null,
     });
     const own = raw && atHead ? ownCiOf(k, head, raw, parseStoredChecks(atHead.checks), { effects, triesSince: row.triesSince }, ask) : {};
@@ -2660,9 +2662,9 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
     }
     // With a required check stuck the head counts as not reported once no queued check is left to wait for.
     const settledSum = (approvedRunsPending: boolean): typeof sum => {
-      if (!atHead) return ciSummary({ head, optional: optionalOf(k.repo), noCi: noCi.has(k.repo), approvedRunsPending, stored: null });
+      if (!atHead) return ciSummary({ head, optional: optionalOf(k.repo), noCi: noCi.has(k.repo), carTests: true, approvedRunsPending, stored: null });
       const left = stuck ? storedAt.filter((c) => !started.includes(c)) : storedAt;
-      const s = ciSummary({ head, optional: optionalOf(k.repo), noCi: noCi.has(k.repo), approvedRunsPending, stored: { head, overall: stuck ? "none" : atHead.overall, checks: left } });
+      const s = ciSummary({ head, optional: optionalOf(k.repo), noCi: noCi.has(k.repo), carTests: true, approvedRunsPending, stored: { head, overall: stuck ? "none" : atHead.overall, checks: left } });
       return stuck?.required.length && s.state !== "red" && s.running === 0 ? { ...s, state: "unreported" } : s;
     };
     const ciSum = stuck ? settledSum(!!approval?.approved.length) : sum;
@@ -3016,7 +3018,7 @@ export async function ciFacts(db: Db, item: ItemKey, head: string, redMain: Fail
   const approval = approvals.get(headOf(item.repo, item.number, head));
   const { reruns, rerunInFlight, refused } = ciEffects(effects, head, stored?.head_oid === head ? stored.fetched_at : null);
   const raw = ciSummary({
-    head, optional: optionalOf(item.repo), noCi: noCi.has(item.repo), approvedRunsPending: !!approval?.approved.length,
+    head, optional: optionalOf(item.repo), noCi: noCi.has(item.repo), carTests: true, approvedRunsPending: !!approval?.approved.length,
     stored: stored ? { head: stored.head_oid, overall: stored.overall, checks: parseStoredChecks(stored.checks) } : null,
   });
   const healthy = (l: HealthLayer): Promise<boolean> => (depsIn?.layerHealthy ?? realLayerHealthy)(l, db);

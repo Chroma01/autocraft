@@ -328,11 +328,12 @@ test("a job process hands its rows to the process that started it over its IPC c
   receivePaths(proc);
   notePath("core-inbox", { statements: 1, roundTrips: 1, ms: 1 }, { units: 1, ages: [5], oldest: 6 });
   await closed;
-  const [row, ...more] = takePaths();
-  assert.ok(row && !more.length);
-  assert.equal(row.units, job.units + 1, "the job's units and the host's");
-  assert.equal(row.statements, job.statements + 1);
-  assert.equal(row.queue_oldest_ms, job.oldest, "the larger oldest age");
+  // Rows are kept per minute, and the child may start in one minute and end in the next.
+  const rows = takePaths();
+  assert.equal(new Set(rows.map((r) => r.scope)).size, 1);
+  assert.equal(rows.reduce((n, r) => n + (r.units ?? 0), 0), job.units + 1, "the job's units and the host's");
+  assert.equal(rows.reduce((n, r) => n + r.statements, 0), job.statements + 1);
+  assert.equal(Math.max(...rows.map((r) => r.queue_oldest_ms ?? 0)), job.oldest, "the larger oldest age");
 });
 
 test("rows that arrive after the child exited but before its channel closed are still taken, and none after it closed", () => {

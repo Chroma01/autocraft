@@ -302,10 +302,12 @@ describe("github app registration", () => {
     closers.push(s.close);
     const c = await signedIn("viewer1", s.url);
     const row = async () => (await db.get(db.k.selectFrom("user_tokens").select(["token_enc", "version"]).where("login", "=", "viewer1")))!;
-    const before = await row();
+    // The sign-in's token has run out; one refreshed from here on lasts.
     await new Promise((r) => setTimeout(r, 350));
+    provider.tokenTtlMs = 8 * 3_600_000;
+    const before = await row(), refreshes = provider.refreshes;
     await c.req("/api/test/can/photocraft");
-    assert.equal(provider.refreshes, 1);
+    assert.equal(provider.refreshes, refreshes + 1);
     const after = await row();
     assert.equal(after.version, before.version + 1);
     assert.notEqual(after.token_enc, before.token_enc);

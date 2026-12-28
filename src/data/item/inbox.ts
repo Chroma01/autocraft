@@ -199,3 +199,11 @@ export async function releaseFailedInbox(db: Db, now: string): Promise<number> {
   const r = await db.write(() => q.run(q.k.updateTable("main.item_event_inbox").set({ failed_at: null, tries: 0, next_at: now }).where("failed_at", "is not", null)));
   return r.changes;
 }
+
+/** The items of `repo` with an event the reducer has yet to take, but the merge train's own events. 1 statement. */
+export async function itemsWithPending(db: Db, repo: string): Promise<Set<number>> {
+  const q = queryDb(db);
+  const rows = await q.all((q.k as any).selectFrom("main.item_event_inbox").select(kx.jsonNum(db, "event", "$.item.number").as("number")).distinct().where("failed_at", "is", null)
+    .where(kx.jsonText(db, "event", "$.item.repo"), "=", repo).where(kx.jsonText(db, "event", "$.kind"), "<>", "merge-event"), { label: "inbox.pendingItems" }) as { number: number | string }[];
+  return new Set(rows.map((r) => Number(r.number)));
+}

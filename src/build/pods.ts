@@ -633,11 +633,12 @@ export function stepMemory(s: KubeSettings, m: StepMemory | null | undefined): {
 
 /** Per plan step name, the millicores the step asks for before the environment's bounds (stepCpuOf). */
 export type StepCpu = Record<string, number>;
-/** A plan step as CPU sizing reads it; a bare name is a step without `cpuFromRequest`. */
-export type CpuStep = string | Pick<TaskStep, "name" | "cpuFromRequest" | "parallel">;
+/** A plan step as CPU sizing reads it; a bare name is a step without `cpuFromRequest` and `cpuBurst`. */
+export type CpuStep = string | Pick<TaskStep, "name" | "cpuFromRequest" | "cpuBurst" | "parallel">;
 const keyed = (plan: readonly CpuStep[]): { parallel?: string }[] => plan.map((p) => (typeof p === "string" ? {} : p));
 const stepName = (step: CpuStep): string => (typeof step === "string" ? step : step.name);
 const fromRequest = (step: CpuStep): boolean => typeof step !== "string" && !!step.cpuFromRequest;
+const bursts = (step: CpuStep): boolean => typeof step !== "string" && !!step.cpuBurst;
 /**
  * A `cpuFromRequest` step's millicores from the CPU-seconds its runs typically took: the cores that finish them within the
  * environment's testTargetSec (a soft target, never a limit), rounded up to a power of two of at least 2.
@@ -664,12 +665,13 @@ export function stepCpuOf(s: KubeSettings, sizing: { cpu: Record<string, number>
 /**
  * A plan step's CPU request in millicores: its stepCpuOf entry, at least the environment's cpuRequest (also what a step without
  * history gets) and at most its cpuLimit. A `cpuFromRequest` step without history gets half the cpuLimit, and asks for at most
- * testCpuMax cores, since test runs stop getting faster above a few cores; the cpuRequest still wins.
+ * testCpuMax cores, since test runs stop getting faster above a few cores; the cpuRequest still wins. A `cpuBurst` step asks for the
+ * cpuRequest, whatever its runs used: they used what was free.
  */
 export function stepCpu(s: KubeSettings, cpu: StepCpu | null | undefined, step: CpuStep): number {
   const floor = Math.ceil(quantity(s.cpuRequest) * 1000), cap = Math.ceil(quantity(s.cpuLimit) * 1000);
   const name = stepName(step), sized = fromRequest(step);
-  let used = cpu && Object.hasOwn(cpu, name) ? cpu[name]! : sized ? cap / 2 : 0;
+  let used = bursts(step) ? 0 : cpu && Object.hasOwn(cpu, name) ? cpu[name]! : sized ? cap / 2 : 0;
   if (sized) used = Math.min(used, s.testCpuMax * 1000);
   return Math.min(cap, Math.max(floor, Number.isFinite(used) ? Math.ceil(used) : 0));
 }
@@ -745,30 +747,32 @@ export function runCpu(s: KubeSettings, cpu: StepCpu | null | undefined, steps: 
  */
 export function widestRun(s: KubeSettings, cpu: StepCpu | null | undefined, plan: readonly CpuStep[]): { steps: number; cpuLimitM: number } {
   const runs = parallelRuns(keyed(plan));
-  const limit = (step: CpuStep): number => stepCpuLimitM(s, stepCpu(s, cpu, step));
+  const limit = (step: CpuStep): number => stepCpuLimitM(s, stepCpu(s, cpu, step), bursts(step));
   return {
     steps: Math.max(1, ...runs.map((r) => r.length)),
     cpuLimitM: Math.max(0, ...plan.map(limit), ...runs.map((r) => r.reduce((n, i) => n + limit(plan[i]!), 0))),
   };
 }
 
+/** The CPU limit of a `cpuBurst` step, in requests. */
+export const BURST_FACTOR = 4;
 /**
- * A plan step container's CPU limit in millicores for a request of `requestM`: twice the request, at most the environment's
- * cpuLimit and never below the request. Builds and test runs stop getting faster a little above the cores they ask for, and an
+ * A plan step container's CPU limit in millicores for a request of `requestM`: twice the request (BURST_FACTOR times for a `burst`),
+ * at most the environment's cpuLimit and never below the request. Builds and test runs stop getting faster a little above the cores they ask for, and an
  * unbounded step takes CPU its node promised to other pods.
  */
-export const stepCpuLimitM = (s: KubeSettings, requestM: number): number =>
-  Math.max(requestM, Math.min(2 * requestM, Math.ceil(quantity(s.cpuLimit) * 1000)));
+export const stepCpuLimitM = (s: KubeSettings, requestM: number, burst = false): number =>
+  Math.max(requestM, Math.min((burst ? BURST_FACTOR : 2) * requestM, Math.ceil(quantity(s.cpuLimit) * 1000)));
 /**
- * The cargo job and Rust test-thread counts of a plan step container with a request of `requestM` millicores: the request's
- * cores, for each variable the step's own env (`env`) does not set, so a repository that pins one keeps its value. (nextest
+ * The cargo job and Rust test-thread counts of a plan step container for `cpuM` millicores, its request or a `cpuBurst` step's limit: that
+ * many cores, for each variable the step's own env (`env`) does not set, so a repository that pins one keeps its value. (nextest
  * follows the container's CPU quota by itself.) With CARGO_BUILD_JOBS set here, AUTOCRAFT_RUSTC_DROP_JOBS carries the same
  * value: the rustc wrappers drop CARGO_BUILD_JOBS while it still equals it, because sccache keys a compile on every CARGO_*
  * variable and a pod-size-dependent value would split the compile cache from the CI runners' entries and between pod sizes;
  * the launcher reads it back as the job count the run had (stepJobs).
  */
-export function stepThreadEnv(requestM: number, env: Record<string, string>): Record<string, string> {
-  const n = String(Math.max(1, Math.ceil(requestM / 1000)));
+export function stepThreadEnv(cpuM: number, env: Record<string, string>): Record<string, string> {
+  const n = String(Math.max(1, Math.ceil(cpuM / 1000)));
   const out: Record<string, string> = {};
   if (!Object.hasOwn(env, "CARGO_BUILD_JOBS")) Object.assign(out, { CARGO_BUILD_JOBS: n, AUTOCRAFT_RUSTC_DROP_JOBS: n });
   if (!Object.hasOwn(env, "RUST_TEST_THREADS")) out.RUST_TEST_THREADS = n;
@@ -782,17 +786,17 @@ export function stepJobs(env: readonly { name: string; value?: string }[] | unde
 }
 /**
  * A container's resources in a step pod; `extraMemory` bytes (the in-memory warm target) are added to its memory request and
- * limit. `cpuM`: a plan step's CPU request in millicores (stepCpu, at most the pod's cpuCap), whose limit is stepCpuLimitM;
+ * limit. `cpu`: a plan step's CPU request (stepCpu, at most the pod's cpuCap) and limit (stepCpuLimitM) in millicores;
  * without one (the AutoCraft-image warm containers), the environment's cpuRequest (at most `cap`) and cpuLimit.
  */
-function stepResources(s: KubeSettings, m: StepMemory | null | undefined, extraMemory = 0, cpuM?: number, cap?: number): Resources {
+function stepResources(s: KubeSettings, m: StepMemory | null | undefined, extraMemory = 0, cpu?: { requestM: number; limitM: number }, cap?: number): Resources {
   const mem = stepMemory(s, m);
   const memory = (q: string) => (extraMemory ? String(Math.ceil(quantity(q) + extraMemory)) : q);
   const ephemeral = { requests: s.ephemeralRequest, limits: s.ephemeralLimit };
-  if (cpuM !== undefined) {
+  if (cpu) {
     return {
-      requests: { cpu: `${cpuM}m`, memory: memory(mem.request), "ephemeral-storage": ephemeral.requests },
-      limits: { cpu: `${stepCpuLimitM(s, cpuM)}m`, memory: memory(mem.limit), "ephemeral-storage": ephemeral.limits },
+      requests: { cpu: `${cpu.requestM}m`, memory: memory(mem.request), "ephemeral-storage": ephemeral.requests },
+      limits: { cpu: `${cpu.limitM}m`, memory: memory(mem.limit), "ephemeral-storage": ephemeral.limits },
     };
   }
   const requestCpu = cap === undefined ? s.cpuRequest : `${Math.min(cap, Math.ceil(quantity(s.cpuRequest) * 1000))}m`;
@@ -1163,10 +1167,11 @@ export function stepPod(c: PodCtx, image: string, appImage: string, plan: TaskSt
     // A step from the group's first `postgres` step on runs beside the sidecar, which the reservation counts within it.
     const beside = pg && group.steps.indexOf(i) >= pgFirst ? pgM : 0;
     const cpuM = par?.includes(i) ? parCpu[par.indexOf(i)]! : Math.min(c.cpuCap === undefined ? Infinity : Math.max(RUN_MIN_CPU_M, c.cpuCap - beside), stepCpu(c.s, c.cpu, step));
-    return container(stepContainer(i), image, stepResources(c.s, c.memory, extraMemory ?? copyMemory ?? 0, cpuM), {
+    const limitM = stepCpuLimitM(c.s, cpuM, step.cpuBurst);
+    return container(stepContainer(i), image, stepResources(c.s, c.memory, extraMemory ?? copyMemory ?? 0, { requestM: cpuM, limitM }), {
       command: ["/bin/sh", "-c", writing && ci ? WARM_STEP_WRAPPER : cached(step) ? CACHE_STEP_WRAPPER : STEP_WRAPPER, "step", String(stepCap(c.s, step)), ...step.cmd],
       workingDir: ci ? checkout : "/src",
-      env: [...envList({ ...stepThreadEnv(cpuM, env), ...env }), ...(writing && cached(step) ? writerEnv(c.s.writerSecret!, "SCCACHE_WEBDAV_USERNAME", "SCCACHE_WEBDAV_PASSWORD") : [])],
+      env: [...envList({ ...stepThreadEnv(step.cpuBurst ? limitM : cpuM, env), ...env }), ...(writing && cached(step) ? writerEnv(c.s.writerSecret!, "SCCACHE_WEBDAV_USERNAME", "SCCACHE_WEBDAV_PASSWORD") : [])],
       volumeMounts: mounts,
     });
   });

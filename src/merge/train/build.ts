@@ -15,8 +15,9 @@
 // A PR whose head AutoCraft's clone cannot read (a fetch cut off partway can leave the commit without objects under it, and a ref on
 // the commit keeps later fetches from bringing them) has the clone repaired for that head (src/build/clone-repair.ts); one that stays
 // unreadable waits for the next car (LaterPr `unreadable`), and the car is built from the others.
+import { haveGithubCommit } from "../../build/clone-commit.ts";
 import { cloneIncompleteText, GIT_READ_ERROR, repairClone, type RepairFetch } from "../../build/clone-repair.ts";
-import { ghNameOf, ownerOf } from "../../owners.ts";
+import { coAuthorTrailer } from "./authors.ts";
 import type { BatchGit } from "../batch-git.ts";
 import type { BuiltCar, CarFixLookup, ResolutionLookup } from "./types.ts";
 
@@ -26,6 +27,8 @@ export type BuildInput = {
   repo: string;
   /** The commit the car is built on: the tip of the car below, or the default branch. */
   base: string;
+  /** Whether the clone has the base, brought in when it lacks it (commits.ts baseLookup); absent: it is only looked for. */
+  haveBase?: (sha: string) => Promise<boolean>;
   /** In build order; a PR that conflicts onto the commits before it and has no resolution at that base is left out (`unresolved`). */
   prs: readonly BuildPr[];
   /** The committer of the merge commits, and the author of those of PRs with no entry in `authors`. */
@@ -127,7 +130,7 @@ export async function buildBurst(git: BatchGit, input: BurstInput): Promise<Buil
 }
 
 async function buildLayers(git: BatchGit, input: BurstInput, spent: Spent): Promise<BuiltBurst> {
-  if (!await git.hasCommit(input.base)) throw new Error(`the car base ${short(input.base)} is not in the cache`);
+  if (!await (input.haveBase ? input.haveBase(input.base) : git.hasCommit(input.base))) throw new Error(`the car base ${short(input.base)} is not in the cache`);
   const cars: BurstCar[] = [];
   const later: LaterPr[] = [];
   const unresolved: BuiltCar["unresolved"] = [];
@@ -143,7 +146,7 @@ async function buildLayers(git: BatchGit, input: BurstInput, spent: Spent): Prom
   const take = async (into: BurstCar["merged"], pr: BuildPr, merged: string, via: string | null, carSide = false): Promise<void> => {
     const queued = input.authors?.get(pr.number);
     const author = queued?.head === pr.head ? { name: queued.name, email: queued.email } : undefined;
-    const coAuthor = author && author.email !== input.who.email ? `\nCo-authored-by: ${input.who.name} <${input.who.email}>\n` : "";
+    const trailer = coAuthorTrailer(author, input.who), coAuthor = trailer && `\n${trailer}\n`;
     // The car fix carries the PR's merge (and its resolution) in its tree; one that does not merge here leaves the PR as it was.
     const fix = input.fix ? await input.fix(pr.number, pr.head, cur) : null;
     const fixed = fix ? await git.mergeTree(cur, fix.commit) : null;
@@ -273,7 +276,7 @@ async function buildLayers(git: BatchGit, input: BurstInput, spent: Spent): Prom
 async function headMissing(git: BatchGit, repo: string, head: string, fetch?: RepairFetch): Promise<{ why: string; unreadable: boolean } | null> {
   if (!await git.hasCommit(head)) {
     try {
-      if (!await git.fetchCommit(ownerOf(repo), ghNameOf(repo), head)) return { why: `its head ${short(head)} is not on GitHub any more`, unreadable: false };
+      if (!await haveGithubCommit(git, repo, head)) return { why: `its head ${short(head)} is not on GitHub any more`, unreadable: false };
     } catch (e) {
       return { why: `its head ${short(head)} could not be fetched: ${firstLine(e)}`, unreadable: false };
     }

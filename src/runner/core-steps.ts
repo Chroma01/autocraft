@@ -9,7 +9,8 @@ import { gate, gateDeps as realGateDeps, type GateDeps } from "../task/gate.ts";
 import { effectWritersInstalled, installEffectWriters, runOutbox, sendEffect, type EffectSender } from "../effects/outbox.ts";
 import { coreWriters } from "../effects/writers.ts";
 import type { EffectKind } from "../effects/contract.ts";
-import { mergeAdapter, type MergeAdapter, type MergeEvent, type MergeJob, type MergePass } from "../merge/adapter.ts";
+import type { MergeAdapter, MergeEvent, MergeJob, MergePass } from "../merge/adapter.ts";
+import { engineAdapter } from "../train/engine.ts";
 import { queueStatusEffects } from "../prstatus/write.ts";
 import { queueMergeCheckEffects } from "../merge/check.ts";
 import { KINDS } from "../task/kinds/index.ts";
@@ -65,7 +66,7 @@ export type StepReport = { did: number; note?: string };
 /**
  * The seams below the core steps: Task Runner turns and workspace pods (`session`), the gate's lint, push check and push
  * (`gate`), the effect sender (`send`), the merge mechanics (`merge`), the layers' health checks (`probe`) and the GitHub
- * reader of the CI read (`querier`). Each absent one is the real one (`sessionDeps`, `gateDeps`, `sendEffect`, `mergeAdapter`,
+ * reader of the CI read (`querier`). Each absent one is the real one (`sessionDeps`, `gateDeps`, `sendEffect`, `engineAdapter`,
  * `probeLayers`, a GraphQL `Client`), except `probe` when a fake `session` is given and `querier` when a fake `send` is given:
  * the simulator and the smoke scenario check no real layer and read no real GitHub. `querier` null reads no CI. `now` is the clock the steps stamp what
  * happens after their start with (a claim, a run's end, a merge pass's events); the wall clock when absent. `kinds` replaces
@@ -925,7 +926,7 @@ export async function mergeStep(db: Db, now: string, deps?: Partial<CoreDeps>, o
   if (o.repo === undefined) await wakeMergeLanes(db, MERGE_WAKE_KINDS, now, now);
   const lane = await claimMergeLane(db, { holder, at: now, leaseUntil: new Date(Date.parse(now) + MERGE_LANE_LEASE_MS).toISOString(), kinds: MERGE_WAKE_KINDS, faultStep: PASS_STEPS.merge, ...(o.repo !== undefined ? { repo: o.repo } : {}) });
   if (!lane) return { did: 0, note: NO_LANE_DUE };
-  const merge = deps?.merge ?? mergeAdapter;
+  const merge = deps?.merge ?? engineAdapter();
   let applied = 0;
   // The events of one pass share the facts' repo-wide reads (src/item/pass-reads.ts), and a pass whose time is up stops at its
   // next clean point (between rounds, between places told), leaving its lane due at once.

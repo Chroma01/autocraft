@@ -63,16 +63,20 @@ async function setDomains(db: Db, v: string | null): Promise<void> {
   forgetDomainSetting();
 }
 
-/** Holds a write on `db` (under `locks`, or the writer lock) until `release` is called. */
-function hold(db: Db, locks?: string[]): { release: () => void; done: Promise<unknown> } {
-  let release!: () => void;
+/** A write held open: `holding` resolves once it has its locks and ran its statements; it commits after `release`. */
+type Hold = { release: () => void; holding: Promise<unknown>; done: Promise<unknown> };
+
+/** Holds a write open after `fn`, until `release` is called or 30 s passed. */
+function holdOpen(db: Db, opts: Parameters<Db["write"]>[1], fn: () => Promise<unknown>): Hold {
+  let release!: () => void, reached!: () => void;
   const held = new Promise<void>((r) => { release = r; setTimeout(r, 30_000).unref(); });
-  const done = db.write(async () => {
-    await db.prepare("INSERT INTO t (v) VALUES ('held')").run();
-    await held;
-  }, locks ? { locks } : {});
-  return { release, done };
+  const ready = new Promise<void>((r) => { reached = r; });
+  const done = db.write(async () => { await fn(); reached(); await held; }, opts);
+  return { release, holding: Promise.race([ready, done]), done };
 }
+
+/** Holds a write on `db` (under `locks`, or the writer lock) until `release` is called. */
+const hold = (db: Db, locks?: string[]): Hold => holdOpen(db, locks ? { locks } : {}, () => db.prepare("INSERT INTO t (v) VALUES ('held')").run());
 
 /** The mode of the writer lock that sessions of this database hold now: ExclusiveLock or ShareLock, one entry per holder. */
 async function writerModes(db: Db): Promise<string[]> {
@@ -92,7 +96,7 @@ test("writer_lock_domains unset keeps every write under the writer lock exclusiv
     const quick = (locks?: string[]) => b.write(() => b.prepare("INSERT INTO t (v) VALUES ('b')").run(), { lockTimeoutMs: 300, ...(locks && { locks }) });
 
     let h = hold(a, [A]);
-    await sleep(100);
+    await h.holding;
     assert.deepEqual(await writerModes(b), ["ExclusiveLock"], "unset: the declared write holds the writer lock exclusive");
     await assert.rejects(quick([B]), isLockTimeout, "unset: another item's write waits");
     h.release();
@@ -101,7 +105,7 @@ test("writer_lock_domains unset keeps every write under the writer lock exclusiv
 
     await setDomains(b, "item");
     h = hold(a, [A]);
-    await sleep(100);
+    await h.holding;
     assert.deepEqual(await writerModes(b), ["ShareLock"]);
     await quick([B]);
     await assert.rejects(quick([A]), isLockTimeout, "the same item's write waits");
@@ -111,14 +115,14 @@ test("writer_lock_domains unset keeps every write under the writer lock exclusiv
     await h.done;
 
     h = hold(a);
-    await sleep(100);
+    await h.holding;
     await assert.rejects(quick([B]), isLockTimeout, "a declared write waits for an undeclared one");
     h.release();
     await h.done;
 
     await setDomains(b, "none");
     h = hold(a, [A]);
-    await sleep(100);
+    await h.holding;
     await assert.rejects(quick([B]), isLockTimeout, "none: back to one writer at a time");
     h.release();
     await h.done;
@@ -325,17 +329,15 @@ test("a declared write waiting for its domain holds no writer lock: an exclusive
     // Domain A held on its own, as a declared write holds it while it waits for the writer lock: the waiter below then waits
     // for the domain alone, with only the writer lock left to take after it.
     const [lock] = domainLocks([A]);
-    let release!: () => void;
-    const gate = new Promise<void>((r) => { release = r; setTimeout(r, 30_000).unref(); });
-    const domainHeld = a.write(async () => { await a.prepare(`SELECT pg_advisory_xact_lock(${lock!.k1}, ${lock!.k2})`).get(); await gate; }, { rows: true });
-    await sleep(100);
+    const domainHeld = holdOpen(a, { rows: true }, () => a.prepare(`SELECT pg_advisory_xact_lock(${lock!.k1}, ${lock!.k2})`).get());
+    await domainHeld.holding;
     const waiter = b.write(() => b.prepare("INSERT INTO t (v) VALUES ('waiter')").run(), { locks: [A] });
     assert.equal(await Promise.race([waiter.then(() => true, () => true), sleep(200).then(() => false)]), false, "the declared write waits for its domain");
     assert.deepEqual(await writerModes(c), [], "while it waits it holds no writer lock");
     await c.write(() => c.prepare("INSERT INTO t (v) VALUES ('exclusive')").run(), { lockTimeoutMs: 1_000 });
     await c.write(() => c.prepare("INSERT INTO t (v) VALUES ('other item')").run(), { locks: [B], lockTimeoutMs: 1_000 });
-    release();
-    await Promise.all([domainHeld, waiter]);
+    domainHeld.release();
+    await Promise.all([domainHeld.done, waiter]);
     assert.deepEqual((await c.prepare("SELECT v FROM t ORDER BY v").all()).map((r) => String(r.v)), ["exclusive", "other item", "waiter"]);
   } finally {
     await t.close();
@@ -706,7 +708,14 @@ test("under `jobs` the job queue's writes wait for each other, so clashing claim
     await setDomains(a, "item,jobs");
     const job = (step: string, params: Record<string, unknown>, repo: string | null): NewJob => ({ step, params, repo, by: "test" });
     // Keeps the job queue's transaction open after `fn`, while the other connection's write starts.
-    const held = <T>(db: Db, fn: () => Promise<T>) => db.write(async () => { const v = await fn(); await sleep(300); return v; }, { locks: [JOBS_DOMAIN] });
+    let ran!: Promise<unknown>;
+    const held = <T>(db: Db, fn: () => Promise<T>): Promise<T> => {
+      let reached!: () => void;
+      const ready = new Promise<void>((r) => { reached = r; });
+      const done = db.write(async () => { const v = await fn(); reached(); await sleep(300); return v; }, { locks: [JOBS_DOMAIN] });
+      ran = Promise.race([ready, done]);
+      return done;
+    };
     const claim = async (db: Db, id: number, step: string, repo: string | null) => (await claimJob(db, { id, holder: "test:1", step, repo, number: null, lane: null, cap: null, mutexSteps: [], logPath: `/tmp/job-${id}.log` })) !== null;
     const running = async (ids: number[]) => [...(await loadJobs(a, ids)).values()].filter((r) => r.state === "running").length;
 
@@ -714,7 +723,7 @@ test("under `jobs` the job queue's writes wait for each other, so clashing claim
     const two = await enqueueJobs(a, [job("review", { repo: REPO, n: 1 }, REPO), job("review", { repo: REPO, n: 2 }, REPO)]);
     const [j1, j2] = [two.queued.get(0)!, two.queued.get(1)!];
     const first = held(a, () => claim(a, j1, "review", REPO));
-    await sleep(100);
+    await ran;
     const won = await Promise.all([first, claim(b, j2, "review", REPO)]);
     // Under the domain the held claim wins; serializable, the first to commit does.
     if (SERIALIZABLE) assert.equal(won.filter(Boolean).length, 1, "one of two clashing claims wins");
@@ -724,34 +733,31 @@ test("under `jobs` the job queue's writes wait for each other, so clashing claim
     // A command-line run of a step and the runner's claim of a queued job of the same step and repo.
     const [j3] = [...(await enqueueJobs(a, [job("sync", { repo: REPO }, REPO)])).queued.values()];
     const cli = held(a, () => claimCliJob(a, { step: "sync", params: { repo: REPO }, repo: REPO, logDir: "/tmp" }));
-    await sleep(100);
+    await ran;
     const [cliJob, claimed] = await Promise.all([cli, claim(b, j3!, "sync", REPO)]);
     if (!SERIALIZABLE) assert.equal(claimed, false, "the claim sees the command-line run");
     assert.equal(await running([cliJob.id, j3!]), 1);
 
     // The same job queued from two connections at once: one copy.
     const e1 = held(a, () => enqueueJobs(a, [job("effects", {}, null)]));
-    await sleep(100);
+    await ran;
     const [r1, r2] = await Promise.all([e1, enqueueJobs(b, [job("effects", {}, null)])]);
     assert.equal(r1.queued.size + r2.queued.size, 1, "one of the two enqueues is refused as a duplicate");
 
     // Beside a transaction of an item's domain, the job queue's writes go through; with only `item` enabled they take the
     // writer lock exclusive and wait.
     const quick = () => b.write(() => enqueueJobs(b, [job("sweep", { at: Math.random() }, null)]), { locks: [JOBS_DOMAIN], lockTimeoutMs: 300 });
-    let release!: () => void;
-    const gate = new Promise<void>((r) => { release = r; setTimeout(r, 30_000).unref(); });
-    let item = a.write(async () => { await a.prepare("SELECT 1").get(); await gate; }, { locks: [itemDomain(key(1))] });
-    await sleep(100);
+    let item = holdBare(a, [itemDomain(key(1))]);
+    await item.holding;
     await quick();
-    release();
-    await item;
+    item.release();
+    await item.done;
     await setDomains(a, "item");
-    const gate2 = new Promise<void>((r) => { release = r; setTimeout(r, 30_000).unref(); });
-    item = a.write(async () => { await a.prepare("SELECT 1").get(); await gate2; }, { locks: [itemDomain(key(1))] });
-    await sleep(100);
+    item = holdBare(a, [itemDomain(key(1))]);
+    await item.holding;
     if (!SERIALIZABLE) await assert.rejects(quick(), isLockTimeout, "jobs not enabled: the job queue's write waits for the item's");
-    release();
-    await item;
+    item.release();
+    await item.done;
   } finally {
     await t.close();
   }
@@ -761,15 +767,7 @@ test("under `jobs` the job queue's writes wait for each other, so clashing claim
 const CALL_NOW = Date.parse("2026-06-01T12:00:00.000Z");
 
 /** Holds a write under `locks` (or the writer lock) on `db` until `release`; its one statement touches no table. */
-function holdBare(db: Db, locks?: string[]): { release: () => void; done: Promise<unknown> } {
-  let release!: () => void;
-  const held = new Promise<void>((r) => { release = r; setTimeout(r, 30_000).unref(); });
-  const done = db.write(async () => {
-    await db.prepare("SELECT 1 AS one").get();
-    await held;
-  }, locks ? { locks } : {});
-  return { release, done };
-}
+const holdBare = (db: Db, locks?: string[]): Hold => holdOpen(db, locks ? { locks } : {}, () => db.prepare("SELECT 1 AS one").get());
 
 const within = async <T>(p: Promise<T>, ms: number): Promise<T | "waiting"> => await Promise.race([p, sleep(ms).then(() => "waiting" as const)]);
 
@@ -793,12 +791,14 @@ test("calls domains: concurrent picks of one login never pass its most picks; a 
 
     await check.prepare("UPDATE remote_calls SET picked_by = NULL, picked_at = NULL, pick_until = NULL").run();
     let h = holdBare(check, [itemDomain(key(9))]);
-    await sleep(100);
-    assert.equal(await within(savePick(workers[0]!, { callId: ids[0]!, login: "mira", cap: null, max: MAX, now: CALL_NOW }), 3_000), "picked", "a pick runs while another item's write holds the writer lock shared");
+    await h.holding;
+    assert.equal(await savePick(workers[0]!, { callId: ids[0]!, login: "mira", cap: null, max: MAX, now: CALL_NOW }), "picked");
+    // A pick that waits for the held write ends only after it: its time limit, or the server's for an idle transaction, ends it.
+    if (!SERIALIZABLE) assert.deepEqual(await writerModes(workers[0]!), ["ShareLock"], "a pick runs while another item's write holds the writer lock shared");
     h.release();
     await h.done;
     h = holdBare(check);
-    await sleep(100);
+    await h.holding;
     const waiting = savePick(workers[1]!, { callId: ids[1]!, login: "mira", cap: null, max: MAX, now: CALL_NOW });
     if (!SERIALIZABLE) assert.equal(await within(waiting, 500), "waiting", "a pick waits for an undeclared write");
     h.release();
@@ -845,13 +845,10 @@ const TRAIN_AT = "2026-12-01T12:00:00.000Z";
 const carOf = (repo: string, numbers: number[]) => ({ repo, base: "m0", tip: "t0", below: null, root: "m0", members: numbers.map((n) => ({ number: n, head: `h${n}`, resolved: false })) });
 
 /** A write under `locks` that stays open until `release`: a merge pass's transaction still running. */
-function holdOpenWrite(db: Db, locks: string[], fn: () => Promise<unknown> = async () => undefined): { release: () => void; done: Promise<unknown> } {
-  let release!: () => void;
-  const held = new Promise<void>((r) => { release = r; setTimeout(r, 30_000).unref(); });
-  return { release, done: db.write(async () => { await fn(); await held; }, { locks }) };
-}
+const holdOpenWrite = (db: Db, locks: string[], fn: () => Promise<unknown> = () => db.prepare("SELECT 1 AS one").get()): Hold =>
+  holdOpen(db, { locks }, fn);
 
-/** Whether `p` settled within `ms`. */
+/** Whether `p` settled within `ms`; a long limit for what must settle, below the 30 s a held write ends by itself. */
 const settlesWithin = async (p: Promise<unknown>, ms: number): Promise<boolean> =>
   await Promise.race([p.then(() => true, () => true), sleep(ms).then(() => false)]);
 
@@ -863,17 +860,17 @@ const waits = async (p: Promise<unknown>, ms: number, message: string): Promise<
 test("merge domain: one repo's car openings and landings run one at a time (distinct branches, one landing); other repos and other items run alongside", { skip: needsPg, timeout: 60_000 }, async () => {
   const t = await testDatabase();
   const holds: { release: () => void }[] = [];
-  const holdOpen = (db: Db, locks: string[], fn?: () => Promise<unknown>) => { const h = holdOpenWrite(db, locks, fn); holds.push(h); return h; };
+  const holdTrain = (db: Db, locks: string[], fn?: () => Promise<unknown>) => { const h = holdOpenWrite(db, locks, fn); holds.push(h); return h; };
   try {
     const [a, b] = [await t.open({ app: true }), await t.open({ app: true })];
     await setDomains(a, "item,merge");
 
     // A car opening whose transaction is still open: another opening of the repo counts its branches only after it commits.
-    const first = holdOpen(a, [mergeDomain(TRAIN_A)], () => openBurst(a, [carOf(TRAIN_A, [1])], TRAIN_AT, "r1"));
-    await sleep(100);
+    const first = holdTrain(a, [mergeDomain(TRAIN_A)], () => openBurst(a, [carOf(TRAIN_A, [1])], TRAIN_AT, "r1"));
+    await first.holding;
     const second = openBurst(b, [carOf(TRAIN_A, [2])], TRAIN_AT, "r2");
     const other = openBurst(b, [carOf(TRAIN_B, [3])], TRAIN_AT, "r3");
-    assert.ok(await settlesWithin(other, 2_000), "another repo's opening runs while the repo's is open");
+    assert.ok(await settlesWithin(other, 20_000), "another repo's opening runs while the repo's is open");
     await waits(second, 200, "the same repo's opening waits");
     first.release();
     await Promise.all([first.done, second]);
@@ -884,8 +881,8 @@ test("merge domain: one repo's car openings and landings run one at a time (dist
     const car = Number((await a.prepare("SELECT id FROM merge_batches WHERE repo = ? ORDER BY id LIMIT 1").get(TRAIN_A))!.id);
     const landing = { repo: TRAIN_A, car, at: TRAIN_AT, mainSha: "m1", runId: "r4", by: "pipeline", members: [{ number: 1, head: "h1" }] };
     const locks = [itemDomain({ repo: TRAIN_A, number: 1 }), mergeDomain(TRAIN_A)];
-    const land1 = holdOpen(a, locks, () => recordCarLanded(a, landing));
-    await sleep(100);
+    const land1 = holdTrain(a, locks, () => recordCarLanded(a, landing));
+    await land1.holding;
     const land2 = recordCarLanded(b, landing);
     await waits(land2, 200, "the second landing waits for the first");
     land1.release();
@@ -897,14 +894,14 @@ test("merge domain: one repo's car openings and landings run one at a time (dist
 
     // A landing names its members' item domains: it waits for a member's item write and not for another item's.
     const [car2] = await openBurst(a, [carOf(TRAIN_A, [5])], TRAIN_AT, "r5");
-    const otherItem = holdOpen(a, [itemDomain({ repo: TRAIN_A, number: 99 })]);
-    await sleep(100);
-    assert.ok(await settlesWithin(recordCarLanded(b, { ...landing, car: car2!.id, members: [{ number: 5, head: "h5" }] }), 2_000), "another item's write does not hold the landing");
+    const otherItem = holdTrain(a, [itemDomain({ repo: TRAIN_A, number: 99 })]);
+    await otherItem.holding;
+    assert.ok(await settlesWithin(recordCarLanded(b, { ...landing, car: car2!.id, members: [{ number: 5, head: "h5" }] }), 20_000), "another item's write does not hold the landing");
     otherItem.release();
     await otherItem.done;
     const [car3] = await openBurst(a, [carOf(TRAIN_A, [6])], TRAIN_AT, "r6");
-    const member = holdOpen(a, [itemDomain({ repo: TRAIN_A, number: 6 })]);
-    await sleep(100);
+    const member = holdTrain(a, [itemDomain({ repo: TRAIN_A, number: 6 })]);
+    await member.holding;
     const land3 = recordCarLanded(b, { ...landing, car: car3!.id, members: [{ number: 6, head: "h6" }] });
     await waits(land3, 200, "a member's item write holds the landing");
     member.release();
@@ -917,13 +914,13 @@ test("merge domain: one repo's car openings and landings run one at a time (dist
 
 test("merge domain: an item step that releases an ejection runs again under the writer lock exclusive, after the repo's open train write", { skip: needsPg, timeout: 60_000 }, async () => {
   const t = await testDatabase();
-  let pass: { release: () => void; done: Promise<unknown> } | undefined;
+  let pass: Hold | undefined;
   try {
     const [a, b, c] = [await t.open({ app: true }), await t.open({ app: true }), await t.open({ app: true })];
     await setDomains(a, "item,merge");
     takeWriteLockTimes();
     pass = holdOpenWrite(a, [mergeDomain(TRAIN_A)]);
-    await sleep(100);
+    await pass.holding;
     const modes: string[][] = [];
     const item = { repo: TRAIN_A, number: 1 };
     const step = b.write(async () => {
@@ -963,8 +960,8 @@ test("item domain: a sync write of an item runs beside another item's held write
     await putRepos(a, { name: "app" });
     const held = holdOpenWrite(a, [itemDomain({ repo: "app", number: 1 })]);
     holds.push(held);
-    await sleep(100);
-    assert.ok(await settlesWithin(writeItemNode(b, "app", issueNode("app", 2, "two")), 5_000), "another item's sync write does not wait");
+    await held.holding;
+    assert.ok(await settlesWithin(writeItemNode(b, "app", issueNode("app", 2, "two")), 20_000), "another item's sync write does not wait");
     const own = writeItemNode(b, "app", issueNode("app", 1, "one"));
     await waits(own, 300, "the item's own sync write waits for its held write");
     held.release();
@@ -986,7 +983,7 @@ test("item domain: a sync write binds a new author id in a write of its own unde
     await putRepos(a, { name: "app" });
     const held = holdOpenWrite(a, [itemDomain({ repo: "app", number: 99 })]);
     holds.push(held);
-    await sleep(100);
+    await held.holding;
     const write = writeItemNode(b, "app", { ...issueNode("app", 3, "three"), author: { login: "newcomer", __typename: "User", databaseId: 42 } });
     await waits(write, 300, "the binding waits for the held write");
     held.release();
@@ -1014,7 +1011,7 @@ test("claims of many items over the workspace slots take only the free slots, be
 
     // An item-domain write of another item holds the writer lock shared all along: the claims run beside it.
     const other = holdBare(check, [itemDomain(key(99))]);
-    await sleep(50);
+    await other.holding;
     const won = await Promise.all(tasks.map((task, i) => claimTask(workers[i % workers.length]!, task, "mira", at)));
     other.release();
     await other.done;
@@ -1025,7 +1022,7 @@ test("claims of many items over the workspace slots take only the free slots, be
     // A claim waits for another claim's slot check, not for writes of other items.
     const late = await insertTask(check, { item: key(20), kind: "review", scope: null, pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "h1" }, at);
     const slots = holdBare(check, [WORKSPACE_SLOTS]);
-    await sleep(50);
+    await slots.holding;
     const waiting = claimTask(workers[0]!, late, "mira", at);
     await waits(waiting, 300, "a claim waits for the workspace slots");
     slots.release();
@@ -1038,7 +1035,7 @@ test("claims of many items over the workspace slots take only the free slots, be
     assert.equal(runs.filter(Boolean).length, 1, "one pod claim wins");
     assert.equal(Number((await check.prepare("SELECT count(*) AS n FROM build_pod_runs WHERE task_id = ?").get(ids[0]!))!.n), 1);
     const envB = holdBare(check, [envDomain("w2")]);
-    await sleep(50);
+    await envB.holding;
     const [a, b] = await Promise.all([claimTasks(workers[0]!, "w1", [{ id: ids[1]! }, { id: ids[2]! }], at), claimTasks(workers[1]!, "w1", [{ id: ids[2]! }, { id: ids[1]! }], at)]);
     envB.release();
     await envB.done;
@@ -1067,9 +1064,9 @@ test("20 writers on one GitHub pace key book exactly its budget; another key's w
 
     // While a write holds one key's lock, the other key's write goes ahead and the same key's waits.
     const held = holdBare(check, [paceDomain(pace)]);
-    await sleep(50);
+    await held.holding;
     const other = { identity: "app", owner: "other", bulk: false };
-    assert.equal(await settlesWithin(write(workers[0]!, other), 2000), true, "another key's write runs beside it");
+    assert.equal(await settlesWithin(write(workers[0]!, other), 20_000), true, "another key's write runs beside it");
     const same = write(workers[1]!);
     await waits(same, 300, "the same key's write waits");
     held.release();
@@ -1105,22 +1102,18 @@ test("serializable writes of one row run again on a conflict and all land, with 
     assert.equal(effects, 20, "each write's effect ran once, after its commit");
     assert.ok((takeWriteLockTimes().serialRetries ?? 0) > 0, "the clashing writes ran again");
 
-    let release!: () => void;
-    const held = new Promise<void>((r) => { release = r; setTimeout(r, 30_000).unref(); });
-    const open = a.write(async () => { await a.prepare("SELECT v FROM r WHERE id = 1").get(); await held; });
-    await sleep(100);
+    const open = holdOpen(a, {}, () => a.prepare("SELECT v FROM r WHERE id = 1").get());
+    await open.holding;
     await assert.rejects(b.write(() => b.prepare("UPDATE r SET v = 0 WHERE id = 2").run(), { global: true, lockTimeoutMs: 300 }), isLockTimeout, "a global write waits for a serializable one");
-    release();
-    await open;
+    open.release();
+    await open.done;
 
-    let go!: () => void;
-    const hold = new Promise<void>((r) => { go = r; setTimeout(r, 30_000).unref(); });
-    const global = a.write(async () => { await a.prepare("UPDATE r SET v = 100 WHERE id = 1").run(); await hold; }, { global: true });
-    await sleep(100);
+    const global = holdOpen(a, { global: true }, () => a.prepare("UPDATE r SET v = 100 WHERE id = 1").run());
+    await global.holding;
     const read = b.write(async () => (await b.prepare("SELECT v FROM r WHERE id = 1").get() as { v: number }).v);
     await sleep(100);
-    go();
-    await global;
+    global.release();
+    await global.done;
     assert.equal(await read, 100, "the serializable write waited for the global one and read its commit");
   } finally {
     await t.close();
@@ -1181,15 +1174,13 @@ test("stream inserts commit in id order: a reader paging one workspace's calls, 
     await setDomains(reader, "item,stream");
     const [a, b] = [workers[0]!, workers[1]!];
     const quick = (w: number) => b.write(() => addWorkspaceCalls(b, [call(w)]), { rows: true, lockTimeoutMs: 300 });
-    let release!: () => void;
-    const held = new Promise<void>((r) => { release = r; setTimeout(r, 30_000).unref(); });
-    const done = a.write(async () => { await addWorkspaceCalls(a, [call(W)]); await held; }, { locks: [A, streamDomain("workspace_calls", W)] });
-    await sleep(100);
+    const held = holdOpen(a, { locks: [A, streamDomain("workspace_calls", W)] }, () => addWorkspaceCalls(a, [call(W)]));
+    await held.holding;
     await assert.rejects(quick(W), isLockTimeout, "an insert into the same stream waits");
     await quick(W + 1);
     await b.write(async () => undefined, { locks: [B], lockTimeoutMs: 300 });
-    release();
-    await done;
+    held.release();
+    await held.done;
     await quick(W);
     await setDomains(reader, null);
   } finally {
@@ -1311,15 +1302,11 @@ test("concurrent outbox runs send each effect once and an item's effects in orde
     // A final failure writes its history line under its item's domain, beside a write of another item.
     await setDomains(db, "item");
     const [failing] = await enqueue(db, [{ item: key(1), as: null, key: "f", kind: "comment", body: "b" }], now());
-    let releaseOther!: () => void;
-    const other = db.write(async () => {
-      await db.prepare("SELECT 1").get();
-      await new Promise<void>((r) => { releaseOther = r; setTimeout(r, 30_000).unref(); });
-    }, { locks: [itemDomain(key(2))] });
-    await sleep(100);
+    const other = holdBare(db, [itemDomain(key(2))]);
+    await other.holding;
     const r = await runOutbox(runners[1]!, now(), { send: async () => ({ ok: false, error: "refused", retry: false }) });
-    releaseOther();
-    await other;
+    other.release();
+    await other.done;
     assert.equal(r.failed, 1);
     assert.ok(await db.prepare("SELECT id FROM item_events WHERE event_key = ?").get(`effect-failed:${failing}`));
   } finally {

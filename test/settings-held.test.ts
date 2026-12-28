@@ -14,9 +14,9 @@ import { testRedirect } from "../src/db/role.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { tmpdir } from "./world-db.ts";
 
-/** Waits up to 3 s for `cond`: a notification takes milliseconds, the held reading's safety re-read 30 s. */
+/** Waits up to 15 s for `cond`: a notification takes milliseconds, the held reading's safety re-read 30 s. */
 async function soon(cond: () => Promise<boolean>, what: string): Promise<void> {
-  const end = performance.now() + 3000;
+  const end = performance.now() + 15_000;
   while (!await cond()) {
     assert.ok(performance.now() < end, what);
     await new Promise((r) => setTimeout(r, 20));

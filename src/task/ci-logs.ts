@@ -2,7 +2,7 @@
 // or, while the run goes on, two per failed check of it (its job's log and step list). The text is the PR's own CI output,
 // so it is untrusted data wherever it goes next (a prompt frames it as such).
 import type { Gh } from "../github/gh.ts";
-import { locatedLines } from "../core/failure-locations.ts";
+import { CUT_NOTE, locatedLines } from "../core/failure-locations.ts";
 import { optionalMatcher } from "../core/optional-checks.ts";
 import { slugOf } from "../owners.ts";
 
@@ -135,8 +135,6 @@ const LOCATED_LINE = 400;
 const LOCATED_ROOM = 1000;
 /** Lines above the tail searched for located lines: the log is untrusted and can be millions of lines long. */
 const LOCATED_SCAN = 20_000;
-/** The line between the located lines kept and the tail. */
-export const CUT_NOTE = "[... log cut: the lines above name where it failed; the end of the step follows ...]";
 
 /**
  * The last `cap` characters of lines [from, to). A step often ends in a long summary (one test filter line can take the whole tail), so

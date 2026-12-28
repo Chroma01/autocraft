@@ -275,7 +275,7 @@ const READY_SCAN = 4;
 /**
  * Dispatches queued jobs to the job workers (the runner's start pass under job_host `workers`): each row's job becomes claimable
  * (claimReady) at `rank`, its place in the claim order. A job already dispatched keeps its `dispatched_at` and takes the new rank;
- * a job that left the queue meanwhile is untouched. One statement per 500 rows under the job queue's domain; once a write that
+ * a job that left the queue meanwhile is untouched. One batch per 500 rows under the job queue's domain; once a write that
  * dispatched a job commits, a NOTIFY on JOBS_READY_CHANNEL wakes the workers (Db.afterCommit); new ranks alone wake nobody.
  * Returns the rows changed.
  */
@@ -287,15 +287,20 @@ export async function dispatchJobs(db: Db, rows: readonly { id: number; rank: nu
     let n = 0, fresh = false;
     for (const part of kx.batches([...rows])) {
       const [first, ...rest] = part as [{ id: number; rank: number }, ...{ id: number; rank: number }[]];
-      const changed = await q.all(q.k.updateTable("jobs").set((eb) => {
+      const ranked = q.k.updateTable("jobs").set((eb) => {
         // The ranks as integer literals, so Postgres reads the CASE as a number; the ids are bound.
         let rank = eb.case("id").when(first.id).then(eb.lit(Math.trunc(first.rank)));
         for (const r of rest) rank = rank.when(r.id).then(eb.lit(Math.trunc(r.rank)));
-        return { dispatched_at: eb.fn.coalesce("dispatched_at", eb.val(at)), dispatch_rank: rank.end() };
-      }).where(kx.inList(q, "id", part.map((r) => r.id), "bigint")).where("state", "=", "queued").returning("dispatched_at"));
-      n += changed.length;
-      // A job dispatched now has this call's time; one dispatched before keeps its own.
-      fresh ||= changed.some((r) => r.dispatched_at === at);
+        return { dispatch_rank: rank.end() };
+      }).where(kx.inList(q, "id", part.map((r) => r.id), "bigint")).where("state", "=", "queued");
+      // Update already dispatched jobs first so a new dispatch is counted only once.
+      // Equal timestamps cannot distinguish a new dispatch from a rank change.
+      const [reranked, dispatched] = await q.batch([
+        ranked.where("dispatched_at", "is not", null),
+        ranked.where("dispatched_at", "is", null).set({ dispatched_at: at }),
+      ]);
+      n += reranked!.changes + dispatched!.changes;
+      fresh ||= dispatched!.changes > 0;
     }
     if (fresh) db.afterCommit(() => db.notify(JOBS_READY_CHANNEL, ""));
     return n;

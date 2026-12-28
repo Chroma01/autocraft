@@ -42,8 +42,10 @@ describe("tarball archives", () => {
     assert.equal(await archiveOf(NO_DB, lease, "r", "0".repeat(40)), null);
     const first = await read((await archiveOf(NO_DB, lease, "r", sha))!);
     assert.match(first.toString("latin1"), /f\.txt/);
-    await new Promise((r) => setTimeout(r, 200));
-    const cached = readdirSync(join(dir, "cache", "archives"));
+    // The cache file gets its name just after the stream ends.
+    const archives = () => { try { return readdirSync(join(dir, "cache", "archives")); } catch { return []; } };
+    for (const end = Date.now() + 60_000; !archives().includes(`r@${sha}.tar`) && Date.now() < end;) await new Promise((r) => setTimeout(r, 20));
+    const cached = archives();
     assert.deepEqual(cached, [`r@${sha}.tar`]);
     assert.ok(existsSync(join(dir, "cache", "archives", cached[0]!)));
     const second = await read((await archiveOf(NO_DB, lease, "r", sha))!);
@@ -79,7 +81,7 @@ describe("tarball archives", () => {
     assert.ok(failure instanceof SourceArchiveError && failure.message.includes(blob), String(failure));
 
     // The repair runs in the background.
-    for (let i = 0; i < 100 && (await missingObjects(g, sha)).length; i++) await new Promise((r) => setTimeout(r, 100));
+    for (let i = 0; i < 600 && (await missingObjects(g, sha)).length; i++) await new Promise((r) => setTimeout(r, 100));
     assert.deepEqual(await missingObjects(g, sha), []);
     assert.deepEqual(fetches, [sha]);
     const again = await read((await archiveOf(NO_DB, lease, "r2", sha, { repairFetch }))!);

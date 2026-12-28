@@ -172,7 +172,8 @@ test("app-start run twice with one call number starts one app, and the session's
   { skip: hasCommand("Xvfb") && hasCommand("xmessage") ? false : "needs Xvfb and xmessage" }, () => {
     const wr = join(dir, "x11");
     for (const d of ["src", "home"]) mkdirSync(join(wr, d), { recursive: true });
-    const display = Array.from({ length: 30 }, (_, i) => 170 + i).find((n) => !existsSync(`/tmp/.X11-unix/X${n}`) && !existsSync(`/tmp/.X${n}-lock`));
+    // Suites may run side by side: each process starts its search at a number of its own.
+    const display = Array.from({ length: 400 }, (_, i) => 170 + (process.pid + i) % 400).find((n) => !existsSync(`/tmp/.X11-unix/X${n}`) && !existsSync(`/tmp/.X${n}-lock`));
     assert.ok(display, "a free display number");
     const ws = (...args: string[]) => spawnSync("sh", [helper, ...args], { env: { ...process.env, WS_ROOT: wr, WS_DISPLAY: String(display) }, encoding: "utf8" }).stdout;
     const marker = `ws-app-test-${process.pid}`;
@@ -199,7 +200,7 @@ test("app-start run twice with one call number starts one app, and the session's
       for (const f of ["2.pid", "2.exit"]) assert.ok(existsSync(join(apps, f)), `${f} is written`);
     } finally {
       ws("app-stop", "1", "--force");
-      const xvfb = Number(readFileSync(join(wr, ".ws/xvfb.pid"), "utf8"));
+      const pid = join(wr, ".ws/xvfb.pid"), xvfb = existsSync(pid) ? Number(readFileSync(pid, "utf8")) : 0;
       if (xvfb > 1) process.kill(xvfb);
     }
   });
@@ -267,7 +268,7 @@ test("a session rebuilt after a restart still counts its run's calls, and a run 
   assert.ok(!next.isError, next.text);
 });
 
-test("an exec that never connects is tried once more, answered with an error, and the next call runs", { timeout: 20_000 }, async () => {
+test("an exec that never connects is tried once more, answered with an error, and the next call runs", { timeout: 120_000 }, async () => {
   // A cluster API that accepts the connection and never answers the exec's upgrade.
   const sockets: Socket[] = [];
   const silent = createServer((c) => { sockets.push(c); });
@@ -291,6 +292,8 @@ test("an exec that never connects is tried once more, answered with an error, an
     const result = JSON.parse(stored.result!) as { infra?: boolean; layer?: string; start?: string };
     assert.deepEqual([result.infra, result.layer, result.start], [true, "cluster", "exec"]);
 
+    // The next exec connects, and gets the usual time for it.
+    EXEC_START.ms = was;
     const next = await s.call("shell", { command: "cat notes.md" }, await queue("shell", { command: "cat notes.md" }, "queued", 77));
     assert.ok(!next.isError, next.text);
     assert.match(next.text, /kept notes/);

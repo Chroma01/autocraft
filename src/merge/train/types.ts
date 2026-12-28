@@ -344,7 +344,13 @@ export type CarCiState = "none" | "approval" | "pending" | "failed" | "green";
  */
 export type OwnCi = { state: "running"; since: string } | { state: "ended"; since: string; passed: boolean };
 
-export type CarCiReading = { state: CarCiState; runs: CarRun[]; first: FirstFailure | null; at: string; ended: boolean; unreported?: string[]; untested?: true; conflicts?: boolean | null; ownCi?: OwnCi };
+/**
+ * The failed checks of a red tip on which a job failed in its setup (ci.ts setupFailures): `checks` failed there, before any of the
+ * repo's code ran, or only follow such a failure; `other` are the rest.
+ */
+export type SetupFailures = { checks: string[]; other: string[] };
+
+export type CarCiReading = { state: CarCiState; runs: CarRun[]; first: FirstFailure | null; at: string; ended: boolean; unreported?: string[]; untested?: true; conflicts?: boolean | null; ownCi?: OwnCi; setup?: SetupFailures };
 
 /**
  * How a rerun of a car's failed jobs went: `started` (a rerun runs, or may: the car waits for it), `again` (nothing started and the
@@ -441,6 +447,8 @@ export type FailureFacts = {
   failing: FailingTest[] | "unread";
   /** The failures are all the repo's known flakes (src/merge/flakes.ts). */
   knownFlake: boolean;
+  /** Every new failure is a job that failed in its setup, or follows one, and the car's rerun is not used. Absent: not so. */
+  setup?: true;
   /**
    * Culprits the trace or the triage session named; else the triage session's or the culprit call's answer: `asking` while the call
    * runs, `flake` when either judged a flake, `none` when neither named a PR (the session's `unclear` included).
@@ -464,9 +472,9 @@ export type FailureFacts = {
  * fixes the car where the fix is clear, and the car is rebuilt with the fix. `requeue`: PRs whose earlier ejection was wrong, back to the queue.
  */
 export type FailureVerdict =
-  | { kind: "wait"; why: "below-running" | "culprit-call" | "log-unread" | "rerun-running" | "tip-run" | "main-rerun" }
+  | { kind: "wait"; why: "below-running" | "culprit-call" | "log-unread" | "rerun-running" | "setup-rerun" | "tip-run" | "main-rerun" }
   | { kind: "car-fix" }
-  | { kind: "rerun"; why: "known-flake" | "model-flake" | "single"; runIds: number[]; requeue?: number[] }
+  | { kind: "rerun"; why: "known-flake" | "model-flake" | "setup" | "single"; runIds: number[]; requeue?: number[] }
   | { kind: "eject"; culprits: Culprit[] }
   | { kind: "split"; parts: CarMember[][]; requeue?: number[] }
   | { kind: "outside"; failing: FailingTest[] };

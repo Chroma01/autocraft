@@ -5,27 +5,21 @@
 //
 // The logs, titles and diffs are the PRs' own text: the prompt frames them as data, and only the suspects' numbers and confidences
 // leave the reply for the car's summary, the ejection rows and the item; the model's one-line reasons go to the job log only.
-import { callQueue } from "../../agents/call.ts";
-import { finishCallRun } from "../../agents/runs.ts";
 import { loadItems, refKey } from "../../data/mirror/index.ts";
-import { ensurePrompts } from "../../data/prompts/index.ts";
 import * as runners from "../../data/runners/index.ts";
 import type { Db } from "../../db/index.ts";
-import { failureLocations } from "../../core/failure-locations.ts";
-import { claudeArgs, claudeParts, claudePromptOf, withoutTaskBudget } from "../../prompts/index.ts";
-import { peekCall } from "../../remote/calls.ts";
-import { callLevel } from "../../remote/level.ts";
-import { tierOfModel } from "../../remote/mode.ts";
+import { failureLocations, type Location } from "../../core/failure-locations.ts";
 import type { CiFailure } from "../../task/ci-logs.ts";
 import type { BatchGit } from "../batch-git.ts";
 import { MAX_LOCATIONS, MAX_SUSPECTS, suspects } from "../batch-blame.ts";
-import { parseCulpritReply, sureFlake, sureSuspects, type CulpritAnswer, type CulpritAsk, type CulpritCheck, type CulpritPr } from "./culprit-ask.ts";
+import { FORGEABLE_NOTE, parseCulpritReply, sureFlake, sureSuspects, type CulpritAnswer, type CulpritAsk, type CulpritCheck, type CulpritPr } from "./culprit-ask.ts";
+import { lookAtRead, queueRead, type QueuedRead } from "./queued-read.ts";
 import type { Car, Culprit } from "./types.ts";
 
 export const CULPRIT_PROMPT = "merge.culprit";
 
 /** Where a queued read stands: `waiting` while queued or running; `done` with its answer (null when the reply did not parse); `failed`. */
-export type CulpritRead = { state: "waiting" } | { state: "done"; answer: CulpritAnswer | null } | { state: "failed"; error: string };
+export type CulpritRead = QueuedRead<CulpritAnswer>;
 
 /**
  * Queues a read and looks at it; tests replace them. `asked` gives the PRs the call was asked about (the red car's and those of the
@@ -37,53 +31,32 @@ export type CulpritCalls = {
   asked?: (db: Db, callId: number) => Promise<number[] | null>;
 };
 
-/** The call is queued for the item core's merge step, not for the job that queues it: the job ends with its pass and the call outlives it. */
-async function queueCulprit(db: Db, ask: CulpritAsk): Promise<number> {
-  await ensurePrompts(db);
-  const p = claudePromptOf(CULPRIT_PROMPT);
-  const model = p.models[0]!;
-  const parts = claudeParts(CULPRIT_PROMPT, [ask], false, true);
-  const items = ask.prs.map((x) => ({ repo: ask.repo, number: x.number }));
-  const tier = tierOfModel(model);
-  const args = claudeArgs(CULPRIT_PROMPT, model, false, undefined, parts.system);
-  return await runners.enqueueCall(db, {
-    promptId: CULPRIT_PROMPT, promptVersion: parts.version, tier, effort: p.effort, askedModel: model, items, level: await callLevel(db, items[0]!),
-    maxAttempts: p.limits.attempts, job: { jobId: null, step: "merge", stage: 6, cls: callQueue(CULPRIT_PROMPT).cls, repo: ask.repo },
-    bundle: {
-      promptId: CULPRIT_PROMPT, promptVersion: parts.version, tier, effort: p.effort, timeoutSeconds: p.limits.timeoutSeconds, maxTurns: null,
-      stdin: parts.stdin, system: parts.system, mounts: [], mcpServers: [], keepSession: false,
-      hints: { claude: { args: withoutTaskBudget(args) } },
-    },
-  });
-}
-
 export const modelCulpritCalls: CulpritCalls = {
-  ask: queueCulprit,
-  read: async (db, id, members) => {
-    const o = await peekCall(db, id);
-    if (o.state === "waiting") return o;
-    if (o.state === "unclaimed") return { state: "failed", error: "the call was not taken" };
-    await finishCallRun(db, o);
-    if (o.state === "failed") return { state: "failed", error: o.error };
-    return { state: "done", answer: parseCulpritReply(o.text, members) ?? null };
-  },
-  // queueCulprit records the asked PRs as the call's items.
+  ask: (db, ask) => queueRead(db, CULPRIT_PROMPT, [ask], ask.repo, ask.prs.map((x) => x.number), ask.forgeable && FORGEABLE_NOTE),
+  read: (db, id, members) => lookAtRead(db, id, (text) => parseCulpritReply(text, members)),
+  // queueRead records the asked PRs as the call's items.
   asked: async (db, id) => {
     const items = (await runners.loadCalls(db, [id])).get(id)?.items;
     return items?.length ? items.map((i) => i.number) : null;
   },
 };
 
-/** The log tails of a failure as one text, for the trace. */
-const tailsOf = (f: CiFailure): string => f.checks.flatMap((c) => c.steps.map((s) => s.tail)).join("\n");
+/** The first `max` locations a failure names, for the trace. Each step is read alone: what one says of a test is not of another's. */
+const locationsOf = (f: CiFailure, max: number): Location[] => {
+  const all = f.checks.flatMap((c) => c.steps.flatMap((s) => failureLocations(s.tail, max)));
+  return [...new Map(all.map((l) => [`${l.file}:${l.line}`, l])).values()].slice(0, max);
+};
+
+/** Whether the failure names a location, without which the trace reads no commit. */
+export const traceable = (f: CiFailure): boolean => locationsOf(f, 1).length > 0;
 
 /**
  * The PRs the failure's locations trace to in red car `car` (no model): a blamed line in exactly one member's commits, or a located
  * file only one member changed. None when the trace names none, all of the members of a car of several, or more than MAX_SUSPECTS:
- * a trace that broad is no trace. The one PR of a car of one is named when a location traces to it.
+ * a trace that broad is no trace. `gone`: commits that are nowhere any more (batch-blame.ts suspects). The one PR of a car of one is named when a location traces to it.
  */
-export async function traceCulprits(git: BatchGit, car: Car, failure: CiFailure): Promise<Culprit[]> {
-  const found = await suspects(git, { base_sha: car.base, commit_sha: car.tip }, car.members.map((m) => ({ number: m.number, head_oid: m.head })), failureLocations(tailsOf(failure), MAX_LOCATIONS));
+export async function traceCulprits(git: BatchGit, car: Car, failure: CiFailure, gone?: ReadonlySet<string>): Promise<Culprit[]> {
+  const found = await suspects(git, { base_sha: car.base, commit_sha: car.tip }, car.members.map((m) => ({ number: m.number, head_oid: m.head })), locationsOf(failure, MAX_LOCATIONS), gone);
   if (!found.size || (car.members.length > 1 && found.size >= car.members.length) || found.size > MAX_SUSPECTS) return [];
   return car.members.filter((m) => found.has(m.number)).map((m) => ({ number: m.number, head: m.head, car: car.id, source: "trace" as const, reason: found.get(m.number)! }));
 }
@@ -93,8 +66,8 @@ const filesOf = (diff: string): string[] => [...new Set([...diff.matchAll(/^diff
 /**
  * The read's input for red car `car` and the cars stacked above it that failed too (`above`, bottom first), or null when the red car's
  * failure has no log to read (only check names): the read would have nothing to compare. `failures` holds each car's failure by id; a
- * car above with none adds its PRs and no checks. Each PR's diff is its change against its own car's base (`base...head`); one git
- * cannot give is sent empty.
+ * car above with none adds its PRs and no checks. Each PR's diff is its change against its own car's base (`base...head`); throws
+ * when git cannot give one, since a PR sent with no changes would leave another to be named.
  */
 export async function culpritAsk(db: Db, git: BatchGit, car: Car, above: readonly Car[], failures: ReadonlyMap<number, CiFailure>): Promise<CulpritAsk | null> {
   const cars = [car, ...above];
@@ -107,8 +80,7 @@ export async function culpritAsk(db: Db, git: BatchGit, car: Car, above: readonl
   const prs: CulpritPr[] = [];
   for (const [i, c] of cars.entries()) {
     for (const m of c.members) {
-      const r = await git.git(["diff", "--no-renames", `${c.base}...${m.head}`]);
-      const diff = r.code === 0 ? r.stdout : "";
+      const diff = await git.must(["diff", "--no-renames", "--no-ext-diff", "--no-textconv", `${c.base}...${m.head}`]);
       prs.push({ number: m.number, car: i + 1, title: items.get(refKey(c.repo, m.number))?.title ?? "", files: filesOf(diff), diff });
     }
   }

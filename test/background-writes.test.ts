@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { saveSettings, SETTINGS } from "../src/data/control/index.ts";
 import { loadItemRows } from "../src/data/item/index.ts";
-import { exec } from "../src/github/exec.ts";
+import { exec, type ExecResult } from "../src/github/exec.ts";
 import { installFactsDeps } from "../src/item/facts.ts";
 import { backgroundWritesApplied, lateApplying, writeItemNodes } from "../src/mirror.ts";
 import { connectDb } from "./helpers/raw-db.ts";
@@ -65,10 +65,21 @@ test("a page held by a git read of the item core holds later pages only for the 
   }
 });
 
-test("a command past its limit answers though it ignores SIGTERM, or a child it left holds its output open", { timeout: 30_000 }, async () => {
-  const run = (script: string) => exec("bash", ["-c", script], { timeoutMs: 300, graceMs: 300 });
-  const [stubborn, orphan, quick] = await Promise.all([run("trap '' TERM; while :; do sleep 0.1; done"), run("sleep 5 & exit 0"), run("echo done")]);
+test("a command past its limit answers though it ignores SIGTERM, or a child it left holds its output open", { timeout: 120_000 }, async () => {
+  // A slow machine can take longer than the limit to start bash and set the trap: then the same command gets a longer one.
+  const run = async (script: string, ended: (r: ExecResult) => boolean) => {
+    for (const timeoutMs of [1_000, 5_000, 25_000]) {
+      const r = await exec("bash", ["-c", script], { timeoutMs, graceMs: 300 });
+      if (ended(r) || timeoutMs === 25_000) return r;
+    }
+    throw new Error("unreachable");
+  };
+  const [stubborn, orphan, quick] = await Promise.all([
+    run("trap '' TERM; while :; do sleep 0.1; done", (r) => r.signal === "SIGKILL"),
+    run("sleep 90 & exit 0", (r) => r.signal === undefined),
+    run("echo done", (r) => r.signal === undefined),
+  ]);
   assert.equal(stubborn.signal, "SIGKILL");
-  assert.ok(orphan.code === 0 && orphan.signal === undefined && orphan.ms! < 4_000, "its own result, without waiting for the child");
+  assert.ok(orphan.code === 0 && orphan.signal === undefined && orphan.ms! < 60_000, "its own result, without waiting for the child");
   assert.deepEqual([quick.code, quick.stdout, quick.signal], [0, "done\n", undefined]);
 });

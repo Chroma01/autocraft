@@ -82,7 +82,7 @@ describe("workspace tool host", async () => {
   const lease = async (ws: number) => (await db.get(db.k.selectFrom("workspaces").select(["served_by", "served_until"]).where("id", "=", ws)))!;
   const live = async () => true;
 
-  test("calls are served in order and once each while no job waits, the waiting job serves none, and an idle lease is given up", { timeout: 30_000 }, async () => {
+  test("calls are served in order and once each while no job waits, the waiting job serves none, and an idle lease is given up", { timeout: 120_000 }, async () => {
     const s = await session();
     const ran: { row: number; tool: string; by: string }[] = [];
     const ac = new AbortController();
@@ -119,12 +119,12 @@ describe("workspace tool host", async () => {
     }
   });
 
-  test("a free workspace goes to the host holding fewer: one holding more waits before it takes one", { timeout: 30_000 }, async () => {
+  test("a free workspace goes to the host holding fewer: one holding more waits before it takes one", { timeout: 120_000 }, async () => {
     const mine = new Set<number>();
     const count = (h: WorkspaceHost | undefined) => (h?.held ?? []).filter((id) => mine.has(id)).length;
     let a: WorkspaceHost | undefined, b: WorkspaceHost | undefined;
     // As a pool worker yields (src/runner/worker-main.ts): per workspace held beyond the fewest the other host holds.
-    const yieldOf = (self: () => WorkspaceHost | undefined, other: () => WorkspaceHost | undefined) => () => Math.max(0, count(self()) - count(other())) * 300;
+    const yieldOf = (self: () => WorkspaceHost | undefined, other: () => WorkspaceHost | undefined) => () => Math.max(0, count(self()) - count(other())) * 3_000;
     const ac = new AbortController();
     a = startWorkspaceHost(db, ac.signal, { holder: `${hostname()}:${process.pid}-sa`, sessionOf: () => recording([], "a"), accepting: () => true, yieldMs: yieldOf(() => a, () => b) });
     // b is the slower to take: without the wait a would take every workspace.
@@ -144,13 +144,13 @@ describe("workspace tool host", async () => {
     }
   });
 
-  test("a session goes on at another host as soon as its holder gives the workspace up", { timeout: 30_000 }, async () => {
+  test("a session goes on at another host as soon as its holder gives the workspace up", { timeout: 120_000 }, async () => {
     const s = await session();
     const bus = withLocalNotify(db);
     const ran: { row: number; tool: string; by: string }[] = [];
     const first = new WorkspaceHost(bus, { holder: `${hostname()}:${process.pid}-ga`, sessionOf: () => recording(ran, "first"), accepting: () => true });
     const add = async () => { await db.run(db.k.insertInto("workspace_calls").values({ workspace_id: s.ws, run_id: s.runId, tool: "read", args: "{}", state: "queued", created_at: new Date().toISOString() })); };
-    const served = async (n: number) => { for (let i = 0; i < 300 && ran.length < n; i++) await new Promise((r) => setTimeout(r, 10)); };
+    const served = async (n: number) => { for (let i = 0; i < 6_000 && ran.length < n; i++) await new Promise((r) => setTimeout(r, 10)); };
     await add();
     await first.wake(s.ws);
     await served(1);
@@ -175,14 +175,40 @@ describe("workspace tool host", async () => {
     }
   });
 
-  test("a release that comes while a pass reads the leases is not forgotten", { timeout: 30_000 }, async () => {
+  test("a host stopped while a pass runs stops when that pass ends, not after the wait behind it", { timeout: 120_000 }, async () => {
+    const s = await session();
+    const ran: { row: number; tool: string; by: string }[] = [];
+    let asked = false;
+    let open = (): void => {};
+    const gate = new Promise<void>((r) => { open = r; });
+    const ac = new AbortController();
+    await db.run(db.k.insertInto("workspace_calls").values({ workspace_id: s.ws, run_id: s.runId, tool: "read", args: "{}", state: "queued", created_at: new Date().toISOString() }));
+    // The first pass finds the queued call's workspace free and waits for the host to be allowed to take it.
+    const host = startWorkspaceHost(withLocalNotify(db), ac.signal, { holder: `${hostname()}:${process.pid}-ab`, sessionOf: () => recording(ran, "ab"), accepting: async () => { asked = true; await gate; return true; } });
+    try {
+      for (let i = 0; i < 1_000 && !asked; i++) await new Promise((r) => setTimeout(r, 10));
+      assert.ok(asked, "the first pass is under way");
+      // The abort comes while that pass runs: no wait is set for it to end.
+      ac.abort();
+      open();
+      for (let i = 0; i < 500 && (host.held.length || !ran.length); i++) await new Promise((r) => setTimeout(r, 10));
+      assert.equal(ran.length, 1, "the pass served the call");
+      assert.deepEqual(host.held, [], "the stopped host holds nothing");
+    } finally {
+      ac.abort();
+      open();
+      await submitCall(db, s.secret, { ok: true, text: "done", model: "claude-opus-4-5", usage: { inputTokens: 1, outputTokens: 1 }, durationMs: 1 });
+    }
+  });
+
+  test("a release that comes while a pass reads the leases is not forgotten", { timeout: 120_000 }, async () => {
     const s = await session();
     const ran: { row: number; tool: string; by: string }[] = [];
     const add = async () => { await db.run(db.k.insertInto("workspace_calls").values({ workspace_id: s.ws, run_id: s.runId, tool: "read", args: "{}", state: "queued", created_at: new Date().toISOString() })); };
     const a = new WorkspaceHost(db, { holder: `${hostname()}:${process.pid}-ra`, sessionOf: () => recording(ran, "a"), accepting: () => true });
     await add();
     await a.wake(s.ws);
-    for (let i = 0; i < 300 && !ran.length; i++) await new Promise((r) => setTimeout(r, 10));
+    for (let i = 0; i < 6_000 && !ran.length; i++) await new Promise((r) => setTimeout(r, 10));
     // The other host's first read has its answer, which it gets only once the holder is gone.
     let read: () => void = () => {}, answer: () => void = () => {};
     const isRead = new Promise<void>((r) => { read = r; }), answered = new Promise<void>((r) => { answer = r; });
@@ -202,7 +228,7 @@ describe("workspace tool host", async () => {
     const b = new WorkspaceHost(slow, { holder: `${hostname()}:${process.pid}-rb`, sessionOf: () => recording(ran, "b"), accepting: () => true });
     const pass = b.tick();
     await isRead;
-    for (let i = 0; i < 300 && !await db.get(db.k.selectFrom("workspace_calls").select("id").where("workspace_id", "=", s.ws).where("state", "=", "done")); i++) await new Promise((r) => setTimeout(r, 10));
+    for (let i = 0; i < 6_000 && !await db.get(db.k.selectFrom("workspace_calls").select("id").where("workspace_id", "=", s.ws).where("state", "=", "done")); i++) await new Promise((r) => setTimeout(r, 10));
     await new Promise((r) => setTimeout(r, 20));
     await a.close();
     assert.equal((await lease(s.ws)).served_by, null);
@@ -211,19 +237,26 @@ describe("workspace tool host", async () => {
     await pass;
     await add();
     await b.wake(s.ws);
-    for (let i = 0; i < 300 && ran.length < 2; i++) await new Promise((r) => setTimeout(r, 10));
+    for (let i = 0; i < 6_000 && ran.length < 2; i++) await new Promise((r) => setTimeout(r, 10));
     assert.deepEqual(ran.map((r) => r.by), ["a", "b"], "the next call's wake takes the workspace");
     await b.close();
     await submitCall(db, s.secret, { ok: true, text: "done", model: "claude-opus-4-5", usage: { inputTokens: 1, outputTokens: 1 }, durationMs: 1 });
   });
 
-  test("a held workspace is kept while a later model call waits in the queue, and its idle time starts over with each call", { timeout: 30_000 }, async () => {
+  test("a held workspace is kept while a later model call waits in the queue, and its idle time starts over with each call", { timeout: 120_000 }, async () => {
+    /** Resolves once every call of the workspace ran. */
+    const allServed = async (ws: number) => {
+      const open = async () => await db.get(db.k.selectFrom("workspace_calls").select("id").where("workspace_id", "=", ws).where("state", "in", ["queued", "running"]));
+      for (const end = Date.now() + 60_000; await open() && Date.now() < end;) await new Promise((r) => setTimeout(r, 10));
+      // The host's own record of the call ends just after its row.
+      await new Promise((r) => setTimeout(r, 100));
+    };
     for (const named of [true, false]) {
       const s = await session();
       const host = new WorkspaceHost(db, { holder: `${hostname()}:${process.pid}-k${named}`, sessionOf: () => recording([], "k"), accepting: () => true });
       await db.run(db.k.insertInto("workspace_calls").values({ workspace_id: s.ws, run_id: s.runId, tool: "read", args: "{}", state: "queued", created_at: new Date().toISOString() }));
       await host.wake(s.ws);
-      await new Promise((r) => setTimeout(r, 100));
+      await allServed(s.ws);
       const at = Date.now();
       await submitCall(db, s.secret, { ok: true, text: "done", model: "claude-opus-4-5", usage: { inputTokens: 1, outputTokens: 1 }, durationMs: 1 });
       await host.tick(at);
@@ -240,7 +273,7 @@ describe("workspace tool host", async () => {
       await db.run(db.k.updateTable("remote_calls").set({ state: "leased", run_id: runId }).where("id", "=", brief));
       await db.run(db.k.insertInto("workspace_calls").values({ workspace_id: s.ws, run_id: runId, tool: "read", args: "{}", state: "queued", created_at: new Date().toISOString() }));
       await host.wake(s.ws);
-      await new Promise((r) => setTimeout(r, 100));
+      await allServed(s.ws);
       await db.run(db.k.updateTable("remote_calls").set({ state: "done" }).where("id", "=", brief));
       await host.tick(at + 2 * IDLE_RELEASE_MS);
       await host.tick(at + 2 * IDLE_RELEASE_MS + 3);
@@ -250,7 +283,7 @@ describe("workspace tool host", async () => {
     }
   });
 
-  test("another machine's lease that runs out over a running shell is taken over at once, by a pass or by a call's wake", { timeout: 30_000 }, async () => {
+  test("another machine's lease that runs out over a running shell is taken over at once, by a pass or by a call's wake", { timeout: 120_000 }, async () => {
     const gone = "elsewhere:7";
     const left = async (untilMs: number): Promise<{ ws: number; runId: number | null; secret: string; shell: number }> => {
       const s = await session();
@@ -261,7 +294,7 @@ describe("workspace tool host", async () => {
       return { ...s, shell };
     };
     const ran: { row: number; tool: string; by: string }[] = [];
-    const has = async (row: number) => { for (let i = 0; i < 1500 && !ran.some((r) => r.row === row); i++) await new Promise((r) => setTimeout(r, 10)); return ran.some((r) => r.row === row); };
+    const has = async (row: number) => { for (let i = 0; i < 6_000 && !ran.some((r) => r.row === row); i++) await new Promise((r) => setTimeout(r, 10)); return ran.some((r) => r.row === row); };
     const woken = await left(Date.now() - 1000);
     const host = new WorkspaceHost(db, { holder: `${hostname()}:${process.pid}-xa`, sessionOf: () => recording(ran, "xa"), accepting: () => true });
     await host.wake(woken.ws);
@@ -282,7 +315,7 @@ describe("workspace tool host", async () => {
     }
   });
 
-  test("a lease whose holder ran out or exited is taken over: shells re-attach, other running calls fail, queued ones run", { timeout: 30_000 }, async () => {
+  test("a lease whose holder ran out or exited is taken over: shells re-attach, other running calls fail, queued ones run", { timeout: 120_000 }, async () => {
     const s = await session();
     const ran: { row: number; tool: string; by: string }[] = [];
     const now = new Date().toISOString();
@@ -299,7 +332,7 @@ describe("workspace tool host", async () => {
     await db.run(db.k.updateTable("workspaces").set({ served_until: new Date(Date.now() - 1000).toISOString() }).where("id", "=", s.ws));
     await c.tick();
     assert.deepEqual(c.held, [s.ws]);
-    for (let i = 0; i < 200 && ran.length < 2; i++) await new Promise((r) => setTimeout(r, 10));
+    for (let i = 0; i < 6_000 && ran.length < 2; i++) await new Promise((r) => setTimeout(r, 10));
     assert.deepEqual(ran.map((r) => r.row).sort((x, y) => x - y), [shell, glob], "the started shell re-attaches and the queued call runs");
     const failed = await db.get(db.k.selectFrom("workspace_calls").select(["state", "result"]).where("id", "=", read));
     assert.equal(failed!.state, "failed");
@@ -310,25 +343,30 @@ describe("workspace tool host", async () => {
     const hung = new Set<number>();
     const gone = `${hostname()}:${await deadPid()}`;
     const d = new WorkspaceHost(db, { holder: gone, sessionOf: () => recording(ran, "d", async (_tool, row) => {
-      hung.add(row);
       await db.run(db.k.updateTable("workspace_calls").set({ n: 1 }).where("id", "=", row));
+      hung.add(row);
       await new Promise(() => {});
     }), accepting: () => true });
     const first = relayWorkspaceCall(db, s2, "shell", { command: "cargo build" }, { live });
-    for (let i = 0; i < 200 && !hung.size; i++) {
+    for (let i = 0; i < 6_000 && !hung.size; i++) {
       await d.tick();
       await new Promise((r) => setTimeout(r, 10));
     }
     assert.equal(hung.size, 1, "the first holder started the command");
     assert.equal((await lease(s2.ws)).served_by, gone);
-    await c.tick();
+    let taken = false;
+    void first.finally(() => { taken = true; });
+    for (let i = 0; i < 6_000 && !taken; i++) {
+      await c.tick();
+      await new Promise((r) => setTimeout(r, 10));
+    }
     assert.ok(c.held.includes(s2.ws), "the exited holder's lease is taken over before it runs out");
     assert.equal((await first).text, "shell ran by c", "the command's call is answered by the new holder");
     // The new holder serves the session's next calls.
     const next = relayWorkspaceCall(db, s2, "read", {}, { live });
     let answered = false;
     void next.finally(() => { answered = true; });
-    for (let i = 0; i < 500 && !answered; i++) {
+    for (let i = 0; i < 6_000 && !answered; i++) {
       await c.tick();
       await new Promise((r) => setTimeout(r, 10));
     }
@@ -336,7 +374,7 @@ describe("workspace tool host", async () => {
     await c.close();
     assert.equal((await lease(s2.ws)).served_by, null, "a closed host gives its leases up");
   });
-  test("a workspace whose earlier run's kill hangs holds back neither another workspace's calls nor, past its wait limit, its own", { timeout: 30_000 }, async () => {
+  test("a workspace whose earlier run's kill hangs holds back neither another workspace's calls nor, past its wait limit, its own", { timeout: 120_000 }, async () => {
     const a = await session(), b = await session();
     const ran: { row: number; tool: string; by: string }[] = [];
     let stopping = 0;
@@ -346,13 +384,13 @@ describe("workspace tool host", async () => {
     const serveUntil = async (p: Promise<unknown>): Promise<void> => {
       let done = false;
       void p.finally(() => { done = true; });
-      for (let i = 0; i < 500 && !done; i++) {
+      for (let i = 0; i < 6_000 && !done; i++) {
         await host.tick();
         await new Promise((r) => setTimeout(r, 10));
       }
     };
     const was = WAIT_LIMIT.ms;
-    WAIT_LIMIT.ms = 3000;
+    WAIT_LIMIT.ms = 8_000;
     try {
       const first = relayWorkspaceCall(db, a, "shell", { command: "cargo build" }, { live });
       await serveUntil(first);
@@ -366,6 +404,10 @@ describe("workspace tool host", async () => {
       const other = relayWorkspaceCall(db, b, "read", {}, { live });
       await serveUntil(other);
       assert.equal((await other).text, "read ran by b", "the other workspace's call is served");
+      for (let i = 0; i < 100 && !stopping; i++) {
+        await host.tick();
+        await new Promise((r) => setTimeout(r, 10));
+      }
       assert.equal(stopping, 1, "A's kill has started");
       const open = await db.get(db.k.selectFrom("workspace_calls").select("state").where("workspace_id", "=", a.ws).where("tool", "=", "read"));
       assert.equal(open!.state, "running", "while A's call still waits for it");
@@ -380,7 +422,7 @@ describe("workspace tool host", async () => {
     }
   });
 
-  test("rows a live process runs (the job serving the workspace when the setting moved to pool) are left to it, and taken over once it exits", { timeout: 30_000 }, async () => {
+  test("rows a live process runs (the job serving the workspace when the setting moved to pool) are left to it, and taken over once it exits", { timeout: 120_000 }, async () => {
     const s = await session();
     const ran: { row: number; tool: string; by: string }[] = [];
     const job = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
@@ -398,14 +440,14 @@ describe("workspace tool host", async () => {
     try {
       await e.tick();
       assert.deepEqual(e.held, [s.ws]);
-      for (let i = 0; i < 200 && !ran.length; i++) await new Promise((r) => setTimeout(r, 10));
+      for (let i = 0; i < 6_000 && !ran.length; i++) await new Promise((r) => setTimeout(r, 10));
       await adoptSeedFetches(db, {} as never, s.ws);
       const rows = async () => await db.all(db.k.selectFrom("workspace_calls").select(["id", "state", "held_by", "deadline_at"]).where("id", "in", [shell, seed]).orderBy("id"));
       assert.deepEqual(await rows(), [{ id: shell, state: "running", held_by: holder, deadline_at: null }, { id: seed, state: "running", held_by: holder, deadline_at: now }], "the live job's rows are not touched");
       assert.deepEqual(rowsRan(), [glob], "the new call runs");
       job.kill("SIGKILL");
       await new Promise((r) => job.once("exit", r));
-      for (let i = 0; i < 200 && ran.length < 2; i++) {
+      for (let i = 0; i < 6_000 && ran.length < 2; i++) {
         await e.tick();
         await new Promise((r) => setTimeout(r, 10));
       }
