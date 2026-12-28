@@ -722,6 +722,8 @@ test("a carry of dropped work the writer refuses for the author's workflow chang
     const it = applyIntent(carried, ev, { facts: f });
     const after = recordDrops(carried, it, ev, f, { task: null, cancelled: [], at: T0 });
     assert.deepEqual(after.requests, []);
+    assert.ok(it.effects.some((e) => e.kind === "comment" && /The work asked for after the update did not run/.test(e.body)), "the reply says the work after the update did not run");
+    assert.ok(after.droppedWork?.every((d) => /default branch was not merged/.test(d.why)), "the work is dropped for the update's refusal");
     const q = askedFor(after);
     assert.match(q.text, /\.github\/workflows\/ci\.yml/, "the question says why it was not carried");
     assert.deepEqual(q.recommendation, []);

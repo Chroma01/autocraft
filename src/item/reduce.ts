@@ -1512,7 +1512,10 @@ function carryRefused(it: Intent, c: Carry, why: string): void {
   if (c.task.requeued) {
     // Every request the carry took over goes, not only the refused task's: each would run at the head GitHub refuses.
     const gone = c.sent ?? [{ kind: c.task.kind, trigger: c.task.trigger }];
+    // The work after the refused update stays for updateRefused, which answers the refusal below: it removes it and says it did not run.
+    const answered = c.refusal.kind === "update" && !row.parked && startedByPerson(row) && c.task.trigger.update !== undefined;
     for (const g of gone) {
+      if (answered && g.trigger.afterUpdate === c.task.trigger.update) continue;
       const same = JSON.stringify(g.trigger);
       const i = row.requests.findIndex((s) => s.kind === g.kind && JSON.stringify(s.trigger) === same);
       if (i >= 0) row.requests = row.requests.filter((_, j) => j !== i);
