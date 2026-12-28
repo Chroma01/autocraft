@@ -424,7 +424,7 @@ async function watch(db: Db, b: RepairBatch, seen: Seen[], prs: Awaited<ReturnTy
   for (const s of seen) if (s.state === "merged" && left.includes(s.m.number)) Object.assign(s, { state: "gone", why: "it is merged" });
   const facts = await d.facts(db, [pr, ...seen.flatMap((s) => (s.state === "in" ? [{ repo: b.repo, number: s.m.number }] : []))], now);
   for (const s of seen) {
-    const why = s.state === "in" ? reviewHolds(facts.get(`${b.repo}#${s.m.number}`)) ?? offDefault(facts.get(`${b.repo}#${s.m.number}`)) : null;
+    const why = s.state === "in" ? reviewHolds(facts.get(`${b.repo}#${s.m.number}`)) ?? offDefault(facts.get(`${b.repo}#${s.m.number}`)) ?? waitsFor(facts.get(`${b.repo}#${s.m.number}`)) : null;
     if (why) Object.assign(s, { state: "gone", why });
   }
   const gone = seen.filter((s) => s.state === "gone");
