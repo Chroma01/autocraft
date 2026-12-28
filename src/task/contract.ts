@@ -1037,6 +1037,11 @@ export type GateInput = {
    * the build and test of a repo with no CI, compile the commit with them. Every other step, and the push, take the commit as it is.
    */
   carPins?: RepinTarget[];
+  /**
+   * The tracked repos (`owner/name`, lower case) whose pin a conflict resolution settles (src/train/pins.ts pinDisputes): it may be at a
+   * commit neither parent pins, which src/task/kinds/conflict.ts checks, and the packages the lockfile then adds need an allowed licence.
+   */
+  settlesPins?: readonly string[];
   /** The changed files with their diff, read from the pod by the harness. */
   /**
    * `mode`: set only when the change gives the file a mode other than it had (git's `new mode`, or `new file mode` of an
