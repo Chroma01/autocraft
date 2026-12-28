@@ -3,6 +3,7 @@
 // random histories through the core and over a fixture with the rarely filled rows.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
+import { addLogin } from "../src/access.ts";
 import { assertSameLoads, installFactsDeps, loadFactsMany, shadowFacts, type FactsLoad } from "../src/item/facts.ts";
 import type { PrFacts } from "../src/item/contract.ts";
 import { runHistory } from "./sim/property.ts";
@@ -120,6 +121,11 @@ test("both ways load the same facts for the rare conditional reads", async () =>
   await state(5);
   await run("INSERT INTO review_gates (repo, number, blocked, by_login, read_at, failures, reviews) VALUES ('app', 5, 1, 'rev', ?, 0, ?)", T0, JSON.stringify([{ login: "rev", state: "CHANGES_REQUESTED", at: T0, id: 1 }]));
   await run("INSERT INTO item_events (repo, number, at, kind, event_key, actor, via, data, state_before, state_after, line) VALUES ('app', 5, ?, 'command', 'c5', 'op', 'github', ?, 'idle', 'working', 'merge')", T1, JSON.stringify({ by: { login: "op", at: T1 }, commands: [{ word: "merge" }] }));
+  // PR 11: the same, by a viewer, whom a review takeover would leave out: its takeover is not due, however GitHub counts the review.
+  await w.pr(11, { head: head(11) });
+  await state(11);
+  await addLogin(w.db, "boss", "vik", "viewer", null);
+  await run("INSERT INTO review_gates (repo, number, blocked, by_login, read_at, failures, reviews) VALUES ('app', 11, 1, 'vik', ?, 0, ?)", T0, JSON.stringify([{ login: "vik", state: "CHANGES_REQUESTED", at: T0, id: 2 }]));
   // PR 6: AutoCraft CI's own run at the head ended without running, on a build task that failed with no results.
   await w.pr(6, { head: head(6) });
   await run("UPDATE pr_checks SET overall = 'failure', checks = ? WHERE repo = 'app' AND number = 6", failing("AutoCraft CI", "cancelled"));
@@ -150,8 +156,8 @@ test("both ways load the same facts for the rare conditional reads", async () =>
   await run("UPDATE items SET changed_files = 1 WHERE repo = 'app' AND number = 10");
   await run("INSERT INTO pr_files (repo, number, head, path, additions, deletions, change_type) VALUES ('app', 10, ?, 'Cargo.toml', 1, 1, 'MODIFIED')", head(10));
   const diffs = recordDiffs();
-  const facts = await loadFactsMany(w.db, [4, 5, 6, 7, 8, 9, 10].map((number) => ({ repo: "app", number })), T1);
-  assert.equal(facts.size, 7, "every item has facts");
+  const facts = await loadFactsMany(w.db, [4, 5, 6, 7, 8, 9, 10, 11].map((number) => ({ repo: "app", number })), T1);
+  assert.equal(facts.size, 8, "every item has facts");
   const pr = (n: number): PrFacts => {
     const f = facts.get(`app#${n}`);
     assert.ok(f?.kind === "pr", `app#${n} has the facts of a PR`);
@@ -159,7 +165,9 @@ test("both ways load the same facts for the rare conditional reads", async () =>
   };
   // Each rare path is reached, so the comparison covers its reads.
   assert.ok(pr(4).redMainChange?.targetsAt, "the red-main PR has targets");
-  assert.ok(pr(5).merge.changesRequested, "the writer's review holds PR 5");
+  assert.ok(pr(5).merge.changesRequested?.takeoverAt, "the writer's review holds PR 5, and AutoCraft takes it over");
+  assert.ok(pr(11).merge.changesRequested, "a viewer's review holds PR 11 by GitHub's count");
+  assert.equal(pr(11).merge.changesRequested?.takeoverAt, null, "and is not taken over");
   assert.ok(pr(6).ci.ownCiUnrun, "AutoCraft CI did not run at PR 6's head");
   assert.ok(pr(7).ci.restart?.last?.answered, "the restart's question was answered");
   assert.ok(pr(8).merge.inFlight, "the merge call is live");

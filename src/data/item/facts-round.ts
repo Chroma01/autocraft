@@ -13,6 +13,8 @@ import type { EventLine, ItemKey, ItemRow, Question } from "../../item/contract.
 import type { Task } from "../../task/contract.ts";
 import { eventLinesFrom, eventLinesQuery, eventsAppliedFrom, eventsAppliedQuery, instructionsFrom, instructionsQuery, itemRowsFrom, itemRowsQuery, questionsFrom, questionsQuery } from "./index.ts";
 import { rowsOf } from "./facts-query.ts";
+import { permissionsFrom, permissionsOfQuery, permKey } from "../access/permissions.ts";
+import type { RepoLevel } from "../../permissions/model.ts";
 import { ciTimesFrom, ciTimesQuery } from "./ci-duration.ts";
 import { ownFaultQuery, tasksAllQuery, tasksFrom } from "../task/index.ts";
 import { buildTasksFrom, buildTasksQuery, ciRunsAtFrom, ciRunsAtQuery, stepTasksFrom, stepTasksQuery, type CiRunRow, type TaskRecord } from "../build/index.ts";
@@ -59,6 +61,8 @@ export type RoundAsks = {
   eventLines?: { items: readonly ItemKey[]; limit: number };
   /** Each person's latest instruction on the items (latestInstructions). */
   instructions?: { items: readonly ItemKey[]; counts: (kind: string, data: Record<string, unknown> | null) => boolean };
+  /** The levels of people on repos (loadPermissions), by permKey. */
+  levels?: readonly { login: string; repo: string }[];
   /** Mirror rows by preset (loadItems). */
   cards?: readonly ItemKey[];
   prs?: readonly ItemKey[];
@@ -90,6 +94,7 @@ export type RoundRows = {
   checks: Map<string, PrChecksView>;
   eventLines: Map<string, EventLine[]>;
   instructions: Map<string, Map<string, string>>;
+  levels: Map<string, RepoLevel>;
   cards: Map<string, ItemOf<"card">>;
   prs: Map<string, ItemOf<"pr">>;
   itemRows: Map<string, ItemRow>;
@@ -100,7 +105,7 @@ export type RoundRows = {
 
 export const emptyRound = (): RoundRows => ({
   asked: new Set(), prHeadFailures: new Map(), mainFailures: new Map(), mainCi: new Map(), ownFault: null, ciRuns: new Map(), tasks: new Map(), questions: new Map(),
-  history: new Map(), ciTimes: new Map(), required: new Map(), stepTasks: new Map(), batches: new Map(), checks: new Map(), eventLines: new Map(), instructions: new Map(),
+  history: new Map(), ciTimes: new Map(), required: new Map(), stepTasks: new Map(), batches: new Map(), checks: new Map(), eventLines: new Map(), instructions: new Map(), levels: new Map(),
   cards: new Map(), prs: new Map(), itemRows: new Map(), files: new Map(), applied: new Set(), jobs: new Map(),
 });
 
@@ -187,6 +192,11 @@ export async function loadFactsRound(db: Db, asks: RoundAsks, into: RoundRows = 
     const { items, counts } = asks.instructions;
     add("instructions", instructionsQuery(db, pairsOf(items)), (r) => { instructionsFrom(r, counts, into.instructions); });
     mark("instructions", items.map(ref));
+  }
+  if (asks.levels?.length) {
+    const pairs = [...new Map(asks.levels.map((p) => [permKey(p.login, p.repo), { login: p.login, repo: p.repo }])).values()];
+    add("levels", permissionsOfQuery(db, kx.valuesTable(db, pairs, { login: "citext", repo: "text" }, "w")), (r) => { permissionsFrom(r as never, into.levels); });
+    mark("levels", pairs.map((p) => permKey(p.login, p.repo)));
   }
   for (const [set, keys] of [["cards", asks.cards], ["prs", asks.prs]] as const) {
     if (!keys?.length) continue;
