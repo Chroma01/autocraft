@@ -2499,10 +2499,12 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
     const c = takeoverBase(g, k, row);
     if (!c) return null;
     const clock = takeoverClock(c.reviews, authorActiveAt);
-    // A takeover reads only the reviews of people an operator's decision leaves write access: where none of the standing reviewers has it, nothing is taken over.
+    // A takeover reads only the reviews of people an operator's decision leaves write access: where none of the standing reviewers has it, nothing is taken over,
+    // and a proof that was stopped waits for one of them to have it again.
     const canBeTaken = c.reviews.some((r) => !refusedByOperator(perms.get(permKey(r.login, k.repo)), "act"));
     const takeoverAt = c.inWorkflow && c.reviews.length === c.by.length && canBeTaken ? takeoverAtOf(clock, c.hours) : null;
-    return { by: c.by, reviews: c.reviews, clock, takeoverAt, takeover: takeoverRan(tasks, c.reviews, clock) };
+    const { proof, ...ran } = takeoverRan(tasks, c.reviews, clock);
+    return { by: c.by, reviews: c.reviews, clock, takeoverAt, takeover: canBeTaken && proof ? { ...ran, proof } : ran };
   };
   const reviewsUnreadOf = (k: ItemKey): MergeFacts["reviewsUnread"] => {
     const g = gates.get(keyOf(k));

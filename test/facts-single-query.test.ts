@@ -6,6 +6,7 @@ import { afterEach, test } from "node:test";
 import { addLogin } from "../src/access.ts";
 import { assertSameLoads, installFactsDeps, loadFactsMany, shadowFacts, type FactsLoad } from "../src/item/facts.ts";
 import type { PrFacts } from "../src/item/contract.ts";
+import { TAKEOVER_READING } from "../src/task/takeover-text.ts";
 import { runHistory } from "./sim/property.ts";
 import { CHECK, T0, T1, world, type World } from "./world-db.ts";
 
@@ -126,6 +127,13 @@ test("both ways load the same facts for the rare conditional reads", async () =>
   await state(11);
   await addLogin(w.db, "boss", "vik", "viewer", null);
   await run("INSERT INTO review_gates (repo, number, blocked, by_login, read_at, failures, reviews) VALUES ('app', 11, 1, 'vik', ?, 0, ?)", T0, JSON.stringify([{ login: "vik", state: "CHANGES_REQUESTED", at: T0, id: 2 }]));
+  // Both have a takeover whose proof a layer's failure stopped.
+  const clock = new Date(T0).toISOString();
+  for (const [number, id, login] of [[5, 1, "rev"], [11, 2, "vik"]] as const) {
+    await run("INSERT INTO tasks (repo, number, kind, scope, pushes, trigger, state, result, created_at, ended_at) VALUES ('app', ?, 'do', 'push', 1, ?, 'done', ?, ?, ?)", number,
+      JSON.stringify({ preset: "takeover", takeover: { reviews: [{ id, login, at: T0 }], clock } }),
+      JSON.stringify({ summary: "pushed", takeover: { classification: "changes", points: [], commit: head(number), reading: TAKEOVER_READING, infra: { layer: "runner", error: "no room" } } }), T0, T0);
+  }
   // PR 6: AutoCraft CI's own run at the head ended without running, on a build task that failed with no results.
   await w.pr(6, { head: head(6) });
   await run("UPDATE pr_checks SET overall = 'failure', checks = ? WHERE repo = 'app' AND number = 6", failing("AutoCraft CI", "cancelled"));
@@ -168,6 +176,8 @@ test("both ways load the same facts for the rare conditional reads", async () =>
   assert.ok(pr(5).merge.changesRequested?.takeoverAt, "the writer's review holds PR 5, and AutoCraft takes it over");
   assert.ok(pr(11).merge.changesRequested, "a viewer's review holds PR 11 by GitHub's count");
   assert.equal(pr(11).merge.changesRequested?.takeoverAt, null, "and is not taken over");
+  assert.ok(pr(5).merge.changesRequested?.takeover?.proof, "PR 5's stopped proof runs again");
+  assert.equal(pr(11).merge.changesRequested?.takeover?.proof, undefined, "PR 11's does not while its reviewer is a viewer");
   assert.ok(pr(6).ci.ownCiUnrun, "AutoCraft CI did not run at PR 6's head");
   assert.ok(pr(7).ci.restart?.last?.answered, "the restart's question was answered");
   assert.ok(pr(8).merge.inFlight, "the merge call is live");
