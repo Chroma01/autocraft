@@ -1,7 +1,7 @@
 // What goes on beside the rules: questions for the model, runs that hang, branches nobody needs, and the waits.
 import type { Answer, Job, Tip, Wait } from "./types.ts";
 import { isOfCheck } from "./car-check-rules.ts";
-import { readMayStillCome } from "./car-read-verdicts.ts";
+import { readIsComing, readMayStillCome } from "./car-read-verdicts.ts";
 import { rerunOf, testsOwnCode, type Failed } from "./checks.ts";
 import { headAgrees } from "./landing.ts";
 import { hasNoSessionLeft, isBaseRefused, isMissing, isNotAsked, overdue, SESSIONS, shouldTell } from "./retry.ts";
@@ -29,7 +29,8 @@ const isBesideWait = (v: View, what: string) => what.startsWith("job:car check:"
 function tellOfStandstill(v: View): void {
   const answered = v.acts.flatMap((act) => (act.do === "answered" ? [act.wait] : []));
   const goesOn = v.acts.some((act) => act.do !== "answered" && act.do !== "tell") || v.s.waits.some(({ what }) => !answered.includes(what) && !what.startsWith("job:resolution:") && !isBesideWait(v, what))
-    || v.s.jobs.some((job) => job.kind !== "resolution" && job.kind !== "car read" && job.kind !== "line look" && !(isOfCheck(job) && v.s.train.carCheck !== "on") && !job.result && !overdue(job, v.now)) || ![...v.line, ...v.probes].every(runIsOver) || v.line.some((one) => readMayStillCome(v, one));
+    || v.s.jobs.some((job) => job.kind !== "resolution" && job.kind !== "car read" && job.kind !== "line look" && !(isOfCheck(job) && v.s.train.carCheck !== "on") && !job.result && !overdue(job, v.now)) || ![...v.line, ...v.probes].every(runIsOver) || v.line.some((one) => readMayStillCome(v, one))
+    || v.s.jobs.some((job) => job.kind === "car read" && readIsComing(v.s, job.input.sha, v.now));
   const at = v.line.findIndex((_, i) => unexplained(v, i));
   const sha = v.line[at]?.car.tip.sha;
   if (goesOn || !sha || v.s.train.paused) return;
@@ -57,9 +58,12 @@ function askForAnswers(v: View): void {
 }
 
 function rerunStuckChecks(v: View): void {
-  // What a probe lacks at its end is started again with its failed setups, by the rule that reads it.
-  for (const { car, tip, reading } of [...v.line, ...v.probes.filter((one) => one.reading?.running)])
+  // What a probe lacks at its end is started again with its failed setups, by the rule that reads it. A car that waits for its read runs
+  // nothing again: a rerun would keep it from being replaced.
+  for (const one of [...v.line.filter((placed) => !readMayStillCome(v, placed)), ...v.probes.filter((placed) => placed.reading?.running)]) {
+    const { car, tip, reading } = one;
     if (reading && pullOf(tip)?.state === "open") rerun(v, car.tip.sha, reading.stuck, "it hangs, or never appeared");
+  }
 }
 
 const checksOf = (tip: Tip) => (tip.checks.is === "known" ? tip.checks.value : []);

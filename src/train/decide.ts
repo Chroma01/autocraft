@@ -5,7 +5,7 @@ import { WEIGHT_DEFAULT } from "../item/contract.ts";
 import { neededOn } from "./attempts.ts";
 import { askCarChecks, heldFrom, isCarCheck, outByCheck } from "./car-check-rules.ts";
 import { askCarReads } from "./car-read-rules.ts";
-import { readMayStillCome, withReads } from "./car-read-verdicts.ts";
+import { readIsComing, readMayStillCome, withReads } from "./car-read-verdicts.ts";
 import { askLineLook } from "./line-look-rules.ts";
 import { failuresIn, failedSince, neverRuns, provesFailure, readChecks, sameFailure, testsOwnCode, type Cause, type Failed } from "./checks.ts";
 import { clearByOtherCars, clearByRerun } from "./clear.ts";
@@ -111,8 +111,9 @@ function named(v: View, entry: Entry): Exit | null {
       if (exit) return exit;
       continue;
     }
+    // Also of a car that was replaced meanwhile: the read of its commit decides.
     const failed = v.line.find(({ car }) => car.tip.sha === verdict.sha);
-    if (failed && readMayStillCome(v, failed)) continue;
+    if ((failed && readMayStillCome(v, failed)) || readIsComing(v.s, verdict.sha, v.now)) continue;
     const cleared = entry.cleared.flatMap(failuresIn);
     const open = failuresIn(verdict.signature).filter((one) => !cleared.includes(one));
     if (!stands(v, verdict, open, entry) || onlyBelow(v, verdict, entry)) continue;

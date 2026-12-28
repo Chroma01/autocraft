@@ -6,6 +6,7 @@ import { admit, cleared, MERGE_OFF, deliver, load, loadLineFacts, sharedHeads, s
 import { wakeMergeLane } from "../data/merge/index.ts";
 import { recalledRequired } from "../merge/required-checks.ts";
 import { notAsked } from "./car-check-rules.ts";
+import { readWaitsEnd } from "./car-read-verdicts.ts";
 import { decide, watchedOuts } from "./decide.ts";
 import { landingBar } from "./eligible.ts";
 import { heldNotes } from "./landing.ts";
@@ -157,12 +158,15 @@ export function brokenBy(s: Snapshot, actions: readonly Action[], now: number): 
 }
 
 /** The earliest time something is due by the clock alone. */
-function nextAt(rows: Rows, actions: readonly Action[], now: number): number | null {
+export function nextAt(rows: Rows, actions: readonly Action[], now: number): number | null {
   const waiting = rows.entries.filter((e) => e.state === "waiting").map((e) => e.admittedAt);
+  const asked = actions.flatMap((a) => (a.do === "job" ? [a.job] : []));
   const times = [
     // The read of a red car and the look at the line change nothing here: the hold on them, which another process may take over, brings no step on.
     ...rows.waits.filter(({ what }) => !what.startsWith("job:car read:") && !what.startsWith("job:line look:")).map((w) => w.nextAt), ...(actions.some((a) => "wait" in a && a.wait !== null) ? [now + 30_000] : []),
     ...(waiting.length ? [Math.max(...waiting) + SETTLE_MS[0], Math.min(...waiting) + SETTLE_MS[1]] : []),
+    // With `on` a red car waits for its read: when that wait ends, the verdicts on its single checks count.
+    ...readWaitsEnd(rows.train, [...rows.jobs, ...asked]),
   ].filter((at) => at > now);
   return times.length ? Math.min(...times) : null;
 }

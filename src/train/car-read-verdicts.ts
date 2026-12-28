@@ -1,23 +1,49 @@
 // What the read of a red car (car-read.ts) says, as verdicts: with `on` it decides whom a failure takes out of the train. Pure, and derived
 // in every step from the stored answers, so no row says it a second time. The rules judge these verdicts as they judge every other one.
 import type { CarReadCause } from "../merge/train/car-read-ask.ts";
+import { attemptsFor, finished } from "./attempts.ts";
 import { isCarCheck } from "./car-check-rules.ts";
 import { hasFailed } from "./car-read-rules.ts";
+import { testsOwnCode } from "./checks.ts";
 import type { CarRead, Entry, Job, Snapshot, Verdict } from "./types.ts";
 import { CONFIDENT, type Placed, type View } from "./view.ts";
 
-/** How long a red car waits for its read. The answer usually takes one to three minutes; after this the verdicts on its single checks count. */
+/** How long a red car waits for its read, from when the read is asked. The answer usually takes one to three minutes; after this the verdicts on its single checks count. */
 export const READ_WAIT_MS = 15 * 60_000;
 
 type Read = Extract<Job, { kind: "car read" }>;
 type Answered = { sha: string; at: number; members: ReadonlySet<number>; causes: CarReadCause[]; failures: Map<string, CarRead["failures"][number]> };
 
-/** Whether the read of this red car may still come. Nobody goes out for its failures before, and none of its jobs is run again. */
+const isReadOf = (sha: string) => (job: Job): job is Read => job.kind === "car read" && job.input.sha === sha;
+const isOpen = (job: Read, now: number) => !job.result && now - job.requestedAt < READ_WAIT_MS;
+
+/**
+ * Whether the read of this red car may still come. Nobody goes out for its failures before, and none of its jobs is run again. The car waits
+ * from when its run has ended red, also while logs of it are not read yet and the read is not asked: what was said of a single check then
+ * is no more than what is said of it later.
+ */
 export function readMayStillCome(v: View, one: Placed): boolean {
-  if (v.s.train.carRead !== "on" || !hasFailed(one)) return false;
-  const job = v.s.jobs.find((job): job is Read => job.kind === "car read" && job.input.sha === one.car.tip.sha);
-  return !job || (!job.result && v.now - job.requestedAt < READ_WAIT_MS);
+  if (v.s.train.carRead !== "on" || one.car.kind !== "train" || !isRed(one)) return false;
+  const job = v.s.jobs.find(isReadOf(one.car.tip.sha));
+  return !job || isOpen(job, v.now);
 }
+
+/** Its run has ended with failures, of which those that are read say something, or not all are read yet. */
+const isRed = (one: Placed): boolean => {
+  const { tip, reading } = one;
+  return hasFailed(one) || (!!reading?.ended && !reading.passes && reading.unread.length > 0 && !!testsOwnCode(tip));
+};
+
+/**
+ * Whether the read of this commit was asked for, has no answer and is younger than the wait: also when its car was replaced meanwhile,
+ * since a verdict follows an entry into any car. No verdict on a single check of the commit takes anybody out before.
+ */
+export const readIsComing = (s: Pick<Snapshot, "train" | "jobs">, sha: string, now: number): boolean =>
+  s.train.carRead === "on" && s.jobs.some((job) => isReadOf(sha)(job) && isOpen(job, now));
+
+/** When the open reads stop being waited for: the train must take a step then, whether or not anything else happens. */
+export const readWaitsEnd = (train: Snapshot["train"], jobs: readonly Job[]): number[] =>
+  train.carRead === "on" ? jobs.flatMap((job) => (job.kind === "car read" && !job.result ? [job.requestedAt + READ_WAIT_MS] : [])) : [];
 
 function answered(jobs: readonly Job[]): Answered[] {
   return jobs.flatMap((job) => {
@@ -74,13 +100,27 @@ function membersOf({ cars, jobs }: Snapshot, sha: string): Set<number> {
   return new Set(members);
 }
 
+/**
+ * The checks of the commit that show this test: the one the read shows it under, and each expected check whose last finished attempt
+ * failed with it. The read names a test only once, under the first job that failed with it.
+ */
+function checksWith({ tips, train }: Snapshot, sha: string, shown: string, test: string): string[] {
+  const tip = tips.find((one) => one.sha === sha), checks = tip?.checks.is === "known" ? tip.checks.value : [];
+  const more = train.expected.flatMap((want) => {
+    const last = attemptsFor(checks, want).findLast(finished);
+    return last?.state === "failed" && last.failure?.is === "known" && last.failure.value.tests.includes(test) ? [want.name] : [];
+  });
+  return [...new Set([shown, ...more])];
+}
+
 /** One for each check that shows failures of the cause. */
 function verdictsOf(s: Snapshot, read: Answered, cause: CarReadCause): Verdict[] {
   if (!settles(read, cause)) return [];
   const inCar = membersOf(s, read.sha), named = givesWay(read, cause).flatMap((pr) => s.entries.find((entry: Entry) => entry.pr === pr && inCar.has(entry.id))?.id ?? []);
   if (!named.length) return [];
   const failures = cause.failures.flatMap((id) => read.failures.get(id) ?? []), reason = [cause.why, ...(cause.step ? [`To repair: ${cause.step.instruction}`] : [])].join("\n");
-  return [...Map.groupBy(failures.filter(({ test }) => test !== null), ({ check }) => check)].map(([check, all]) => ({
-    sha: read.sha, signature: [check, ...all.map(({ test }) => test!).toSorted()].join("\n"), cause: "entry", entries: named, confidence: cause.confidence, reason, source: "model", at: read.at,
+  const shown = failures.flatMap(({ check, test }) => (test === null ? [] : checksWith(s, read.sha, check, test).map((one) => ({ check: one, test }))));
+  return [...Map.groupBy(shown, ({ check }) => check)].map(([check, all]) => ({
+    sha: read.sha, signature: [check, ...new Set(all.map(({ test }) => test).toSorted())].join("\n"), cause: "entry", entries: named, confidence: cause.confidence, reason, source: "model", at: read.at,
   }));
 }
