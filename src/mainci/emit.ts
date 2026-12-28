@@ -67,13 +67,35 @@ export async function emitMainCi(db: Db, o: { gh?: Gh; nowMs?: number } = {}): P
     n++;
   }
   // Older red heads whose reads from before the node:test parser were dropped (src/db/node-test-reads.ts): nothing else reads them
-  // again. A read that stays unread keeps its mark and is taken again next poll (up to the comparison's wait after the drop, when the
-  // head counts as late); the rest wait for the next poll too, as GitHub may be failing.
-  for (const r of await loadMainRereads(db, REREADS_PER_POLL, new Date(nowMs - UNREAD_BOUND_MS).toISOString())) {
-    if ((await recordMainFailures(db, o.gh ?? ghExec, r.repo, r.headSha, new Date(nowMs))) === "unread") break;
+  // again. A read that stays unread keeps its mark and is taken again (up to the comparison's wait after the drop, when the head
+  // counts as late), but it goes behind the marked heads not tried yet, so one head whose log stays unread for a while does not
+  // keep the others from being read; the rest wait for the next poll too, as GitHub may be failing.
+  const wanted = await loadMainRereads(db, REREADS_PER_POLL + rereadUnread.size, new Date(nowMs - UNREAD_BOUND_MS).toISOString());
+  const keyOf = (r: { repo: string; headSha: string }): string => `${r.repo}@${r.headSha}`;
+  // Marks no longer listed (read, gone or past the wait) are forgotten, once every mark is listed.
+  if (wanted.length < REREADS_PER_POLL + rereadUnread.size) {
+    const listed = new Set(wanted.map(keyOf));
+    for (const k of rereadUnread.keys()) if (!listed.has(k)) rereadUnread.delete(k);
   }
+  // Array.sort is stable: heads tried alike stay in the stored order.
+  const order = wanted.map((r, i) => ({ r, i })).sort((a, b) => (rereadUnread.get(keyOf(a.r)) ?? -1) - (rereadUnread.get(keyOf(b.r)) ?? -1) || a.i - b.i);
+  let failed: { e: unknown } | null = null;
+  for (const { r } of order.slice(0, REREADS_PER_POLL)) {
+    try {
+      if ((await recordMainFailures(db, o.gh ?? ghExec, r.repo, r.headSha, new Date(nowMs))) === "unread") rereadUnread.set(keyOf(r), nowMs);
+      else rereadUnread.delete(keyOf(r));
+    } catch (e) {
+      // A head GitHub failed to serve goes behind the others too; the first error is thrown once the others were taken.
+      rereadUnread.set(keyOf(r), nowMs);
+      failed ??= { e };
+    }
+  }
+  if (failed) throw failed.e;
   return n;
 }
+
+/** When this process last found a head marked for a re-read still unread, by `repo@sha`: such heads are taken after the untried ones. */
+const rereadUnread = new Map<string, number>();
 
 /** Default-branch heads emitMainCi reads again per poll after the one-time drop of reads made before the node:test parser. */
 const REREADS_PER_POLL = 10;
