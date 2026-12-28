@@ -1,7 +1,7 @@
 // The automatic merge rule's intake (design 2.4): an idle PR that nobody started and that meets the rule (a small or medium
 // bug fix or infra change by a whitelisted contributor, labelled without an unsure referee or a needs-decision flag, no
 // duplicate, the repo's Review and Merge switches and the global switch on, and a head that changes none of the content a person looks at first:
-// README, brand files, CI and build configuration, third-party links, src/core/sensitive.ts) gets `auto-eligible` while a
+// README, brand files, CI and build configuration, third-party links, a size above M, src/core/sensitive.ts) gets `auto-eligible` while a
 // Task Runner that opted in for the repo can review it. The classify step sends it after new verdicts; the sweep sends it again, which covers a runner opting in, a
 // switch going on and a tier changing. The event is keyed by the head, so one head is taken up once. Every later head of a PR
 // the rule approved is checked again before its merge (PrFacts.sensitive, next()).
@@ -12,7 +12,7 @@ import { loadOwnIntegration } from "../data/merge/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { classifyRun, loadDupeState, loadSettled, prDuplicates } from "../data/triage/index.ts";
 import { tierKey, tiersOf } from "../whitelist.ts";
-import { autoEligible, sizeOf } from "../core/rules.ts";
+import { autoEligible } from "../core/rules.ts";
 import { answerHolds, readLogged, sensitiveReader, sensitiveRules, type SensitiveRead } from "../core/sensitive-read.ts";
 import { refereeClosed } from "../classify/settled.ts";
 import { isCarryBranch, isTrainBranch, itemId, type AutoReviewMark, type ItemKey } from "./contract.ts";
@@ -23,7 +23,7 @@ import { keepSensitive, loadFactsMany } from "./facts.ts";
  * An idle open PR nobody started, not a draft and not on a carry branch, with its mirror row, whether the automatic review was
  * decided on it (ItemRow.autoReview) and when a sync last saw it marked ready (ItemRow.readyAt).
  */
-export type IdlePr = { item: ItemKey; head: string; base: string; author: string; authorId: number | null; authorType: string | null; lines: number; autoReview: AutoReviewMark | null; readyAt: string | null; createdAt: string | null };
+export type IdlePr = { item: ItemKey; head: string; base: string; author: string; authorId: number | null; authorType: string | null; autoReview: AutoReviewMark | null; readyAt: string | null; createdAt: string | null };
 
 /** The idle PRs of each repo, read once for the automatic rule and the automatic review of one pass (idleOf). */
 export type IdleCache = Map<string, Promise<IdlePr[]>>;
@@ -55,11 +55,14 @@ export async function idlePrs(db: Db, repo: string, items?: readonly ItemKey[]):
   return keys.flatMap((k) => {
     const p = prs.get(itemId(k));
     if (p?.state !== "OPEN" || Number(p.is_draft ?? 0) === 1 || !p.head_oid || !p.author || isCarryBranch(p.head_ref) || own?.has(`${k.repo}#${k.number}`)) return [];
-    return [{ item: k, head: p.head_oid, base: p.base_ref ?? "", author: p.author, authorId: p.author_id ?? null, authorType: p.author_type ?? null, lines: (p.additions ?? 0) + (p.deletions ?? 0), autoReview: rows.get(itemId(k))?.autoReview ?? null, readyAt: rows.get(itemId(k))?.readyAt ?? null, createdAt: p.created_at ?? null }];
+    return [{ item: k, head: p.head_oid, base: p.base_ref ?? "", author: p.author, authorId: p.author_id ?? null, authorType: p.author_type ?? null, autoReview: rows.get(itemId(k))?.autoReview ?? null, readyAt: rows.get(itemId(k))?.readyAt ?? null, createdAt: p.created_at ?? null }];
   });
 }
 
-/** The PRs of `open` that meet the rule's own criteria now (classification, author tier, size, no duplicate). */
+/**
+ * The PRs of `open` that meet the rule's own criteria now (classification, author tier, no duplicate). Not the size: the mirror's counts are
+ * GitHub's, so the size S or M is judged on the diff the sensitive-content check reads (src/core/diff-size.ts sizeReasons).
+ */
 export async function meetRule(db: Db, repo: string, open: readonly IdlePr[], run: string | null): Promise<IdlePr[]> {
   if (!open.length) return [];
   const [settled, tiers, dupes] = await Promise.all([
@@ -70,7 +73,7 @@ export async function meetRule(db: Db, repo: string, open: readonly IdlePr[], ru
   return open.filter((p) => {
     const s = settled.get(itemId(p.item));
     return autoEligible({
-      label: s?.label ?? null, size: sizeOf(p.lines), tier: tiers.get(tierKey({ login: p.author, id: p.authorId })) ?? "not",
+      label: s?.label ?? null, tier: tiers.get(tierKey({ login: p.author, id: p.authorId })) ?? "not",
       labelUnsure: !!s && s.status === "settled" && !!s.referee && !s.referee.sure && refereeClosed(s.referee),
       needsDecisionFlag: !!s?.flags.includes("needs decision"), duplicates: dupes.get(itemId(p.item)),
     });

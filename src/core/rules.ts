@@ -3,8 +3,6 @@
 
 /** Type labels whose PRs may merge without asking. */
 const RULE_LABELS = ["bugfix", "infra"];
-/** Sizes that may merge without asking. */
-const RULE_SIZES = ["S", "M"];
 /** Tiers that count as on the whitelist. */
 type Tier = "whitelisted" | "not" | "allow" | "deny";
 const RULE_TIERS: Tier[] = ["whitelisted", "allow"];
@@ -12,10 +10,11 @@ const RULE_TIERS: Tier[] = ["whitelisted", "allow"];
 /**
  * The PRs that go through review, fix-up and merge with nobody starting them: small and
  * medium bug fixes (and infra) from whitelisted authors, the merge rule's own criteria, with a label no unsure referee settled,
- * no needs-decision flag and no duplicate among the repo's open and merged PRs.
+ * no needs-decision flag and no duplicate among the repo's open and merged PRs. This is the prefilter before the diff is read: the size
+ * (S and M only) is judged on the diff itself (src/core/diff-size.ts sizeReasons), against the merge base with the live base branch.
  */
-export const autoEligible = (p: { label: string | null; size: string; tier: string; labelUnsure?: boolean; needsDecisionFlag: boolean; duplicates?: unknown }): boolean =>
-  !p.duplicates && !!p.label && RULE_LABELS.includes(p.label) && RULE_SIZES.includes(p.size) && (RULE_TIERS as string[]).includes(p.tier) && !p.labelUnsure && !p.needsDecisionFlag;
+export const autoEligible = (p: { label: string | null; tier: string; labelUnsure?: boolean; needsDecisionFlag: boolean; duplicates?: unknown }): boolean =>
+  !p.duplicates && !!p.label && RULE_LABELS.includes(p.label) && (RULE_TIERS as string[]).includes(p.tier) && !p.labelUnsure && !p.needsDecisionFlag;
 
 /**
  * CI lets a head merge only once it passed, also where a person approved the merge. A failing check excused as no new failures
@@ -51,7 +50,7 @@ export function headOf(r: { head_oid: string | null; updated_at: string | null; 
   if (r.c_head && r.c_at && (!r.updated_at || r.c_at > r.updated_at)) return r.c_head;
   return r.head_oid ?? r.c_head;
 }
-/** Same S and M bounds as the dashboard's size column; its L and XL are both L here. */
+/** Same S and M bounds as the dashboard's size column; its L and XL are both L here. The lines are the diff's (diff-size.ts diffLines). */
 export function sizeOf(linesChanged: number): Size {
   return linesChanged <= 50 ? "S" : linesChanged <= 300 ? "M" : "L";
 }

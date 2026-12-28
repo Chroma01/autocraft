@@ -50,6 +50,16 @@ test("an oversize change and a whole-file line-ending rewrite are off the merge 
   assert.deepEqual(sensitiveReasons(diff("src/lib.rs", ...lines(40, (i) => `x${i}();`)), "home-org"), [], "a small fix passes");
 });
 
+test("a size above M, read from the diff, is off the merge rule, though under the cap on changed lines", () => {
+  const lines = (n: number) => Array.from({ length: n }, (_, i) => `let a${i} = ${i};`);
+  const sizeOf = (n: number) => sensitiveReasons(diff("src/lib.rs", ...lines(n)), "home-org").filter((r) => r.includes("size above"));
+  assert.deepEqual(sizeOf(300), [], "300 lines is M");
+  assert.equal(sizeOf(301).length, 1, "301 lines is L");
+  // Removed lines and a lockfile's lines count, as GitHub counts additions and deletions.
+  const mixed = `${diff("src/a.rs", ...lines(200))}${diff("Cargo.lock", ...lines(101))}`;
+  assert.equal(sensitiveReasons(mixed, "home-org").filter((r) => r.includes("size above")).length, 1);
+});
+
 test("a line moved across unchanged context counts as a removal and an addition", () => {
   const header = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n";
   const count = (body: string, n = 2) => diffSize(header + `@@ -1,${n} +1,${n} @@\n` + body).lines;
@@ -83,7 +93,8 @@ test("the merge cap ignores whitespace before counting moved blocks", () => {
   // Ignoring indentation, the single anchor moves in each group, even beside two calls.
   assert.equal(diffSize(moved(200)).lines, 400);
   assert.equal(diffSize(moved(201)).lines, 402);
-  assert.deepEqual(sensitiveReasons(moved(200), "home-org"), []);
+  // (Its 450 raw added and removed lines are a size above M, which the cap does not count.)
+  assert.deepEqual(sensitiveReasons(moved(200), "home-org"), ["changes 450 lines, a size above the automatic rule's S and M"]);
   assert.ok(sensitiveReasons(moved(201), "home-org").some((r) => r.includes("changes 402 lines")));
   const large = moved(500);
   assert.ok(sensitiveReasons(large, "home-org").some((r) => r.includes("changes at least") && r.includes("over the automatic rule's cap")));

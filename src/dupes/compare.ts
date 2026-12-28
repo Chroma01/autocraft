@@ -144,7 +144,10 @@ async function prInput(x: Ctx, repo: string, numbers: number[]): Promise<Compare
     const it = bodyOf(x, repo, n);
     let diff = "", files: string[] = [];
     if (it.head_oid) {
-      const d = it.base_ref ? await cachedDiff(repo, n, it.head_oid, it.base_ref, x.deps.fetchDiff) : await x.deps.fetchDiff(repo, n, it.head_oid);
+      let d = it.base_ref ? await cachedDiff(repo, n, it.head_oid, it.base_ref, x.deps.fetchDiff) : await x.deps.fetchDiff(repo, n, it.head_oid);
+      // GitHub shows the PR on another base branch than the mirror holds (a retarget the sync has not read yet): its changes are
+      // against that one, not unavailable. The mirror is not written here.
+      if (!d.ok && d.retargeted) d = await cachedDiff(repo, n, it.head_oid, d.retargeted.to, x.deps.fetchDiff);
       if (d.ok) {
         let cd = codeDiff(d.text);
         if (!cd.files.length && cd.testsOmitted.length) cd = codeDiff(d.text, true);
