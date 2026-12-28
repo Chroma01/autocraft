@@ -5,6 +5,7 @@ import { randomInt } from "node:crypto";
 import type { DiscordKeys } from "./keys.ts";
 import type { Db } from "../db/index.ts";
 import * as access from "../data/access/index.ts";
+import { removeUnlinked } from "../remote/restricted.ts";
 
 export const CODE_TTL_MS = 10 * 60_000;
 const CODE_LENGTH = 8;
@@ -31,24 +32,71 @@ export const redeemLinkCode = async (db: Db, keys: DiscordKeys, code: string, di
 export const loginOf = async (db: Db, keys: DiscordKeys, discordUserId: string): Promise<string | null> =>
   (await access.loginsOfLinks(db, [userHash(keys, discordUserId)])).get(userHash(keys, discordUserId)) ?? null;
 
+/** The login of a Discord account whose link was made with a dashboard code (a verify link proves only the GitHub account), or null. */
+export async function codeLoginOf(db: Db, keys: DiscordKeys, discordUserId: string): Promise<string | null> {
+  const [code, login] = await Promise.all([access.hasCodeLink(db, userHash(keys, discordUserId)), loginOf(db, keys, discordUserId)]);
+  return code ? login : null;
+}
+
 /**
  * GitHub actors need an AutoCraft login as well as write access to run commands: the Discord account's link must have been made
- * with a dashboard code (a link from the /verify pages proves only the GitHub account), and the login must have an access row.
+ * with a dashboard code (a link from the /verify pages proves only the GitHub account), and the login must have an access row whose
+ * role counts (access.loadAccess). The request's act rule then needs GitHub write access on each item's repo, read live or
+ * cached for at most PERM_READ_TTL (src/remote/permission.ts writeAccess).
  */
 export async function mayCommand(db: Db, keys: DiscordKeys, discordUserId: string, login: string): Promise<boolean> {
   const [code, rows] = await Promise.all([access.hasCodeLink(db, userHash(keys, discordUserId)), access.loadAccess(db, [login])]);
   return code && rows.has(login.toLowerCase());
 }
 
-/** Removes every link of a login; returns how many. */
-export const unlinkLogin = async (db: Db, login: string): Promise<number> => await access.unlinkLogins(db, [login]);
+/**
+ * Whether the sender's commands can run: mayCommand, and the access row's role is operator or maintainer (a viewer's commands are
+ * refused, as request()'s act rule does). What they may see and do on a repo follows their level on it, which the caller checks.
+ */
+export async function mayRunCommands(db: Db, keys: DiscordKeys, discordUserId: string, login: string): Promise<boolean> {
+  const [code, rows] = await Promise.all([access.hasCodeLink(db, userHash(keys, discordUserId)), access.loadAccess(db, [login])]);
+  const row = rows.get(login.toLowerCase());
+  return code && !!row && (row.role === "operator" || row.role === "maintainer");
+}
 
-/** Removes one link by its row id (the keyed hash); returns the login it belonged to, or null. */
-export const unlinkRow = async (db: Db, id: string): Promise<string | null> => await access.unlinkRow(db, id);
+/** Whether the login's access row was made by its GitHub write access (source `github`) and not by an operator. */
+export async function admittedByGithub(db: Db, login: string): Promise<boolean> {
+  return (await access.loadAccess(db, [login])).get(login.toLowerCase())?.source === "github";
+}
 
-/** Part of a deletion request by Discord user id. */
-export const forgetLink = async (db: Db, keys: DiscordKeys, discordUserId: string): Promise<number> =>
-  await access.forgetLinks(db, [userHash(keys, discordUserId)]);
+// A restricted Task Runner holds only while the Discord account that connected it stays linked to its login: each removal of a link
+// ends the runners it leaves unlinked, with their posting authorization (src/remote/restricted.ts removeUnlinked), in its write.
+
+/** Removes every link of a login; returns how many, and the logins whose restricted Task Runners ended with them. */
+export async function unlinkLogin(db: Db, login: string): Promise<{ links: number; runners: string[] }> {
+  return await db.write(async () => {
+    const users = await access.unlinkLogins(db, [login]);
+    return { links: users.length, runners: await unlinked(db, users) };
+  });
+}
+
+/** Removes one link by its row id (the keyed hash); returns the login it belonged to (or null), and the runners that ended with it. */
+export async function unlinkRow(db: Db, id: string): Promise<{ login: string | null; runners: string[] }> {
+  return await db.write(async () => {
+    const login = await access.unlinkRow(db, id);
+    return { login, runners: login === null ? [] : await unlinked(db, [id]) };
+  });
+}
+
+/** Part of a deletion request by Discord user id: its links, and the runners that ended with them. */
+export async function forgetLink(db: Db, keys: DiscordKeys, discordUserId: string): Promise<{ links: number; runners: string[] }> {
+  const user = userHash(keys, discordUserId);
+  return await db.write(async () => {
+    const links = await access.forgetLinks(db, [user]);
+    return { links, runners: links ? await unlinked(db, [user]) : [] };
+  });
+}
+
+const unlinked = async (db: Db, users: readonly string[]): Promise<string[]> => {
+  const out: string[] = [];
+  for (const u of new Set(users)) out.push(...await removeUnlinked(db, u));
+  return out;
+};
 
 export type LinkRow = { id: string; login: string; linkedAt: string };
 export const listLinks = async (db: Db): Promise<LinkRow[]> =>

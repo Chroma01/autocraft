@@ -15,6 +15,13 @@ import type { HeadRef, RunApproval, RunResult, RunsInput, WaitingRun } from "./t
  */
 export const RUNS_DENIED = "denied";
 
+/**
+ * The key in a row's `failed` map that marks a run GitHub answered 'not waiting for approval' for. Unlike `approved`, which a checks sync
+ * empties after its TTL, `failed` stays until the head moves, so the run is not approved again at this head, and the item core does not
+ * count it as waiting there (a check suite can keep a stale `action_required`).
+ */
+export const notWaitingKey = (id: number): string => `gone:${id}`;
+
 /** A non-zero number that stands for a set of waiting runs, so a later reading can tell whether they changed. */
 export function runsSig(runs: readonly { id: number }[]): number {
   let h = 7;
@@ -31,34 +38,51 @@ const parse = <T>(text: string | null | undefined, fallback: T): T => {
 
 /** Waiting and approved runs of the items in `keys`, per head. 1 statement. */
 export async function loadRunApprovals(db: Db, keys: KeySource): Promise<Map<HeadRef, RunApproval>> {
-  const q = queryDb(db);
-  const rows = await q.all((q.k as any).selectFrom("ci_run_approvals as a")
-    .innerJoin(resolveKeys(db, keys, "kk"), (j: any) => j.onRef("kk.repo", "=", "a.repo").onRef("kk.number", "=", "a.number"))
-    .select(["a.repo", "a.number", "a.head_oid", "a.runs", "a.approved", "a.reread", "a.failed", "a.cross_repo", "a.checked_at", "a.approved_at"])) as
-    { repo: string; number: number; head_oid: string; runs: string; approved: string; reread: number; failed: string; cross_repo: number; checked_at: string; approved_at: string | null }[];
-  return new Map(rows.map((r) => [headOf(r.repo, r.number, r.head_oid), {
+  return runApprovalsFrom(await queryDb(db).all(runApprovalsQuery(db, keys)));
+}
+
+/** loadRunApprovals' statement. */
+export const runApprovalsQuery = (db: Db, keys: KeySource) => queryDb(db).k.selectFrom("ci_run_approvals as a")
+  .innerJoin(resolveKeys(db, keys, "kk"), (j) => j.onRef("kk.repo", "=", "a.repo").onRef("kk.number", "=", "a.number"))
+  .select(["a.repo", "a.number", "a.head_oid", "a.runs", "a.approved", "a.reread", "a.failed", "a.cross_repo", "a.checked_at", "a.approved_at"]);
+
+/** The rows of runApprovalsQuery by head. */
+export function runApprovalsFrom(raw: readonly unknown[]): Map<HeadRef, RunApproval> {
+  const rows = raw as { repo: string; number: number; head_oid: string; runs: string; approved: string; reread: number; failed: string; cross_repo: number; checked_at: string; approved_at: string | null }[];
+  return new Map(rows.map((r) => [headOf(r.repo, Number(r.number), r.head_oid), {
     head: r.head_oid, runs: parse<WaitingRun[]>(r.runs, []), approved: parse<number[]>(r.approved, []), reread: !!r.reread, failed: parse<Record<string, number>>(r.failed, {}),
     crossRepo: !!r.cross_repo, checkedAt: r.checked_at, approvedAt: r.approved_at,
   } satisfies RunApproval]));
 }
 
+type RunsBefore = { on: Set<string>; prevs: Map<string, { repo: string; number: number; head_oid: string; approved: string; reread: number; failed: string; approved_at: string | null }> };
+
+/** The open PRs of `rows`, the last row of each. */
+const openOf = (rows: readonly RunsInput[]): RunsInput[] => [...new Map(rows.filter((c) => c.state === "OPEN").map((c) => [refOf(c.repo, c.number), c])).values()];
+
+/** What recordRuns reads for `rows`: the repos that are on, and the stored rows. One round trip. Inside the caller's write. */
+export async function loadRunsBefore(db: Db, rows: readonly RunsInput[]): Promise<RunsBefore> {
+  const list = openOf(rows);
+  if (!list.length) return { on: new Set(), prevs: new Map() };
+  const q = queryDb(db);
+  const [on, ...parts] = await db.together(() => Promise.all([
+    onRepos(db, [...new Set(list.map((c) => c.repo))]),
+    ...kx.chunks(list).map((chunk) => q.all(q.k.selectFrom("ci_run_approvals").select(["repo", "number", "head_oid", "approved", "reread", "failed", "approved_at"])
+      .where(kx.refIn(db, "ci_run_approvals", chunk.map((c): [string, number] => [c.repo, c.number]))))),
+  ] as const));
+  return { on: on as Set<string>, prevs: new Map((parts as RunsBefore["prevs"] extends Map<string, infer R> ? R[][] : never).flat().map((p) => [refOf(p.repo, p.number), p])) };
+}
+
 /**
  * Records the workflow runs waiting for approval at each open PR's head, from the check suites the sync read. The previous rows are read
- * and rewritten in one `db.write` because `approved` and `reread` carry over from them; the repos' switches are read before it.
+ * and rewritten in one `db.write` because `approved` and `reread` carry over from them; with `before`, what it reads was read earlier in the caller's write.
  */
-export async function recordRuns(db: Db, rows: RunsInput[], at: string, o: { recheckDenied?: boolean } = {}): Promise<void> {
-  const open = new Map<string, RunsInput>();
-  for (const c of rows) if (c.state === "OPEN") open.set(refOf(c.repo, c.number), c);
-  if (open.size === 0) return;
-  const list = [...open.values()];
-  const on = await onRepos(db, [...new Set(list.map((c) => c.repo))]);
+export async function recordRuns(db: Db, rows: RunsInput[], at: string, o: { recheckDenied?: boolean; before?: RunsBefore } = {}): Promise<void> {
+  const list = openOf(rows);
+  if (!list.length) return;
   const q = queryDb(db);
   await db.write(async () => {
-    const prevs = new Map<string, { repo: string; number: number; head_oid: string; approved: string; reread: number; failed: string; approved_at: string | null }>();
-    for (const chunk of kx.chunks(list))
-      for (const p of await q.all(q.k.selectFrom("ci_run_approvals").select(["repo", "number", "head_oid", "approved", "reread", "failed", "approved_at"])
-        .where(kx.refIn(db, "ci_run_approvals", chunk.map((c): [string, number] => [c.repo, c.number])))))
-        prevs.set(refOf(p.repo, p.number), p);
+    const { on, prevs } = o.before ?? await loadRunsBefore(db, rows);
     const puts: { repo: string; number: number; head_oid: string; cross_repo: number; runs: string; approved: string; reread: number; failed: string; checked_at: string; approved_at: string | null }[] = [];
     for (const c of list) {
       const prev = prevs.get(refOf(c.repo, c.number));

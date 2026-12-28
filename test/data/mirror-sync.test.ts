@@ -11,7 +11,7 @@ import { expectFlat } from "../helpers/query-count.ts";
 import {
   CI_WAIT_CAP_MS, advanceOrgHighWater, advanceRepoHighWater, clearRepoFailures, finishSyncRun, hasSyncRequests, loadDecidingHeads, loadLastSyncEnd, loadLatestMainHeads, loadMainCi, loadMainCiAt, loadRepoErrors, loadRepos,
   loadSyncPlan, loadSyncRequests, loadSyncRuns, loadSyncState, markReposRead, markReposReconciled, markReposSyncedByError, purgeRepoMirror, queueSyncRequests, recordRepoFailures,
-  removeSyncRequests, requestReadsAfter, saveMainHeads, saveRepoList, saveSyncState, startSyncRun, countItemsByRepo,
+  removeSyncRequests, requestReadsAfter, saveMainHeads, loadRecheckMainHeads, saveRepoList, saveSyncState, startSyncRun, countItemsByRepo,
 } from "../../src/data/mirror/index.ts";
 
 const T0 = "2026-01-01T00:00:00Z";
@@ -34,23 +34,23 @@ function both(name: string, fn: (db: Db) => Promise<unknown>): void {
 const names = (n: number) => Array.from({ length: n }, (_, i) => `r${i + 1}`);
 
 both("repo list upsert keeps the owner guard and clears not-found rows of written names", async (db) => {
-  await saveRepoList(db, [{ name: "a", owner: "storytold", default_branch: "main" }, { name: "b", owner: "storytold" }]);
+  await saveRepoList(db, [{ name: "a", owner: "home-org", default_branch: "main" }, { name: "b", owner: "home-org" }]);
   await recordRepoFailures(db, [
     { repo: "a", kind: "not-found", message: "gone", movedTo: null, at: T0 },
     { repo: "b", kind: "transient", message: "slow", movedTo: null, at: T0 },
   ]);
-  const written = await saveRepoList(db, [{ name: "a", owner: "storytold", default_branch: "trunk" }, { name: "b", owner: "someone-else" }]);
-  assert.deepEqual(written, ["a"]);
+  const written = await saveRepoList(db, [{ name: "a", owner: "home-org", default_branch: "trunk" }, { key: "b", name: "b", owner: "someone-else" }]);
+  assert.deepEqual(written, ["a", null], "a read for a key is not written over another owner's row");
   const repos = await loadRepos(db, { all: true });
   assert.equal(repos.get("a")!.default_branch, "trunk");
-  assert.equal(repos.get("b")!.owner, "storytold");
+  assert.equal(repos.get("b")!.owner, "home-org");
   const q = queryDb(db);
   const left = await q.all(q.k.selectFrom("main.sync_repo_errors").select(["repo", "kind"]).orderBy("repo"));
   assert.deepEqual(left.map((r) => r.repo), ["b"]);
 });
 
 both("read marks move the high water forward only and mark repos with no error as synced", async (db) => {
-  await saveRepoList(db, names(3).map((name) => ({ name, owner: "storytold" })));
+  await saveRepoList(db, names(3).map((name) => ({ name, owner: "home-org" })));
   await markReposRead(db, [{ name: "r1", syncedAt: T0, highWater: T1 }, { name: "r2", syncedAt: T0 }]);
   await markReposRead(db, [{ name: "r1", syncedAt: T2, highWater: T0 }, { name: "r2", syncedAt: T2, highWater: T0 }]);
   await advanceRepoHighWater(db, [{ name: "r1", t: T0 }, { name: "r3", t: T1 }, { name: "r3", t: T2 }]);
@@ -140,6 +140,26 @@ both("sync requests: a CI row past the wait cap is loaded with the person rows b
   assert.deepEqual((await loadSyncRequests(db, 10, { now, only: "person" })).map((r) => r.number), [2, 3]);
 });
 
+both("sync requests: later CI deliveries for an item do not restart its wait cap, and removal at the old time keeps the newer one", async (db) => {
+  const now = new Date("2026-01-05T12:00:00Z");
+  const at = (ms: number) => new Date(now.getTime() - ms).toISOString().replace(/\.\d+Z$/, "Z");
+  const first = at(2 * CI_WAIT_CAP_MS);
+  await queueSyncRequests(db, [{ repo: "a", number: 1, event: "check_suite", requestedAt: first }]);
+  await queueSyncRequests(db, [
+    { repo: "a", number: 1, event: "status", requestedAt: at(30_000) },
+    { repo: "a", number: 2, event: "issue_comment", requestedAt: at(60_000) },
+  ], { replace: true });
+  const rows = await loadSyncRequests(db, 10, { now });
+  assert.deepEqual(rows.map((r) => r.number), [1, 2]);
+  assert.notEqual(rows[0]!.requested_at, first, "the row takes the newer delivery's time");
+  await removeSyncRequests(db, [{ repo: "a", number: 1, requestedAt: first }]);
+  assert.equal(await hasSyncRequests(db, { repo: "a", number: 1 }), true);
+  // The read that just ended the earlier wait: the survivor waits from its own time, so it goes behind a person's row queued since.
+  await queueSyncRequests(db, [{ repo: "a", number: 3, event: "issue_comment", requestedAt: at(10_000) }]);
+  assert.deepEqual((await loadSyncRequests(db, 10, { now })).map((r) => r.number), [2, 3, 1]);
+  return rows;
+});
+
 both("sync requests: a read a person asked for turns a queued CI row into a person's row and keeps its time", async (db) => {
   await queueSyncRequests(db, [{ repo: "a", number: 1, event: "check_suite", requestedAt: T0 }, { repo: "a", number: 2, event: "issues", requestedAt: T0 }, { repo: "a", number: 3, event: "status", requestedAt: T1 }]);
   const r = await requestReadsAfter(db, [{ ref: "a#1", after: T2 }, { ref: "a#2", after: T2 }], T2);
@@ -163,7 +183,7 @@ both("repo failures keep `since` while the kind is unchanged; tracked repos only
 
 both("purge deletes the repo's comments and items and resets its marks", async (db) => {
   const q = queryDb(db);
-  await saveRepoList(db, [{ name: "a", owner: "storytold" }]);
+  await saveRepoList(db, [{ name: "a", owner: "home-org" }]);
   await markReposRead(db, [{ name: "a", syncedAt: T0, highWater: T0 }]);
   await q.run(q.k.insertInto("main.items").values([{ repo: "a", number: 1, kind: "pr", state: "OPEN" }, { repo: "a", number: 2, kind: "issue", state: "OPEN" }, { repo: "b", number: 1, kind: "pr", state: "OPEN" }]));
   await q.run(q.k.insertInto("main.comments").values({ repo: "a", number: 1, id: "c1", kind: "comment" }));
@@ -224,6 +244,39 @@ both("main CI: state change time moves only with the state, and only the newest 
   assert.equal(latest.has("a"), false);
 });
 
+both("main CI: a head read again updates its own row's readings, keeps updated_at and never adds a row", async (db) => {
+  const q = queryDb(db);
+  await q.run(q.k.insertInto("main.tracked_repos").values([{ name: "a" }]));
+  await saveMainHeads(db, [head("a", "s1", "red", T0)], T0);
+  await saveMainHeads(db, [head("a", "s1", "running", T0)], T1);
+  await saveMainHeads(db, [head("a", "s2", "running", T1)], T1);
+  const before = (await loadMainCiAt(db, [{ repo: "a", sha: "s1" }])).get("a@s1")!;
+  const saved = await saveMainHeads(db, [{ ...head("a", "s1", "running", T0), checks: "[1]" }, head("a", "gone", "green", T0)], T2, { reread: true });
+  assert.deepEqual([...saved.keys()], ["a@s1"], "a head without a stored row is not stored");
+  let s1 = (await loadMainCiAt(db, [{ repo: "a", sha: "s1" }])).get("a@s1")!;
+  assert.deepEqual([s1.checks, s1.state_changed_at, s1.settled_state, s1.updated_at], ["[1]", before.state_changed_at, "red", before.updated_at], "same state: only the readings change");
+  await saveMainHeads(db, [head("a", "s1", "superseded", T0)], T2, { reread: true });
+  s1 = (await loadMainCiAt(db, [{ repo: "a", sha: "s1" }])).get("a@s1")!;
+  assert.deepEqual([s1.state, s1.state_changed_at, s1.settled_state, s1.updated_at], ["superseded", T2, "red", before.updated_at], "a new state moves its change time and keeps the last result");
+  await saveMainHeads(db, [head("a", "s1", "green", T0)], T2, { reread: true });
+  assert.equal((await loadMainCiAt(db, [{ repo: "a", sha: "s1" }])).get("a@s1")!.settled_state, "green");
+  assert.equal((await loadMainCi(db)).get("a")!.length, 2);
+  assert.equal((await loadLatestMainHeads(db, ["a"])).get("a")!.head_sha, "s2", "the tip stays the head the latest poll read");
+});
+
+both("main CI: heads to read again leave out the tip and skipped heads, which take no place", async (db) => {
+  const q = queryDb(db);
+  await q.run(q.k.insertInto("main.tracked_repos").values([{ name: "a" }]));
+  await saveMainHeads(db, ["s1", "s2", "s3", "s4", "tip"].map((s, i) => head("a", s, "running", `2026-01-0${i + 1}T00:00:00.000Z`)), T0);
+  const shas = async (skip?: Set<string>) => (await loadRecheckMainHeads(db, [{ repo: "a", sha: "tip" }], "2000-01-01T00:00:00.000Z", 2, skip)).map((h) => h.head_sha);
+  const all = await shas();
+  assert.equal(all.length, 2);
+  assert.equal(all.includes("tip"), false);
+  const next = await shas(new Set([`a@${all[0]}`]));
+  assert.equal(next.length, 2);
+  assert.equal(next.includes(all[0]!), false, "a skipped head is left out and the next one takes its place");
+});
+
 // ---- statement counts -----------------------------------------------------------------------------------------------
 
 async function flat(name: string, run: (db: Db, size: number) => Promise<unknown>, prepare: (db: Db, size: number) => Promise<void> = async () => {}): Promise<void> {
@@ -237,7 +290,7 @@ async function flat(name: string, run: (db: Db, size: number) => Promise<unknown
   });
 }
 
-const repoRows = (size: number) => names(size).map((name) => ({ name, owner: "storytold" }));
+const repoRows = (size: number) => names(size).map((name) => ({ name, owner: "home-org" }));
 
 await flat("repo list and marks", async (db, size) => {
   await saveRepoList(db, repoRows(size));

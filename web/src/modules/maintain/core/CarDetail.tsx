@@ -1,5 +1,5 @@
 // What one merge car shows when opened: its times, its checks (required first) and its timeline, and the line saying what it waits on.
-// The data is the queue endpoint's (src/dash/api/v2/queue.ts); nothing here is a stored note, so it cannot show an old wait.
+// The data is the queue endpoint's (src/dash/api/v2/queue.ts); what it waits on is worked out there when read.
 import { CheckCircleIcon, CircleDashedIcon, CircleNotchIcon, MinusCircleIcon, XCircleIcon } from "@phosphor-icons/react";
 import { t } from "../../../../../src/i18n/index.ts";
 import type { CarFeedEntry, CarWait, QueueCarShape, QueueCheckShape } from "../../../api/v2";
@@ -18,6 +18,7 @@ export function waitLine(w: CarWait): string {
     }
     case "unreported": return t("A required check never reports on cars: {names}", { names: w.names.join(", ") });
     case "landing": return t("Every check ended; the next pass lands it");
+    case "held": return w.why === null ? t("Passed, but does not land") : t("Passed, but does not land: {why}", { why: w.why });
     case "culprit": return w.job ? t("{job} failed; finding which PR caused it", { job: w.job }) : t("A job failed; finding which PR caused it");
     case "fixing": {
       const job = w.job ?? t("A job");
@@ -108,6 +109,7 @@ export function CarDetail({ c, now }: { c: QueueCarShape; now: number }) {
         {facts.map(([k, v]) => <div key={k} className="flex gap-1.5"><dt className="text-ink/60">{k}</dt><dd className="num">{v}</dd></div>)}
         {c.pr !== null && c.prUrl && <div className="flex gap-1.5"><dt className="text-ink/60">{t("Integration PR")}</dt><dd><TextLink href={c.prUrl} className="code" aria-label={t("Integration PR #{n} on GitHub", { n: c.pr })}>#{c.pr}</TextLink></dd></div>}
       </dl>
+      {c.wait.kind === "held" && <p className="break-words text-sm">{waitLine(c.wait)}</p>}
       <Checks checks={c.checks} now={now} />
       <Feed feed={c.feed} label={t("Timeline of car {n}", { n: c.index })} />
     </div>

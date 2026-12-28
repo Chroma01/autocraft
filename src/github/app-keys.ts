@@ -4,13 +4,15 @@
 // the row decides, and a removed app (keys_enc null) is not brought back from the file.
 //
 // Readers are synchronous (the slug and the minter's keys are read in many places), so each store keeps the last value
-// it read and reads the row again, in the background, when that value is older than REREAD_MS. A change made through the
-// store itself is visible at once; one made by another process within REREAD_MS.
+// it read and reads the row again, in the background, when that value is older than REREAD_MS, or, in a process whose pulse
+// watches the row (src/data/control/held.ts confirmedApp), once the row changed. A change made through the store itself is visible
+// at once; one made by another process within REREAD_MS.
 import { readFileSync } from "node:fs";
 import { appSecretsOf, checkSecretsFileMode, readSecrets, type AppSecrets, type Secrets } from "../dash/server/config.ts";
 import { TokenBox } from "../dash/server/crypto.ts";
 import * as access from "../data/access/index.ts";
 import type { Sealed } from "../data/access/index.ts";
+import { confirmedApp } from "../data/control/index.ts";
 import type { Db } from "../db/index.ts";
 import { envVar } from "../env.ts";
 
@@ -23,6 +25,8 @@ export class AppKeys {
   #file: string | null;
   #app: AppSecrets | null = null;
   #readAt = 0;
+  /** The row's mark (confirmedApp) as of the last read; undefined after a change made here. */
+  #mark: string | null | undefined;
   #reading: Promise<void> | null = null;
   /** The sealed keys of the stored row when this process cannot open them (another session_key); logged once per store. */
   #unreadable: string | null = null;
@@ -53,7 +57,10 @@ export class AppKeys {
 
   /** The keys as last read; starts a background reread when they are older than REREAD_MS. */
   current(): AppSecrets | null {
-    if (Date.now() - this.#readAt > REREAD_MS && !this.#reading) {
+    // A pulse that read the row's mark lately tells whether it changed: then only a moved mark is a reason to read it.
+    const mark = confirmedApp(this.#db);
+    const due = mark !== undefined && this.#mark !== undefined ? mark !== this.#mark : Date.now() - this.#readAt > REREAD_MS;
+    if (due && !this.#reading) {
       this.#reading = this.#read().catch(() => { /* unreachable database: keep the last value */ }).finally(() => { this.#reading = null; });
     }
     return this.#app;
@@ -93,9 +100,10 @@ export class AppKeys {
   /** For tests and dev servers: the value readers see, without a database write. */
   set(app: AppSecrets | null): void { this.#set(app); }
 
-  #set(app: AppSecrets | null): void {
+  #set(app: AppSecrets | null, mark?: string | null): void {
     this.#app = app;
     this.#readAt = Date.now();
+    this.#mark = mark;
   }
 
   #seal(app: AppSecrets): Sealed {
@@ -103,14 +111,14 @@ export class AppKeys {
   }
 
   async #read(): Promise<void> {
-    const row = await access.loadAppSealed(this.#db);
+    const { app: row, mark } = await access.loadAppSealed(this.#db);
     const plain = row ? this.#box.open(row.sealed, AAD) : null;
     let app: AppSecrets | null = null;
     try { app = plain ? (JSON.parse(plain) as AppSecrets) : null; } catch { /* unreadable, as below */ }
     const unreadable = row && !app ? row.sealed : null;
     if (unreadable && !this.#unreadable) console.error("the stored GitHub App keys cannot be opened with this session_key (was session_key changed?); no app is in use");
     this.#unreadable = unreadable;
-    this.#set(app);
+    this.#set(app, mark);
   }
 }
 

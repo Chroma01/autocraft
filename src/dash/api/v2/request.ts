@@ -9,10 +9,12 @@ import { mentionNames } from "../../../github/slugs.ts";
 import { HttpError } from "../../server/util.ts";
 import type { Req } from "../../types.ts";
 import { needVisible } from "../visible.ts";
+import { repoKeyOf } from "../item-ref.ts";
 import type { Db } from "../../../db/index.ts";
 import { itemResponse } from "./item.ts";
-import type { RequestReply, V2Enabled, WithdrawReply } from "./shapes.ts";
+import type { ReassignReply, RequestReply, V2Enabled, WithdrawReply } from "./shapes.ts";
 import { withdraw as withdrawSaid } from "../../../commands/withdraw.ts";
+import { reassignDecision } from "../../../item/reassign.ts";
 
 /** Selected rows in one request. */
 export const ITEMS_MAX = 200;
@@ -23,9 +25,20 @@ export async function enabled(db: Db): Promise<V2Enabled> {
 
 const obj = (v: unknown): Record<string, unknown> => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
 
-function itemOf(v: unknown): ItemKey {
+/**
+ * What a request body costs from the login's command-item budget before the request reads it: its number of items, or 1 when
+ * the list is missing or empty (the text may name the item, or the composer's message goes to no item) or is not one a request
+ * takes (it is refused with a 400). Items the text lists are charged beyond this when request() reads them.
+ */
+export function itemCount(json: unknown): number {
+  const raw = obj(json).items;
+  return Array.isArray(raw) && raw.length >= 1 && raw.length <= ITEMS_MAX ? raw.length : 1;
+}
+
+/** A body item: `repo` written as `owner/name`, or bare for the home owner's, resolved to its key as every route's repo is (repoKeyOf). */
+async function itemOf(v: unknown): Promise<ItemKey> {
   const o = obj(v);
-  if (typeof o.repo === "string" && o.repo && Number.isInteger(o.number) && (o.number as number) > 0) return { repo: o.repo, number: o.number as number };
+  if (typeof o.repo === "string" && o.repo && Number.isInteger(o.number) && (o.number as number) > 0) return { repo: await repoKeyOf(o.repo), number: o.number as number };
   throw new HttpError(400, "each item is { repo, number }");
 }
 
@@ -38,7 +51,7 @@ async function requestOf(db: Db, req: Req): Promise<Request> {
   const raw = body.items ?? [];
   if (!Array.isArray(raw)) throw new HttpError(400, "items is a list");
   if (raw.length > ITEMS_MAX) throw new HttpError(400, `at most ${ITEMS_MAX} items`);
-  const items = raw.map(itemOf);
+  const items = await Promise.all(raw.map(itemOf));
   for (const repo of new Set(items.map((i) => i.repo))) await needVisible(db, req, repo);
   const head = typeof body.head === "string" && /^[0-9a-f]{7,64}$/i.test(body.head) ? body.head : undefined;
   const questionId = Number.isInteger(body.questionId) ? (body.questionId as number) : undefined;
@@ -58,6 +71,7 @@ export async function send(db: Db, req: Req): Promise<RequestReply> {
   // The dashboard shows a late reply on the item, takes notes, and its sender waits for the outcome; one open item is its chat.
   const result = await request(db, r, {
     canWrite: (repo) => req.user.canWrite(repo), permissionError: async (repo) => (await req.user.permissionError?.(repo)) ?? null, slug: await mentionNames(db), replyLater: true, notes: true, refuseWithoutRunner: true,
+    ...(req.spendItems && { itemBudget: { charged: itemCount(req.json), max: ITEMS_MAX, spend: req.spendItems } }),
   });
   const named = result.kind === "applied" ? result.items.map((i) => i.item) : r.items;
   const one = named.length === 1 ? named[0]! : null;
@@ -78,3 +92,29 @@ export async function withdraw(db: Db, req: Req, via: Via = "dashboard"): Promis
   const view = await itemResponse(db, req, item).catch((e) => (e instanceof HttpError ? null : Promise.reject(e)));
   return { line: r.line, item: view };
 }
+
+/**
+ * POST /api/v2/items/:repo/:n/reassign `{ question, to }`: moves the open decision `question` of the item to `to` (src/item/reassign.ts:
+ * who may reassign, and to whom). The question id is the one the page showed, so a decision that moved on is refused.
+ */
+export async function reassign(db: Db, req: Req): Promise<ReassignReply> {
+  const number = Number(req.params.n);
+  if (!Number.isInteger(number) || number <= 0) throw new HttpError(400, "not an item number");
+  const item = { repo: req.params.repo!, number };
+  await needVisible(db, req, item.repo);
+  const body = obj(req.json);
+  if (!Number.isInteger(body.question)) throw new HttpError(400, "question is the open decision's id");
+  if (typeof body.to !== "string" || !body.to.trim() || body.to.length > 100) throw new HttpError(400, "to is the login the decision moves to");
+  const r = await reassignDecision(db, {
+    item, questionId: body.question as number, to: body.to.trim(), at: new Date().toISOString(),
+    by: { login: req.user.login, role: req.user.role, canWrite: (repo) => req.user.canWrite(repo) },
+  });
+  if (!r.ok) throw new HttpError(REASSIGN_STATUS[r.code], r.line);
+  const view = await itemResponse(db, req, item).catch((e) => (e instanceof HttpError ? null : Promise.reject(e)));
+  return { line: r.line, item: view };
+}
+
+/** The HTTP status of each refusal of reassign. */
+const REASSIGN_STATUS: Record<Extract<Awaited<ReturnType<typeof reassignDecision>>, { ok: false }>["code"], number> = {
+  "not-found": 404, "not-open": 409, "same": 409, "raced": 409, "no-write-access": 403, "not-yours": 403, "not-candidate": 400,
+};

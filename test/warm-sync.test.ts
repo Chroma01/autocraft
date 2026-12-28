@@ -15,7 +15,7 @@ import { SCRATCH } from "./scratch.ts";
 function fakeDav() {
   const files = new Map<string, Buffer>();
   const gets: string[] = [];
-  const server = createServer(async (req, res) => {
+  const server = createServer((req, res) => void (async () => {
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(c as Buffer);
     const path = decodeURIComponent(new URL(req.url!, "http://x").pathname).replace(/^\/+/, "").replace(/\/+$/, "");
@@ -30,11 +30,17 @@ function fakeDav() {
       files.delete(path);
       return res.writeHead(201).end();
     }
+    if (req.method === "PROPFIND") {
+      const found = files.has(path) ? [path] : [...files.keys()].filter((p) => p.startsWith(`${path}/`));
+      if (!found.length) return res.writeHead(404).end();
+      const rows = found.map((p) => `<D:response><D:href>/${p}</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>${files.get(p)!.length}</D:getcontentlength><D:getlastmodified>${new Date().toUTCString()}</D:getlastmodified></D:prop></D:propstat></D:response>`);
+      return res.writeHead(207).end(`<D:multistatus xmlns:D="DAV:">${rows.join("")}</D:multistatus>`);
+    }
     const f = files.get(path);
     if (!f) return res.writeHead(404).end();
     if (req.method === "GET") gets.push(path);
     res.writeHead(200, { "content-length": String(f.length) }).end(req.method === "GET" ? f : undefined);
-  });
+  })());
   return new Promise<{ url: string; files: typeof files; gets: string[]; close: () => void }>((resolve) =>
     server.listen(0, "127.0.0.1", () => resolve({ url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, files, gets, close: () => server.close() })));
 }

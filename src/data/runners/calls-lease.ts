@@ -8,7 +8,8 @@ import { openRun } from "../inference/index.ts";
 import { SETTINGS, readConfig } from "../control/index.ts";
 import { wakeJobs, wakeKey } from "../jobs/index.ts";
 import { manualOnlyExpr } from "./fragments.ts";
-import { LEASE_PREFIX, onInteractiveSlots, queuedMsAfter, remoteLeaseLock, sha256hex, takeFromQueueCache } from "./calls-shared.ts";
+import { loadLoweredOf } from "../access/limits.ts";
+import { callRepos, LEASE_PREFIX, onInteractiveSlots, queuedMsAfter, remoteLeaseLock, sha256hex, takeFromQueueCache } from "./calls-shared.ts";
 import { boundTakeAllows, itemsGoneExpr, leasedCountExpr, pickLapsedExpr, startedWorkAllows } from "./cross.ts";
 import type { Lease, LeaseRequest } from "./types.ts";
 
@@ -38,6 +39,13 @@ export async function leaseCall(db: Db, req: LeaseRequest): Promise<Lease | "lim
   try {
     return await db.write(async () => {
       if (!req.live()) return "gone";
+      // The claim's write check may be older than an operator's lowering of the login on a repo the call names: read the limit again here,
+      // under the lease lock that returnLeasesOn waits for. A restricted Task Runner's own reviews are no one's to lower.
+      if (req.restricted !== true) {
+        const call = await q.get(q.k.selectFrom("main.remote_calls").select(["repos", "items", "repo"]).where("id", "=", req.id));
+        const lowered = call ? await loadLoweredOf(db, login) : new Map();
+        if (call && lowered.size && callRepos({ repos: call.repos, refs: JSON.parse(call.items) as { repo: string }[], repo: call.repo }).some((r) => lowered.has(r))) return null;
+      }
       const s = req.source;
       const runId = await openRun(db, { jobId: s.jobId, step: s.step, stage: s.stage, promptId: s.promptId, promptVersion: s.promptVersion, provider: "claude", model: s.askedModel,
         items: s.items, prompt: req.prompt, remote: { callId: req.id, userLogin: login, tokenId: caller.tokenId, harness: claim.harness, reportedModel: req.model } });
@@ -58,6 +66,8 @@ export async function leaseCall(db: Db, req: LeaseRequest): Promise<Lease | "lim
         .where((eb) => (req.started ? startedWorkAllows(db, eb, login, "remote_calls.id", "remote_calls.fallback_login")
           : eb.or([eb.not(manualOnlyExpr(eb, eb.val(login))), eb("parent_id", "is not", null), eb("picked_by", "=", login), eb("for_login", "is not", null)])))
         .where((eb) => eb.exists(schemaEb(eb).selectFrom("main.mcp_tokens as lt").select(eb.lit(1).as("one")).where("lt.id", "=", caller.tokenId).where("lt.kind", "=", "runner").where("lt.expires_at", ">", new Date(now).toISOString())))
+        // A restricted Task Runner's lease: the call is a restricted review's, bound to the caller (src/remote/restricted.ts).
+        .$if(req.restricted === true, (b) => b.where("restricted", "=", 1).where("for_login", "=", login))
         .$if(caps.perRunner !== null, (b) => b.where((eb) => eb(leasedCountExpr(db, eb, eb.val(caller.tokenId)), "<", caps.perRunner!)))
         .$if(caps.interactive !== null, (b) => b.where((eb) => eb(interactiveCount(db, eb, login), "<", caps.interactive!)))
         .returning("attempt"));
@@ -69,6 +79,13 @@ export async function leaseCall(db: Db, req: LeaseRequest): Promise<Lease | "lim
       }
       // The fast lane says nothing about the helper's other slots: only their claims mark it idle or busy.
       if (req.clearIdle) await q.run(q.k.updateTable("main.remote_helpers").set({ idle_claim_at: null }).where("token_id", "=", caller.tokenId));
+      // A follow-up queued for a session this runner holds in the slot (path root) the lease now runs in waits behind it: its waiter,
+      // which reads it on its wakes, reads it at once and asks again in a fresh session (src/remote/calls.ts pollCall, parentSlotBusy).
+      if (claim.root !== undefined) {
+        const behind = await q.all(q.k.selectFrom("main.remote_calls as c").innerJoin("main.remote_calls as p", "p.id", "c.parent_id").select("c.id")
+          .where("c.state", "=", literal("queued")).where("p.token_id", "=", caller.tokenId).where("p.root", "=", claim.root));
+        if (behind.length) await wakeJobs(db, behind.map((b) => wakeKey.call(Number(b.id))));
+      }
       // A job parked on the call sleeps on while the pool's host serves its workspace tools; when the job serves them itself, it wakes to do so.
       if ((await readConfig(db, [SETTINGS.workspaceToolHost.name])).workspaceToolHost === "job") await wakeJobs(db, [wakeKey.call(req.id)]);
       return { id: req.id, secret, runId, bundle: req.rewrite?.bundle ?? req.source.bundle, attempt: Number(r.attempt) };

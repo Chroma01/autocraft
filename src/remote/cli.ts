@@ -5,7 +5,7 @@
 // `autocraft-server remote test-call <login> [<repo>#<n>] [--slot]`: queues a one-line small-tier call bound to the login's own
 // Task Runners (in a slot with --slot, else their own lane), waits for it and prints the lane that took it.
 import { audit } from "../dash/audit.ts";
-import { createToken, RUNNERS_PER_LOGIN } from "../dash/mcp/tokens.ts";
+import { createToken, revokeToken, RUNNERS_PER_LOGIN } from "../dash/mcp/tokens.ts";
 import { CLAUDE_PROMPTS } from "../prompts/index.ts";
 import type { ItemRef } from "../../web/src/api/types.ts";
 import { awaitCall, enqueueCall } from "./calls.ts";
@@ -14,9 +14,10 @@ import { openDb } from "../db/open.ts";
 import { listAllTokens, loadAccess } from "../data/access/index.ts";
 import { loadCalls } from "../data/runners/index.ts";
 import type { Db } from "../db/index.ts";
+import { writesSomewhere } from "../data/access/index.ts";
 
 /** The access row of a login (compared without case), or null. */
-const accessOf = async (db: Db, login: string): Promise<{ login: string; role: string } | null> => [...(await loadAccess(db, [login])).values()][0] ?? null;
+const accessOf = async (db: Db, login: string): Promise<{ login: string; role: string; source: string | null } | null> => [...(await loadAccess(db, [login])).values()][0] ?? null;
 
 export const commands = {
   remote: {
@@ -87,9 +88,14 @@ async function makeToken(args: string[]): Promise<void> {
     process.exit(1);
   }
   const db = await openDb();
-  const role = (await accessOf(db, login))?.role;
+  const listed = await accessOf(db, login);
+  const role = listed?.role;
   if (role !== "maintainer" && role !== "operator") {
     console.error(`refused: ${login} is ${role ? `a ${role}` : "not on the access list"}; only maintainers and operators run model calls`);
+    process.exit(1);
+  }
+  if (role !== "operator" && !await writesSomewhere(db, login)) {
+    console.error(`refused: ${login} has write access to no tracked repo`);
     process.exit(1);
   }
   let made: Awaited<ReturnType<typeof createToken>>;
@@ -100,7 +106,14 @@ async function makeToken(args: string[]): Promise<void> {
     process.exit(1);
   }
   const { token, row } = made;
-  await audit(db, "cli", "runner-approve", login, { id: row.id, label: row.label ?? undefined, via: "cli" });
+  try {
+    await audit(db, "cli", "runner-approve", login, { id: row.id, label: row.label ?? undefined, via: "cli" });
+  } catch (e) {
+    // The credential is printed only after the audit: one that cannot be audited is revoked, not left unseen in the list.
+    await revokeToken(db, login, row.id, "runner").catch(() => {});
+    console.error(`refused: ${(e as Error).message}`);
+    process.exit(1);
+  }
   process.stdout.write(`${token}\n`);
   console.error(`made Task Runner credential ${row.id} (${row.label ?? "no label"}) for ${login}; remove it on the Connect page`);
 }

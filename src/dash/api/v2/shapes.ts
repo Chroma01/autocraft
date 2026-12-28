@@ -11,8 +11,11 @@ import type { CarLanding, NextCarLanding } from "../../../merge/landing.ts";
 /** The state fields every surface shows, copied from `View`. */
 export type StateFields = Pick<View, "label" | "line" | "delayed" | "state" | "goal" | "fullReview" | "weight" | "people" | "queue" | "task">;
 
-/** A person's question as the pages draw it; `yesLine` is the sentence of what a yes runs. */
-export type QuestionShape = { id: number; askedAt: string; kind: QuestionKind; text: string; yesRuns: Command[]; yesLine: string; options: QuestionOption[] };
+/**
+ * A person's question as the pages draw it; `yesLine` is the sentence of what a yes runs. `planFeedback`: the open question of a
+ * plan (View `question.planFeedback`): text that is no command changes the plan at once, and no Task Runner reads it.
+ */
+export type QuestionShape = { id: number; askedAt: string; kind: QuestionKind; text: string; yesRuns: Command[]; yesLine: string; options: QuestionOption[]; planFeedback?: true };
 
 /** The mirror's facts about the item that the core row does not hold. */
 export type ItemFacts = { title: string; author: string | null; url: string | null; githubState: string; draft: boolean; createdAt: string | null; updatedAt: string | null };
@@ -63,9 +66,11 @@ export type ItemRunShape = {
   id: number; try: number; runner: string | null; claimedAt: string; endedAt: string | null;
   /**
    * "outcome", "infra", "stopped" (the session was stopped at its progress limits), "fault" (AutoCraft's own fault), "unread"
-   * (the PR's diff could not be read) or "source-size" (the source is over the repo's size limit) once ended.
+   * (the PR's diff could not be read), "source-size" (the source is over the repo's size limit), "clone-incomplete" (AutoCraft's
+   * clone lacks objects of the seed's commit, and a repair did not bring them), "packages-missing" (the toolchain image of a gate
+   * build lacks packages the repo's CI gate installs) or "cancelled" (the task was cancelled while the run ran) once ended.
    */
-  end: "outcome" | "infra" | "stopped" | "fault" | "unread" | "source-size" | null; outcome: Outcome | null; layer: InfraLayer | null;
+  end: "outcome" | "infra" | "stopped" | "fault" | "unread" | "source-size" | "clone-incomplete" | "packages-missing" | "cancelled" | null; outcome: Outcome | null; layer: InfraLayer | null;
   /** `cost`: what its turns reported, in USD; `costUnreported`: its turns that reported no cost (absent: none), shown as not reported, never as $0. */
   turns: number; cost: number; costUnreported?: number;
   /** Staff only: the failure reason or infra error text. */
@@ -102,17 +107,26 @@ export type ItemResponse = ItemFacts & StateFields & {
   planned: boolean;
   /** An issue's newest investigation of its bug (View.investigation); null when it has none or is veiled. */
   investigation: ViewInvestigation | null;
+  /**
+   * A pull request's downstream consumers that its newest full review found the change breaks, with their uses (View.breaks); those
+   * the reader cannot see are left out, and it is empty when there are none or the item is veiled.
+   */
+  breaks: { consumer: string; uses: number }[];
   /** The reader may answer and command in this repo. */
   canAct: boolean;
+  /** The open decision's reassignment (ReassignShape); null when it has no open decision or the reader cannot see it. */
+  reassign: ReassignShape | null;
   /** For a reader who may act: whether a model can read what they write here now (own, opted-in, busy, none), and whether a change can run. */
   talk: Talk | null;
   /** The items the duplicate check found to be duplicates of this one, the one kept as the main item first; empty when veiled. */
   duplicates: ItemDuplicate[];
-  /** The outside-author budget holds the item: its author is over the daily limit or it came in during a surge, and no operator released it. */
+  /** The outside-author budget holds the item: its author is over the daily limit and no operator released it. */
   heldOutside: boolean;
   /**
-   * The waiting task's place in its resource's queue (View.wait): `text` the line, `order` the dispatcher's order key for staff (null
-   * for other readers). Null when nothing it waits for has a queue, or the item is veiled.
+   * What the item's work waits on now (View.wait): the waiting task's place in its resource's queue, a build task no environment takes
+   * and why (no place), or, for a running task, what runs for it (a model call, a build task) or that nothing live does. `text` the
+   * line, `order` the dispatcher's order key for staff (null for other readers, and empty when the line has no order). Null when
+   * nothing it waits for has a queue and no run's activity is known, or the item is veiled.
    */
   wait: { text: string; order: string | null } | null;
   /** Staff only, for an item with a queued model task: for each Task Runner login its route considers, whether it takes the task now and why not. */
@@ -257,11 +271,11 @@ export type QueueCarShape = {
   openedAt: string; ciStartedAt: string | null;
   /** The checks on its tip, required ones first, then the others, optional ones last. */
   checks: QueueCheckShape[];
-  /** What it waits on now, from its phase and checks (never a stored note), and the same in English for the CLI and MCP. */
+  /** What it waits on now, from its phase, its checks and why the train does not land it, and the same in English for the CLI and MCP. */
   wait: CarWait; waitText: string;
   /** Its timeline, oldest first. A PR the viewer may not see is left out. */
   feed: CarFeedEntry[];
-  /** When it is expected to land (src/merge/landing.ts); null: it is red and does not land as it is. */
+  /** When it is expected to land (src/merge/landing.ts); null: it is red or held, and does not land as it is. */
   lands: CarLanding | null;
   /** Why it rides alone: its one PR was risky when it was packed; null: not so (or its PR is veiled). */
   alone: string | null;
@@ -278,9 +292,10 @@ export type QueueCheckShape = {
 /**
  * What the queued PRs in no car wait for before the next car starts: `now` (the next pass starts it), `quiet` (approvals still
  * arrive) or `hold` (the oldest PR's hold limit) until `until`, `pace` (time between car starts) until `until`, `value` (stacking on
- * the running cars does not pay yet), `slots` (every CI run in use).
+ * the running cars does not pay yet), `slots` (every CI run in use), `conflict` (a car ahead
+ * conflicts with the default branch and waits to be rebuilt).
  */
-export type QueueWaitShape = { kind: "now" | "quiet" | "hold" | "pace" | "value" | "slots" | "repin" | "red"; until: string | null };
+export type QueueWaitShape = { kind: "now" | "quiet" | "hold" | "pace" | "value" | "slots" | "conflict" | "repin" | "red" | "publish"; until: string | null };
 /** A PR ejected from a car in the last day, with the one-line reason. */
 export type QueueEjectedShape = { item: ItemKey; title: string; at: string; reason: string | null };
 /** A car that landed: its integration PR, its members and when the default branch moved to its tip. */
@@ -325,6 +340,16 @@ export type RequestReply = { result: RequestResult; /** The item's view after th
  * whose work waits for a Task Runner. `line` says what was cancelled; a refusal (work already running) is a 409 with its reason.
  */
 export type WithdrawReply = { line: string; item: ItemResponse | null };
+
+/** `POST /api/v2/items/:repo/:n/reassign`: the refusal or confirmation line, and the item's page after the move. */
+export type ReassignReply = { line: string; item: ItemResponse | null };
+
+/**
+ * An open decision's reassignment as the page shows it: `with` are the logins it is shown to now (its assignee), `candidates` the
+ * logins it may move to (write access, role above viewer), `mayReassign` whether the reader may move it (src/item/reassign.ts).
+ * Null when the item has no open decision or the reader cannot see it.
+ */
+export type ReassignShape = { with: string[]; candidates: string[]; mayReassign: boolean };
 
 /** `GET /api/v2/enabled`: whether the new core is on (setting core_v2); the web shows the v2 pages only then. */
 export type V2Enabled = { on: boolean };
@@ -401,8 +426,8 @@ export type MonitorFinding = {
   firstSeen: string; lastSeen: string; count: number; evidence: MonitorEvidence[]; link: string | null; folded: MonitorFinding[];
   outside?: { items: ItemKey[]; count: number };
 };
-/** A read of the monitor that failed: the stall, rate, question and train records, the health checks or the Task Runner waits. */
-export type MonitorUnread = "records" | "health" | "runner-waits";
+/** A read of the monitor that failed: the stall, rate, question and train records, the health checks, the Task Runner waits, the reader's own items, the Task Runners that can take their work or, for staff, the comment-to-command latency or the per-path costs. */
+export type MonitorUnread = "records" | "health" | "runner-waits" | "your-work" | "task-runners" | "commands" | "paths";
 /** One repo's merge train: its last landing (7 days), its open cars, since when its oldest red car is red, and the PRs ejected in 24 hours. */
 export type MonitorTrain = { repo: string; link: string; lastLanding: string | null; cars: number; oldestRed: string | null; ejections: number };
 /** Capacity (staff only): Task Runners and call slots, model calls waiting and the oldest wait, build and workspace pod room. */
@@ -411,11 +436,62 @@ export type MonitorCapacity = {
   buildPods: { inUse: number; slots: number }; workspacePods: { inUse: number; slots: number };
 };
 /**
- * The MCP `monitor` tool's read (`repo`, `since`; src/dash/api/v2/monitor.ts): the current problems across the repos the reader sees, ranked by impact (no model call), each
- * repo's train line and, for staff, the capacity line. Findings tied to no repo (health), rate drops, Task Runner waits and
- * capacity are staff only. `unread`: what could not be read for this answer, so problems may be missing.
+ * Commands in GitHub comments (staff only): those settled since `since` (the monitor's `since`, else 24 hours before now), `n`
+ * of them, and the seconds from each comment's creation to its command being settled, p50 and p90 (null with none). Commands
+ * settled unanswered as ignored (no bound AutoCraft login, a deleted or changed comment) or expired are not counted.
  */
-export type MonitorResponse = { now: string; repo: string | null; since: string | null; findings: MonitorFinding[]; trains: MonitorTrain[]; unread: MonitorUnread[]; capacity: MonitorCapacity | null };
+export type MonitorCommands = { since: string; n: number; p50Seconds: number | null; p90Seconds: number | null };
+/**
+ * One path's cost and queue age over the monitor's window (staff only; src/db/path-meter.ts): its rounds, the units they handled,
+ * their database statements, round trips and time, those per unit (null with no unit), the largest p95 queue age and oldest
+ * waiting unit of any minute, the latest minute's queue age (null when its latest minute is over 3 minutes old), its target and
+ * round-trip budget per unit (null: none), and whether the latest minute was over the target.
+ */
+export type MonitorPath = {
+  path: string; rounds: number; units: number; statements: number; roundTrips: number; dbMs: number;
+  perUnit: { statements: number | null; roundTrips: number | null; dbMs: number | null };
+  queueP95Ms: number; oldestMs: number; latestAgeMs: number | null; targetMs: number | null; budget: number | null; overTarget: boolean;
+};
+/** A process role's latest minute (staff only): its event-loop use (0 to 1) and an idle `SELECT 1` round trip (null: none taken), the largest of its processes. */
+export type MonitorProcess = { role: string; minute: string; loopUse: number; idleRttMs: number | null };
+/**
+ * A sync lane of the periodic process (src/sync/lanes.ts) from its `lane:<name>` path: its queue age in its latest minute (null
+ * when that minute is over 3 minutes old), the oldest since `since`, its target and whether the latest is over it.
+ */
+export type MonitorLane = { lane: string; latestAgeMs: number | null; oldestMs: number; targetMs: number | null; overTarget: boolean };
+/**
+ * The MCP `monitor` tool's read (`repo`, `since`; src/dash/api/v2/monitor.ts): the current problems across the repos the reader sees, ranked by impact (no model call), each
+ * repo's train line, the reader's own work with what each item waits on now and the Task Runners that can take it, and, for staff,
+ * the capacity line, the comment-to-command latency, and the per-path cost and queue age and process health lines. Findings tied to no repo (health), rate drops, Task Runner waits, the capacity line, `commands`, `paths` and `processes` are staff only (`commands` is null when its read failed). `unread`: what could not be read for this answer, so problems may be missing.
+ */
+export type MonitorResponse = {
+  now: string; repo: string | null; since: string | null; findings: MonitorFinding[]; trains: MonitorTrain[]; unread: MonitorUnread[]; capacity: MonitorCapacity | null;
+  commands: MonitorCommands | null;
+  /** Staff only (null otherwise, or when the read failed): each path's cost and queue age since `since`, else over the last 15 minutes, most database time first. */
+  paths: MonitorPath[] | null;
+  /** Staff only (null otherwise, or when the read failed): each process role's latest event-loop use and idle round trip. */
+  processes: MonitorProcess[] | null;
+  /** Staff only (null otherwise, or when the read failed): each sync lane's queue age, from its path in `paths`. */
+  lanes: MonitorLane[] | null;
+  you: MonitorYou;
+};
+/** One of the reader's open items: its state, since when it is in it, and what its work waits on now (or the state sentence). */
+export type MonitorWork = { item: string; state: string; since: string | null; now: string };
+/**
+ * The reader's own open work (`items`, the last changed of `total`: the working, waiting and asking items they started, approved or
+ * hold and those with a live task they asked for; with `capped`, `total` is at least that, as only the newest 200 are read) and the
+ * Task Runners that can take it (`room`): other users' ready runners whose settings take work a person starts in the reader's repos
+ * (only the one repo asked for, when the monitor has one; `shared`, tried first), the reader's own (`own`, the fallback), the model calls
+ * waiting in those repos and the oldest. `shared.users` names each user's runners for staff only.
+ */
+export type MonitorYou = {
+  items: MonitorWork[]; total: number; capped: boolean;
+  room: {
+    shared: { runners: number; slots: number; free: number; nearQuota: number; users?: { login: string; runners: number; slots: number; free: number; nearQuota: number }[] };
+    own: { connected: number; runners: number; slots: number; free: number; nearQuota: number };
+    waiting: number; oldestWait: string | null;
+  } | null;
+};
 
 /**
  * `GET /api/v2/overview`: whether AutoCraft is healthy or stuck, in one read over the repos the reader sees. Parts that only

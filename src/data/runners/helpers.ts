@@ -7,6 +7,7 @@ import { STATUS_EVERY_S } from "../../remote/protocol.ts";
 import { scaled } from "../../remote/time-scale.ts";
 import { DEFAULT_MAX_CALLS, MAX_CALLS_MAX } from "./calls-shared.ts";
 import { dropSnapshotCache } from "./snapshot-cache.ts";
+import { holdsCredentialsExpr } from "../access/fragments.ts";
 import type { HelperInfo, HelperStatus, LowerLogin, Machine, Readiness, Reserve, RunnerRow, Role, Tier } from "./types.ts";
 
 /** A status this old no longer counts: one report interval and a minute of slack. */
@@ -26,10 +27,17 @@ export function runnerCredentials(db: Db, nowMs: number, liveOnly = true) {
   return q.k.selectFrom("main.mcp_tokens as t").leftJoin("main.remote_helpers as h", "h.token_id", "t.id").leftJoin("main.access as a", "a.login", "t.login")
     .select(["t.id", "t.login", "a.role", "t.label", "t.created_at", "t.expires_at", "t.can_agent", "t.can_answer", "t.last_used_at", "t.machine as token_machine",
       "h.machine", "h.helper_version", "h.readiness", "h.until", "h.reason", "h.harness", "h.models", "h.reserve", "h.usage", "h.reported_at", "h.slots", "h.busy",
-      "h.last_error", "h.idle_claim_at", "h.idle_tiers", "h.login_renews_at", "h.interactive_lane", "h.max_calls"])
+      "h.last_error", "h.idle_claim_at", "h.idle_tiers", "h.login_renews_at", "h.interactive_lane", "h.max_calls", "t.restricted", "t.task_runner"])
     .where("t.kind", "=", "runner").$if(liveOnly, (s) => s.where("t.expires_at", ">", new Date(nowMs).toISOString()));
 }
 type Credential = Awaited<ReturnType<ReturnType<typeof runnerCredentials>["execute"]>>[number];
+
+/**
+ * Whether a runner credential is a Task Runner: approved from a Task Runner's login (`autocraft setup`), restricted, or it has
+ * reported a status (it ran `autocraft work` or `run`). Any other is a CLI login, which runs no model calls.
+ */
+export const taskRunnerOf = (r: { task_runner: number | string | null; restricted: number | string | null; reported_at: number | string | null }): boolean =>
+  Number(r.task_runner) === 1 || Number(r.restricted) === 1 || Number(r.reported_at ?? 0) > 0;
 
 /** A stored Max calls at once: DEFAULT_MAX_CALLS when unset or out of range. */
 export const maxCallsOf = (v: number | string | null | undefined): number => {
@@ -41,8 +49,10 @@ export const maxCallsOf = (v: number | string | null | undefined): number => {
 export function runnerRowOf(r: Credential): RunnerRow {
   const reported = r.reported_at === null || Number(r.reported_at) === 0 ? null : Number(r.reported_at);
   const has = reported !== null;
+  const restricted = Number(r.restricted) === 1;
   return {
-    tokenId: Number(r.id), login: r.login, role: (r.role as Role | null) ?? null, label: r.label, machine: json<Machine | null>(r.machine ?? r.token_machine, null), helperVersion: r.helper_version ?? null,
+    // A restricted Task Runner has no role: no rule that takes calls for a role counts it (src/remote/restricted.ts).
+    tokenId: Number(r.id), login: r.login, role: restricted ? null : (r.role as Role | null) ?? null, ...(restricted && { restricted: true as const }), label: r.label, machine: json<Machine | null>(r.machine ?? r.token_machine, null), helperVersion: r.helper_version ?? null,
     createdAt: r.created_at, expiresAt: r.expires_at, canAgent: Number(r.can_agent) === 1, canAnswer: Number(r.can_answer) === 1,
     readiness: has ? (r.readiness as Readiness) : null, until: has ? r.until : null, reason: has ? r.reason : null, harness: has ? r.harness : null,
     models: has ? json<Partial<Record<Tier, string>>>(r.models, {}) : {}, reserve: has ? json<Reserve | null>(r.reserve, null) : null, usage: has ? json<unknown>(r.usage, null) : null,
@@ -139,7 +149,7 @@ export async function loadHelpers(db: Db, logins: string[], now: number): Promis
       lastSeen: Number.isFinite(seen) ? new Date(seen).toISOString() : null, harness: row.harness, models: row.models, reserve: row.reserve, usage: row.usage, slots: row.slots,
       machine: row.machine, helperVersion: row.helperVersion, createdAt: row.createdAt, expiresAt: row.expiresAt, canAgent: row.canAgent, canAnswer: row.canAnswer,
       cooledUntil: c && row.readiness !== "cooled-off" ? new Date(Number(c.until)).toISOString() : null, cooledReason: c && row.readiness !== "cooled-off" ? c.reason : null,
-      busy: row.busy, lastError: json<{ text: string; at: string } | null>(row.lastError, null), maxCalls: row.maxCalls,
+      busy: row.busy, lastError: json<{ text: string; at: string } | null>(row.lastError, null), maxCalls: row.maxCalls, taskRunner: taskRunnerOf(r),
     };
     const list = out.get(key);
     if (list) list.push(info);
@@ -152,8 +162,8 @@ export async function loadHelpers(db: Db, logins: string[], now: number): Promis
 export async function countFreshRunners(db: Db, now: number): Promise<number> {
   const q = queryDb(db);
   const r = await q.get(q.k.selectFrom("main.mcp_tokens as t").innerJoin("main.remote_helpers as h", "h.token_id", "t.id").innerJoin("main.access as a", "a.login", "t.login")
-    .select((eb) => eb.fn.countAll<number>().as("n")).where("a.role", "in", ["maintainer", "operator"])
-    .where("t.kind", "=", "runner").where("t.expires_at", ">", new Date(now).toISOString()).where("h.reported_at", ">=", now - STATUS_FRESH_MS));
+    .select((eb) => eb.fn.countAll<number>().as("n")).where((eb) => holdsCredentialsExpr(db, eb, "t.login", now))
+    .where("t.kind", "=", "runner").where("t.restricted", "=", 0).where("t.expires_at", ">", new Date(now).toISOString()).where("h.reported_at", ">=", now - STATUS_FRESH_MS));
   return Number(r?.n ?? 0);
 }
 
@@ -162,7 +172,7 @@ export async function hasFreshRunners(db: Db, logins: string[], now: number): Pr
   if (!logins.length) return new Set();
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("main.mcp_tokens as t").innerJoin("main.remote_helpers as h", "h.token_id", "t.id").select("t.login").distinct()
-    .where("t.kind", "=", "runner").where("t.expires_at", ">", new Date(now).toISOString()).where("h.reported_at", ">=", now - STATUS_FRESH_MS)
+    .where("t.kind", "=", "runner").where("t.restricted", "=", 0).where("t.expires_at", ">", new Date(now).toISOString()).where("h.reported_at", ">=", now - STATUS_FRESH_MS)
     .where(kx.inList(db, "t.login", logins, "citext")));
   return new Set(rows.map((r) => r.login.toLowerCase()));
 }

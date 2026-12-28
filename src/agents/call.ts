@@ -1,32 +1,44 @@
 // The context of the model calls a job makes (its job, step and queue class), the claim order of queued calls, and the room
-// and taker questions a step asks before it queues Task Runner calls. Jev runs are recorded here too.
-import { insertRun, type RunStart } from "./runs.ts";
-import { remoteRoom, roomOf, roomRisesAt, roomState, SEEN_EVERY_MS, type RoomState } from "../remote/room.ts";
+// and taker questions a step asks before it queues Task Runner calls.
+import { remoteRoom, roomOf, roomRisesAt, roomState, roomStateOf, SEEN_EVERY_MS, type RoomState } from "../remote/room.ts";
 import { batchKey, roomKey, takerTestIn, type TakerCall } from "../remote/takers.ts";
 import { loadRunningCounts } from "../data/inference/index.ts";
-import { cachedSnapshot, dropSnapshotCache } from "../data/runners/index.ts";
+import { cachedSnapshot, dropSnapshotCache, loadUnreadCallItems } from "../data/runners/index.ts";
 import type { Db } from "../db/index.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { TASK_PROMPT_IDS } from "../prompts/tasks.ts";
 import { scoped } from "../runner/job-scope.ts";
 import { weightTier } from "../remote/level.ts";
+import { repoDisabledText } from "../core/scope.ts";
 
 /** Set by the job process: which job and step the calls belong to, and whether a cancel was asked. */
-export type CallContext = { jobId: number; step: string; stage: number; /** Queue class of the step (StepDef.priority). */ class?: 0 | 1 | 2; /** The job's repo param. */ repo?: string; cancelled(): Promise<boolean>; /** True once the job is cancelled or the pipeline is switched off: no new model call starts. */ stopping?(): Promise<boolean> };
+export type CallContext = { jobId: number; step: string; stage: number; /** Queue class of the step (StepDef.priority). */ class?: 0 | 1 | 2; /** The job's repo param. */ repo?: string; cancelled(): Promise<boolean>; /** True once the job is cancelled or the pipeline is switched off: no new model call starts. */ stopping?(): Promise<boolean>; /** True once the AutoCraft Enabled switch of the job's repo is off: no new model call starts. */ repoOff?(): Promise<boolean>; /** True once the pipeline is switched off for the job, read from memory: `stopping` without the cancel, which reads the job's row. */ switchedOff?(): Promise<boolean>; /** The job ran before: calls of its earlier runs may be open or unread. */ resumed?: boolean; /** When the job's deadline passes (ms); the runner then asks it to stop, and ends it after a grace. */ deadlineAt?: number };
 /** The running job's call context (src/runner/job-scope.ts): each job of a worker process has its own. */
 const callSlot = scoped<{ c: CallContext | null }>(() => ({ c: null }));
 export const setCallContext = (c: CallContext | null): void => void (callSlot().c = c);
 /** The running job's call context, or null outside a job. */
 const ctx = (): CallContext | null => callSlot().c;
+/** When the running job's deadline passes (ms); null outside a job and for one without a deadline. */
+export const callDeadline = (): number | null => ctx()?.deadlineAt ?? null;
 /** The job running here, or null outside a job. */
 export const currentJobId = (): number | null => ctx()?.jobId ?? null;
 /** The job and step running here, or null outside a job. */
 export const currentJob = (): { id: number; step: string } | null => { const c = ctx(); return c ? { id: c.jobId, step: c.step } : null; };
-/** Throws CancelledError or StoppedError when the job was cancelled or the pipeline switched off: a waiting call gives up. */
+/**
+ * Throws CancelledError or StoppedError when the job was cancelled or the pipeline switched off, RepoDisabledError when AutoCraft
+ * was switched off for the job's repo: a waiting call gives up.
+ */
 export async function throwIfHalted(what: string): Promise<void> {
   const c = ctx();
   if (await c?.cancelled()) throw new CancelledError(`cancelled while ${what}`);
   if (await c?.stopping?.()) throw new StoppedError("the pipeline was switched off");
+  if (c?.repo && await c.repoOff?.()) throw new RepoDisabledError(c.repo);
+}
+/** The halts of throwIfHalted that are read from memory: the pipeline or the job's repo was switched off. */
+export async function throwIfSwitchedOff(): Promise<void> {
+  const c = ctx();
+  if (await c?.switchedOff?.()) throw new StoppedError("the pipeline was switched off");
+  if (c?.repo && await c.repoOff?.()) throw new RepoDisabledError(c.repo);
 }
 /** A pool unit (classify/run.ts pool) runs in a store of its own: `called` turns true once it queued a model call (enqueueCall). */
 export type PoolUnit = { called: boolean };
@@ -54,9 +66,11 @@ const PROMPT_STEP: Record<string, { step: string; stage: number }> = {
   "discord.result.haiku": { step: "discord-result", stage: 3 },
   "command.read": { step: "command-read", stage: 3 }, "interactive.command-read": { step: "command-read", stage: 3 }, "command.read.jev": { step: "command-read", stage: 3 },
   "lint.reference.jev": TASK_STEP, "lint.reference.haiku": TASK_STEP,
-  "item.session": TASK_STEP, "task.push-check": TASK_STEP, "interactive.ask": TASK_STEP, "takeover.classify": TASK_STEP, "takeover.proof": TASK_STEP,
-  // Queued by a merge pass with no job (it outlives the pass): the item core's effects step.
-  "merge.culprit": { step: "effects", stage: 6 },
+  "item.session": TASK_STEP, "task.push-check": TASK_STEP, "task.review.resolution": TASK_STEP, "interactive.ask": TASK_STEP, "takeover.classify": TASK_STEP, "takeover.proof": TASK_STEP,
+  // Queued by a merge pass with no job (it outlives the pass): the item core's merge step.
+  "merge.culprit": { step: "merge", stage: 6 }, "merge.car-read": { step: "merge", stage: 6 }, "merge.line-look": { step: "merge", stage: 6 },
+  // Asked by the outbox before a follow-up is filed (src/effects/followup-dupes.ts): the item core's effects step.
+  "followup.dupe.jev": { step: "effects", stage: 6 }, "followup.dupe.haiku": { step: "effects", stage: 6 },
   ...Object.fromEntries(TASK_PROMPT_IDS.map((id) => [id, TASK_STEP])),
 };
 
@@ -75,6 +89,18 @@ export class CancelledError extends Error {}
 /** The pipeline was switched off: the job ends as done, not failed. */
 export class StoppedError extends Error {}
 /**
+ * Work for a repo whose AutoCraft Enabled switch is off: a GitHub write src/github/write.ts refused, or a model call not started.
+ * A stop, not a failure: the job ends done and the work waits, unretried, until the switch is on again.
+ */
+export class RepoDisabledError extends StoppedError {
+  readonly repo: string;
+  constructor(repo: string) {
+    super(repoDisabledText(repo));
+    this.name = "RepoDisabledError";
+    this.repo = repo;
+  }
+}
+/**
  * A user-local call was withdrawn because no Task Runner could take it (src/remote/takers.ts): the unit of work that made it
  * is skipped and left for a later pass, with no failure counted (pool skips it; a job it ends finishes as done).
  */
@@ -89,7 +115,7 @@ export class ItemWithdrawnError extends NoTakerError {}
 export const isHalt = (e: unknown): boolean => e instanceof CancelledError || e instanceof StoppedError || e instanceof NoTakerError;
 
 /** Queue class of a call outside a job, from the step its prompt belongs to (inside a job the step's priority is used). */
-const classOfStep = (step: string): 0 | 1 | 2 => (step.startsWith("security-") ? 2 : step === "task" || step === "effects" ? 1 : 0);
+const classOfStep = (step: string): 0 | 1 | 2 => (step.startsWith("security-") ? 2 : step === "task" || step === "effects" || step === "merge" ? 1 : 0);
 
 /** The queue class of the call being made: the job step's priority, or for calls outside a job the class of the prompt's step. */
 export const currentClass = (promptId?: string): 0 | 1 | 2 =>
@@ -146,11 +172,39 @@ export async function repoBatches<T>(db: Db, items: readonly T[], size: number, 
   return out;
 }
 
+/**
+ * repoBatches for the calls of prompt `promptId`, which in a resumed job first repeats the batches of its earlier runs' calls that are open or
+ * unread, so each is adopted (runners.enqueueCalls) instead of asked again: batches cut anew shift as soon as one item of an earlier
+ * batch was answered. A call that names an item no longer among `items` is not repeated.
+ */
+export async function resumedBatches<T>(db: Db, promptId: string, items: readonly T[], size: number, repoOf: (x: T) => string, refsOf: (x: T) => readonly ItemRefLike[]): Promise<T[][]> {
+  const c = ctx();
+  const earlier = c?.resumed && items.length ? await loadUnreadCallItems(db, c.jobId, promptId) : [];
+  const keyOf = (refs: readonly ItemRefLike[]): string => refs.map((r) => `${r.repo}#${r.number}`).join(" ");
+  const left = new Map(items.map((x) => [keyOf(refsOf(x)), x]));
+  const out: T[][] = [];
+  for (const refs of earlier) {
+    // Each item of a batch names as many refs as the others: one, or a pair's two.
+    const per = refsOf(items[0]!).length;
+    const keys = Array.from({ length: Math.ceil(refs.length / per) }, (_, i) => keyOf(refs.slice(i * per, (i + 1) * per)));
+    if (!keys.length || keys.length > size || !keys.every((k) => left.has(k))) continue;
+    out.push(keys.map((k) => left.get(k)!));
+    for (const k of keys) left.delete(k);
+  }
+  return [...out, ...await repoBatches(db, [...left.values()], size, repoOf, refsOf)];
+}
+
 /** An item a call names, as the room and the taker rule read it. */
 export type ItemRefLike = { repo: string; number: number };
 
 /** The repos of a call's items, for queueRoom. */
 export const itemRepos = (items: readonly { repo: string }[]): string[] => [...new Set(items.map((i) => i.repo))];
+
+/** What a unit of work that calls a model names, for the skip record and log line of one left for want of a taker: its first item and how many more, or else its repos. */
+export function namedBy(refs: readonly ItemRefLike[], repos: readonly string[]): string {
+  const names = refs.length ? refs.map((r) => `${r.repo}#${r.number}`) : repos;
+  return names.length > 1 ? `${names[0]} and ${names.length - 1} more` : names[0] ?? "";
+}
 
 /** The repos a call made now names: those of its items (`repos`) and the job's repo param. Unknown (undefined) when neither is given. */
 const callRepos = (repos: readonly string[] | undefined): readonly string[] | undefined => {
@@ -268,11 +322,17 @@ const pause = (ms: number, signal: AbortSignal): Promise<void> => new Promise((r
  */
 export function poolRoom(db: Db, reposOf: (i: number) => readonly string[] | undefined, refsOf: (i: number) => readonly ItemRefLike[], opts: { mayNotCall?: boolean; promptId?: string } = {}): PoolRoom {
   const cls = currentClass(opts.promptId);
-  let pass: RoomPass | null = null, stamp = "", wakeAt = 0;
+  let pass: RoomPass | null = null, stamp = "", wakeAt = 0, state: RoomState | null = null;
   const rooms = new Map<string, number>(), takers = new Map<string, boolean>();
   const stampOf = async (): Promise<string> => { const s = await db.seqs(ROOM_TOPICS); return ROOM_TOPICS.map((t) => s[t] ?? 0).join(","); };
   const passOf = async (): Promise<RoomPass> => {
     if (pass) return pass;
+    // While no counter moved and the room does not rise with time, the room comes from the rows read last, taken at the current
+    // time (runners' statuses and leases age, queued calls' claim classes rise): a round reads only the counters.
+    if (state && Date.now() < wakeAt && await stampOf() === stamp) {
+      state = roomStateOf({ ...state.v, now: Date.now() }, state.queue);
+      return (pass ??= await queueRoomPass(db, opts.promptId, state));
+    }
     // The counters are read before the room, so a write after the reading moves them. The runner snapshot may come from this
     // process's 2 s cache: when the counters moved since the last reading, a cached one may miss the write that moved them.
     const cached = cachedSnapshot(db, Date.now()) !== null;
@@ -283,6 +343,7 @@ export function poolRoom(db: Db, reposOf: (i: number) => readonly string[] | und
       st = await roomState(db);
     }
     stamp = s;
+    state = st;
     wakeAt = Math.min(Date.now() + ROOM_REFRESH_MS, roomRisesAt(st) ?? Infinity);
     return (pass ??= await queueRoomPass(db, opts.promptId, st));
   };
@@ -293,11 +354,7 @@ export function poolRoom(db: Db, reposOf: (i: number) => readonly string[] | und
   };
   return {
     ...(opts.mayNotCall && { mayNotCall: true }),
-    untaken: (i) => {
-      const refs = refsOf(i), repos = [...reposOf(i) ?? []];
-      const names = refs.length ? refs.map((r) => `${r.repo}#${r.number}`) : repos;
-      return names.length > 1 ? `${names[0]} and ${names.length - 1} more` : names[0] ?? "";
-    },
+    untaken: (i) => namedBy(refsOf(i), reposOf(i) ?? []),
     round: () => { pass = null; rooms.clear(); takers.clear(); },
     room: async (i) => {
       const k = await keyOf(i);
@@ -327,8 +384,3 @@ export class WaitLimitError extends Error {}
 
 /** A queued call withdrawn because the runners it is bound to can no longer take it (awaitCall's `giveBack`). */
 export class GivenBackError extends Error {}
-
-/** Records a Jev call (no account, no slot). */
-export async function startJevRun(db: Db, s: Omit<RunStart, "jobId" | "step" | "stage">): Promise<number> {
-  return await insertRun(db, { ...s, ...stepOf(s.promptId) });
-}

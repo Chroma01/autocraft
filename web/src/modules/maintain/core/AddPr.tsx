@@ -14,6 +14,7 @@ import { useUser } from "../../../shell/UserContext";
 import { Button } from "../../../ui/atoms/Button";
 import { Textarea } from "../../../ui/atoms/Textarea";
 import { Dialog } from "../../../ui/molecules/Dialog";
+import { repoLabel } from "../../../lib/links";
 
 /** The button and its overlay; nothing for a viewer who runs no repo. PRs are read against every repo the viewer runs, not the page's list. */
 export function AddPr({ onAdded }: { onAdded: () => void }) {
@@ -59,7 +60,7 @@ export function AddPr({ onAdded }: { onAdded: () => void }) {
           <Textarea id={id} rows={10} autoFocus value={text} onChange={(e) => { setText(e.target.value); setReply(null); }} onKeyDown={onKey}
             placeholder={t("Paste PR links or repo#123, one or many")} className="w-full font-mono text-sm" />
           <div className="text-xs">
-            {prs.length > 0 && <p className="text-ink/70">{prs.map((p) => `${p.repo}#${p.number}`).join(", ")}</p>}
+            {prs.length > 0 && <p className="text-ink/70">{prs.map((p) => `${repoLabel(p.repo)}#${p.number}`).join(", ")}</p>}
             {skipped.length > 0 && <p className="text-warn">{t("Not read: {list}", { list: skipped.join(", ") })}</p>}
             {!text.trim() && <p className="text-ink/60">{t("Approves each merge and queues it; CI and a final check of the code still run before it lands.")}</p>}
           </div>

@@ -13,7 +13,7 @@ import { ButtonLink } from "../../../ui/atoms/ButtonLink";
 import { GithubLinkButton } from "../../../ui/atoms/GithubButton";
 import { cn } from "../../../ui/cn";
 import { ItemRef } from "../../../ui/molecules/ItemRef";
-import { githubItemUrl, itemPath } from "../../../lib/links";
+import { githubItemUrl, itemPath, repoLabel } from "../../../lib/links";
 import { usePref } from "../../../shell/layoutStorage";
 import { useUser } from "../../../shell/UserContext";
 import { useIsPhone, useWidth } from "../../../shell/useMedia";
@@ -21,10 +21,11 @@ import { Duplicates } from "./Duplicates";
 import { ItemBody, type DockSide } from "./ItemBody";
 import { StateLine } from "./StateLine";
 import { RunnerReasons } from "./RunnerReasons";
+import { isNotFound, loadErrorText } from "./itemLoad";
 
 export type ItemPaneProps = {
   item: ItemKey;
-  /** split: beside the Items list; full: the item's page, `/items/:repo/:number`. */
+  /** split: beside the Items list; full: the item's page, `/items/:owner/:name/:number`. */
   mode: "split" | "full";
   /** The item's full page: the heading's link and Full page. */
   fullHref: string;
@@ -89,11 +90,16 @@ export function ItemPane({ item, mode, fullHref, listHref, onClose }: ItemPanePr
             {d.wait.order && <span className="text-ink/60">{d.wait.order}</span>}
           </p>
         )}
+        {d && d.breaks.length > 0 && (
+          <p className="text-xs text-ink/70">
+            {t("Breaks: {list}.", { list: d.breaks.map((b) => (b.uses === 1 ? t("{consumer} (1 use)", { consumer: b.consumer }) : t("{consumer} ({uses} uses)", { consumer: b.consumer, uses: b.uses }))).join(", ") })}
+          </p>
+        )}
         {d && !phone && (d.people.approvedBy || d.weight !== 5 || d.link || d.head) && (
           <p className="flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-ink/60">
             {d.people.approvedBy && <span>{t("Approved for merge by {who}", { who: d.people.approvedBy })}</span>}
             {d.weight !== 5 && <span>{t("Weight {w}", { w: d.weight })}</span>}
-            {d.link && <span>{d.kind === "pr" ? t("Fixes") : t("Implementation")}: <Link className="underline" to={itemPath(d.link.repo, d.link.number)}>{d.link.repo}#{d.link.number}</Link></span>}
+            {d.link && <span>{d.kind === "pr" ? t("Fixes") : t("Implementation")}: <Link className="underline" to={itemPath(d.link.repo, d.link.number)}>{repoLabel(d.link.repo)}#{d.link.number}</Link></span>}
             {d.head && <span className="code">{t("head {sha}", { sha: d.head.slice(0, 7) })}</span>}
           </p>
         )}
@@ -101,7 +107,11 @@ export function ItemPane({ item, mode, fullHref, listHref, onClose }: ItemPanePr
       <div ref={bodyRef} className="min-h-0 flex-1">
         {d ? (width > 0 && <ItemBody d={d} me={login} narrow={narrow} dockView={dockView} onDockView={setDockView} dockOpen={dockOpen} onDockOpen={setDockOpen} onChange={refetch} />) : error ? (
           <div role="alert" className="flex flex-wrap items-center gap-3 p-4 text-sm">
-            <span className="text-ink/80">{t("{item} is not tracked by AutoCraft, or you cannot see it.", { item: `${repo}#${number}` })}</span>
+            {isNotFound(error) ? (
+              <span className="text-ink/80">{t("{item} is not tracked by AutoCraft, or you cannot see it.", { item: `${repoLabel(repo)}#${number}` })}</span>
+            ) : (
+              <span className="text-bad">{t("Could not load {item}: {error}", { item: `${repoLabel(repo)}#${number}`, error: loadErrorText(error) })}</span>
+            )}
             <Button onClick={() => refetch()}>{t("Retry")}</Button>
           </div>
         ) : (

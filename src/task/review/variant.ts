@@ -1,23 +1,29 @@
-// Review variants (AUTO-178): the ways a pull request's full review can run, the production plan and the review eval's
-// arms. A variant runs specialist passes (task.review.find: a model, a count, one lens of the checklist each or all of it),
-// merges their candidates and what they cleared as correct (each claim with its evidence), and ends with the integrator's turn
-// loop (task.review.integrate): it checks every candidate in the code, rejects a cleared claim without evidence and checks that
-// code itself, may review the change itself, and reports in the full review's shape, so everything after the review is unchanged.
-// A variant with a minor floor has its passes mark style-only points minor and drops them before the merge, so the integrator
-// never reads them. The setting review_variant picks one: `auto` (the default: a plan by the diff's size, src/task/review/plan.ts,
-// whose passes run under the minor floor and whose integrator only checks their candidates), `baseline`
-// (one review with task.review.full), a preset's name, or a JSON configuration over a preset. Parallel passes are read-only
-// sibling calls in the review's workspace, each routed to a runner that takes the review (src/task/session.ts); the integrator
-// binds the workspace alone once they have ended.
+// Review variants (AUTO-178): the ways a pull request's full review can run, the production review and the review eval's arms.
+// The production review (`auto`, the default) is one call: an Opus session with the full review's prompt that starts its own
+// reviewers (src/task/review/reviewers.ts), subagents on Sonnet and Haiku with the specialist pass's instructions, decides how to
+// split the work from the eval's findings and the plan the diff suggests (src/task/review/plan.ts), checks their candidates in
+// the code and writes the report. So a review holds one Task Runner slot from start to end, whatever the change's size.
+// The other variants run specialist passes as calls of their own (task.review.find: a model, a count, one lens of the checklist
+// each or all of it), merge their candidates and what they cleared as correct (each claim with its evidence), and end with the
+// integrator's turn loop (task.review.integrate): it checks every candidate in the code, rejects a cleared claim without evidence
+// and checks that code itself, may review the change itself, and reports in the full review's shape, so everything after the
+// review is unchanged. A variant with a minor floor has its passes mark style-only points minor and drops them before the merge,
+// so the integrator never reads them. The setting review_variant picks one: `auto`, `passes` (the plan's passes per area under
+// the minor floor, with an integrator that only checks their candidates; one review with task.review.full for a small change),
+// `baseline` (one review with task.review.full), a preset's name, or a JSON configuration over a preset. Parallel passes are
+// read-only sibling calls in the review's workspace, each routed to a runner that takes the review (src/task/session.ts); the
+// integrator binds the workspace alone once they have ended.
 import type { Db } from "../../db/index.ts";
 import { readConfig, SETTINGS } from "../../data/control/index.ts";
 import { REVIEW_LENSES, type ReviewLens } from "../../prompts/tasks.ts";
 import { claudePromptOf } from "../../prompts/index.ts";
-import type { FailedEnd, KindModule, PassCall, PassContext, PassPlan, ReviewPasses, RunEnd, SessionInput, SessionReport } from "../contract.ts";
+import { GIVEN_BACK, type FailedEnd, type KindModule, type PassCall, type PassContext, type PassPlan, type ReviewPasses, type RunEnd, type SessionInput, type SessionReport } from "../contract.ts";
 import { turnText } from "../kinds/prompt-text.ts";
 import { REPORT_MESSAGE, TURN_CALL, type SessionPrompt, type TurnAs } from "../session.ts";
+import { FLOOR_NOTE, itemFile, reviewerAgents, SESSION_REVIEWERS_MAX, sessionSection } from "./reviewers.ts";
 import { InfraError } from "../../effects/infra.ts";
-import { uncoveredOf } from "../kinds/review.ts";
+import { stopOf, uncoveredOf } from "../kinds/review.ts";
+import { findingClassOf } from "./blocking-ask.ts";
 import { diffIndex, splitDiff } from "./diff.ts";
 import { data, reviewBlock } from "./prompts.ts";
 import { reviewPlan, type ReviewPlan } from "./plan.ts";
@@ -95,34 +101,39 @@ export const FINE_LENSES: readonly { name: string; parent: ReviewLens; text: str
   { name: "tests-perf", parent: "correctness", text: "tests and cost: tests that cannot fail, cannot produce the case they name, depend on timing or environment, or are missing for the new behaviour; and per-frame or per-item work that grows with input, blocking IO on the UI thread, and unbounded growth." },
 ];
 
-/** A named variant (config null: the baseline review), or `auto`: the plan by the diff's size, its passes in parallel unless told not to. */
-export type Variant = { name: string; config: VariantConfig | null } | { name: "auto"; auto: { parallel: boolean } };
+/**
+ * A named variant (config null: the baseline review); `auto`: the one-session review with its own reviewers; or `passes`: the plan
+ * by the diff's size as calls of their own, its passes in parallel unless told not to.
+ */
+export type Variant = { name: string; config: VariantConfig | null } | { name: "passes"; plan: { parallel: boolean } } | { name: "auto"; session: true };
 
 const isModel = (v: unknown): v is VariantModel => (VARIANT_MODELS as readonly unknown[]).includes(v);
 const obj = (v: unknown): Record<string, unknown> | null => (v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : null);
 
 /**
- * The variant a review_variant value names: `auto` (also the empty value), `baseline` (config null), a preset, or a JSON object
- * with an optional `preset` to start from and any of `specialists` ({model, count, lenses}, or null for none), `integrator`
- * ({model, ownPass}), `effort`, `tools` ({ra}), `parallel` and `name`. `{"preset": "auto", "parallel": false}` is the plan with
- * its passes one after another.
+ * The variant a review_variant value names: `auto` (also the empty value), `passes`, `baseline` (config null), a preset, or a
+ * JSON object with an optional `preset` to start from and any of `specialists` ({model, count, lenses}, or null for none),
+ * `integrator` ({model, ownPass}), `effort`, `tools` ({ra}), `parallel` and `name`. `{"preset": "passes", "parallel": false}` is
+ * the plan with its passes one after another.
  */
 export function variantOf(raw: string): Variant | { error: string } {
   const s = raw.trim();
-  if (!s || s === "auto") return { name: "auto", auto: { parallel: true } };
+  if (!s || s === "auto") return { name: "auto", session: true };
+  if (s === "passes") return { name: "passes", plan: { parallel: true } };
   if (s === "baseline") return { name: "baseline", config: null };
   const preset = PRESETS[s];
   if (preset) return { name: s, config: preset };
-  if (!s.startsWith("{")) return { error: `review_variant ${JSON.stringify(s.slice(0, 60))} is neither baseline, a preset (${Object.keys(PRESETS).join(", ")}) nor a JSON configuration` };
+  if (!s.startsWith("{")) return { error: `review_variant ${JSON.stringify(s.slice(0, 60))} is neither auto, passes, baseline, a preset (${Object.keys(PRESETS).join(", ")}) nor a JSON configuration` };
   let v: unknown;
   try { v = JSON.parse(s); } catch { return { error: "review_variant is not valid JSON" }; }
   const o = obj(v);
   if (!o) return { error: "review_variant's JSON is not an object" };
-  if (o.preset === "auto") {
+  if (o.preset === "auto") return { error: "the auto review takes no options" };
+  if (o.preset === "passes") {
     const extra = Object.keys(o).find((k) => k !== "preset" && k !== "parallel");
-    if (extra) return { error: `the auto plan takes only parallel, not ${extra}` };
+    if (extra) return { error: `the passes plan takes only parallel, not ${extra}` };
     if (o.parallel !== undefined && typeof o.parallel !== "boolean") return { error: "parallel must be true or false" };
-    return { name: "auto", auto: { parallel: o.parallel !== false } };
+    return { name: "passes", plan: { parallel: o.parallel !== false } };
   }
   const base = o.preset === undefined ? ARM_A : typeof o.preset === "string" ? PRESETS[o.preset] : undefined;
   if (!base) return { error: `review_variant names no preset ${JSON.stringify(o.preset)}` };
@@ -233,9 +244,6 @@ export function areaFiles(plan: ReviewPlan, diff: string): { path: string; text:
 /** The most file paths a pass's reading order lists. */
 const ORDER_FILES_MAX = 200;
 
-/** What a pass under the minor floor is told about style-only points. */
-const FLOOR_NOTE = 'Mark a candidate that is style only, with no effect on behaviour (naming, wording, formatting or tidiness), with "minor": true: it is left out of the review. A comment, document or spec that says something the code does not do is a defect, not style: give it without the mark. Give every other defect without it, however small its effect.';
-
 function passSection(p: PassSpec, floor?: VariantConfig["floor"]): string {
   const lens = p.focus ? `Your lens: ${p.lens}, and within it only ${p.focus.name}: ${p.focus.text} Other passes cover the rest of ${p.lens} and the other lenses.`
     : p.lens ? `Your lens: ${p.lens}.` : `Work through all the lenses, in this order: ${p.order.join(", ")}.`;
@@ -269,7 +277,7 @@ export function candidatesOf(v: unknown): Candidate[] {
     const line = typeof o.line === "number" && Number.isInteger(o.line) && o.line > 0 ? o.line : undefined;
     const cls = o.class === null ? null : text(o.class, 40) || undefined;
     out.push({
-      title, detail: typeof o.detail === "string" ? o.detail.trim().slice(0, 2000) : "", ...(file && { file }), ...(file && line && { line }),
+      title, detail: typeof o.detail === "string" ? o.detail.trim().slice(0, 20_000) : "", ...(file && { file }), ...(file && line && { line }),
       ...(evidence && { evidence }), ...(trigger && { trigger }), ...(lens && { lens }), ...(typeof o.introduced === "boolean" && { introduced: o.introduced }), ...(cls !== undefined && { class: cls }),
       ...(o.minor === true && { minor: true as const }),
     });
@@ -345,16 +353,22 @@ export function mergeCandidates(lists: readonly (readonly Candidate[])[]): Merge
 
 export type Verdict = "confirmed" | "rejected" | "unsure";
 
+/** A candidate a pass classed as a regression. */
+const regressionClaim = (c: Candidate | undefined): boolean => typeof c?.class === "string" && findingClassOf(c.class) === "regression";
+
 /**
  * The integrator's report with its verdicts applied: a finding whose listed candidates were all rejected is dropped, one with no
  * confirmed candidate never blocks (class null), and a candidate it judged confirmed or unsure that no finding covers is added as
- * a finding that does not block, so a judged candidate is not lost. A candidate a finding cites without a verdict counts as
+ * a finding that does not block, so a judged candidate is not lost. What the integrator could not confirm may still be a
+ * regression: a finding with no confirmed candidate keeps any stop as `unsure`, and so does one that cites a candidate a pass classed
+ * as a regression; an added candidate so classed gets stop `unsure` too. A candidate a finding cites without a verdict counts as
  * unsure; one with neither a verdict nor a finding is not posted: it is returned in `unjudged`, for staff. Without the own pass,
  * a finding that names no listed candidate is dropped. A dropped finding leaves a null in its place, so the numbers the report's
  * commands use still point at the same findings.
  */
 export function applyVerdicts(raw: Record<string, unknown>, listed: readonly Merged[], ownPass: boolean): { report: Record<string, unknown>; rejected: number; unsure: number; unjudged: Merged[] } {
   const ids = new Set(listed.map((c) => c.id));
+  const byId = new Map(listed.map((c) => [c.id, c] as const));
   const verdicts = new Map<string, Verdict>();
   for (const x of Array.isArray(raw.verdicts) ? raw.verdicts : []) {
     const o = obj(x);
@@ -375,13 +389,17 @@ export function applyVerdicts(raw: Record<string, unknown>, listed: readonly Mer
     for (const id of cited) covered.add(id);
     const vs = cited.map(of);
     if (vs.every((v) => v === "rejected")) findings.push(null);
-    else findings.push(vs.includes("confirmed") ? f : { ...o, class: null, blocking: false });
+    else if (vs.includes("confirmed")) findings.push(f);
+    else {
+      const unsure = stopOf(o?.stop) !== undefined || cited.some((id) => regressionClaim(byId.get(id)));
+      findings.push({ ...o, class: null, blocking: false, ...(unsure && { stop: "unsure" }) });
+    }
   }
   const unjudged: Merged[] = [];
   for (const c of listed) {
     if (covered.has(c.id) || of(c.id) === "rejected") continue;
     if (!verdicts.has(c.id)) unjudged.push(c);
-    else findings.push({ title: c.title, detail: c.detail, class: null, ...(c.file && { file: c.file }), ...(c.line && { line: c.line }) });
+    else findings.push({ title: c.title, detail: c.detail, class: null, ...(c.file && { file: c.file }), ...(c.line && { line: c.line }), ...(regressionClaim(c) && { stop: "unsure" }) });
   }
   const count = (v: Verdict): number => [...verdicts.values()].filter((x) => x === v).length;
   return { report: { ...raw, findings }, rejected: count("rejected"), unsure: count("unsure") + listed.filter((c) => covered.has(c.id) && !verdicts.has(c.id)).length, unjudged };
@@ -438,11 +456,12 @@ const NO_PASS_WHY_MAX = 1500;
 /** The candidates the integrator gets beyond LISTED_MAX for each area past the first, up to LISTED_SPLIT_MAX. */
 export const LISTED_AREA_MORE = 15, LISTED_SPLIT_MAX = 90;
 /**
- * The harness turns the integrator's call may take: TURN_CALL's for its own review, and INTEGRATOR_TURNS_PER more for each
- * candidate it checks (open the cited code, read what it depends on).
+ * The harness turns the integrator's call may take: TURN_CALL's when it reviews the change itself, INTEGRATOR_CHECK_TURNS when it
+ * only checks the candidates (read the diff, write the report), and INTEGRATOR_TURNS_PER more for each candidate it checks (open
+ * the cited code, read what it depends on). Without the own pass and with no candidate left, the call only writes a summary.
  */
-export const INTEGRATOR_TURNS_PER = 2;
-export const integratorTurns = (candidates: number): number => TURN_CALL.maxTurns + INTEGRATOR_TURNS_PER * candidates;
+export const INTEGRATOR_CHECK_TURNS = 40, INTEGRATOR_TURNS_PER = 2;
+export const integratorTurns = (candidates: number, ownPass: boolean): number => (ownPass ? TURN_CALL.maxTurns : INTEGRATOR_CHECK_TURNS) + INTEGRATOR_TURNS_PER * candidates;
 const listedMax = (plan: ReviewPlan | undefined): number => Math.min(LISTED_SPLIT_MAX, LISTED_MAX + LISTED_AREA_MORE * Math.max(0, (plan?.areas.length ?? 1) - 1));
 
 /** The passes the time bound cut, for the integrator: their lenses, with their areas in a split change. Empty when none was cut. */
@@ -487,16 +506,17 @@ export function candidatesSection(listed: readonly Merged[], cut: number, passes
 type RunSpec = { name: string; config: VariantConfig; passes: PassSpec[]; plan?: ReviewPlan; files: { path: string; text: string }[] };
 
 /**
- * The run of a variant on this input; null for the baseline. Under `auto` a small change runs no passes (reviewPasses runs it
- * with task.review.full, as the baseline), any other AUTO (arm M's passes under the minor floor, the integrator without its own
- * review) per area.
+ * The passes run of a variant on this input; null for the baseline and for `auto`, which runs no passes of its own (sessionRun).
+ * Under `passes` a small change runs no passes (reviewPasses runs it with task.review.full, as the baseline), any other AUTO
+ * (arm M's passes under the minor floor, the integrator without its own review) per area.
  */
 export function runSpecOf(v: Variant, input: Pick<SessionInput, "diff" | "item">): RunSpec | null {
-  if ("auto" in v) {
+  if ("session" in v) return null;
+  if ("plan" in v) {
     const diff = input.diff ?? "";
     const plan = reviewPlan(diff, input.item.body, PLAN_LENSES);
     const base = plan.tier === "small" ? ARM_A : AUTO;
-    return { name: v.name, config: { ...base, ...(v.auto.parallel && { parallel: true }) }, passes: planPasses(plan), plan, files: areaFiles(plan, diff) };
+    return { name: v.name, config: { ...base, ...(v.plan.parallel && { parallel: true }) }, passes: planPasses(plan), plan, files: areaFiles(plan, diff) };
   }
   if (!v.config) return null;
   const files = input.diff !== null ? diffIndex(input.diff).map((e) => e.path) : [];
@@ -519,21 +539,44 @@ type PassDone = { call: PassCall; got?: Candidate[]; cleared?: Cleared[]; unread
  * in turn, of `clearedTotal` given; a state saved before it was kept has none), the calls so far and the files each reporting pass did not read, with its area in a large change,
  * and under the minor floor the candidates it dropped (`floored`, with their titles and places in `flooredList`).
  * A try a restart cut off or a run going on from a stop rebuilds the plan from it: passes not done run (or take back their calls),
- * and with `merged` the integrator goes on with the same candidates.
+ * and with `merged` the integrator goes on with the same candidates. A fresh try after an infrastructure end rebuilds it from
+ * what carriedReview keeps.
  */
 type SavedReview = {
   run: Omit<RunSpec, "files" | "passes">; done: Record<string, PassDone>;
   merged?: { listed: Merged[]; total: number; cleared?: Cleared[]; clearedTotal?: number; calls: PassCall[]; unread: { area?: number; files: string[] }[]; floored?: number; flooredList?: NonNullable<ReviewPasses["flooredCandidates"]> };
 };
 const savedReview = (v: unknown): SavedReview | null => (obj(v) && obj((v as SavedReview).run) ? v as SavedReview : null);
+/**
+ * What the one-session review keeps on its run: its variant's name and the plan it was shown, so a restart shows the same one,
+ * and its turns so far, so the review's record keeps their time and cost across a restart or a continuation after a stop.
+ */
+type SavedSession = { session: { name: string; plan: ReviewPlan; calls?: PassCall[] } };
+const savedSession = (v: unknown): SavedSession | null => (obj(v) && obj((v as SavedSession).session) && obj((v as SavedSession).session.plan) ? v as SavedSession : null);
 
 /**
- * A full review's passes under the variant review_variant names, with `base` the review kind whose end reads the integrator's
- * report, or as the run's record (`c.saved`) has them. Null for another scope or the baseline; an end for a value that names no
- * variant or asks for tools not built.
+ * What a fresh try after an infrastructure end goes on from (KindModule.carryPasses): the merged candidates of specialist passes,
+ * or else the passes that reported, so one that was stopped, gave no report or failed is asked again. Null when the state holds
+ * neither: the try reads review_variant again.
+ */
+export function carriedReview(v: unknown): SavedReview | null {
+  const s = savedReview(v);
+  if (!s) return null;
+  if (s.merged) return s.merged.calls.some((c) => c.step === "specialist") ? s : null;
+  const done = Object.fromEntries(Object.entries(s.done).filter(([, d]) => d.got));
+  return Object.keys(done).length ? { ...s, done } : null;
+}
+
+/**
+ * A full review's run under the variant review_variant names, with `base` the review kind whose end reads the report, or as the
+ * run's record (`c.saved`) has it: `auto`'s one session, or the passes and integrator of another variant. Null for another scope
+ * or the baseline; an end for a variant that asks for tools not built. A value that names no variant (a typo, bad JSON) is
+ * logged and the review runs `auto` instead.
  */
 export async function reviewPasses(db: Db, c: PassContext, base: KindModule, bounds: PassBounds = PASS_BOUNDS): Promise<PassPlan | null> {
   if (c.task.scope !== "full") return null;
+  const ongoing = savedSession(c.saved);
+  if (ongoing) return await sessionRun(c, base, ongoing.session);
   const saved = savedReview(c.saved);
   let run: RunSpec;
   // The passes are not kept: each area's files are in the plan, and the specs are rebuilt from the plan or the configuration alone.
@@ -544,8 +587,20 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule, bou
   }
   else {
     const cfg = await readConfig(db, [SETTINGS.reviewVariant.name]);
-    const v = variantOf(cfg.reviewVariant);
-    if ("error" in v) return { end: failed(v.error) };
+    let v = variantOf(cfg.reviewVariant);
+    if ("error" in v) {
+      // A typo in the setting would otherwise fail every full review; the record then names auto, which is what runs.
+      const why = v.error.startsWith("review_variant") ? v.error : `review_variant: ${v.error}`;
+      console.error(`${why}; the full review runs the auto review instead`);
+      v = variantOf("auto");
+      if ("error" in v) return { end: failed(v.error) };
+    }
+    if ("session" in v) {
+      const plan = reviewPlan(c.input.diff ?? "", c.input.item.body, PLAN_LENSES, SESSION_REVIEWERS_MAX);
+      const session = { name: v.name, plan };
+      await c.save({ session } satisfies SavedSession);
+      return await sessionRun(c, base, session);
+    }
     const spec = runSpecOf(v, c.input);
     if (!spec) return null;
     run = spec;
@@ -659,10 +714,15 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule, bou
     } else for (const n of specs.keys()) done.push(await kept(n));
     // A pass that returned no report (its call failed, it was stopped, or it gave none) failed: the review goes on with the others
     // unless most of the passes that ended failed, and the files of an area none of whose passes reported stay uncovered. A pass
-    // cut at the time bound does not count either way; with none reporting at all, the review fails naming every pass.
+    // cut at the time bound does not count either way; with none reporting at all, the review fails naming every pass. When every
+    // pass ended only because its call was given back (none cut at the bound), the review's end keeps the GIVEN_BACK prefix, so
+    // it is bound again at once and not counted as an infra failure (src/task/retry.ts), as each pass's own end would be.
     if (done.length && !done.some((d) => d.got)) {
       const reasons = done.map((d, n) => `pass ${n + 1}${d.call.lens ? ` (${d.call.lens}${d.call.area !== undefined ? `, area ${d.call.area}` : ""})` : ""}: ${d.call.stopped ? `stopped (${d.call.stopped})` : d.call.error ?? "no report"}`);
       const lateOnes = done.filter((d) => d.late).length;
+      if (lateOnes === 0 && done.every((d) => d.failure?.layer === "runner" && d.failure.message.startsWith(GIVEN_BACK))) {
+        throw new InfraError("runner", `${GIVEN_BACK} none of the ${done.length} specialist passes returned a report: ${reasons.join("; ")}`.slice(0, NO_PASS_WHY_MAX));
+      }
       // A pass that ended on its own keeps its failure layer (the infrastructure wait reads it); a cut pass has none.
       const layer = done.find((d) => d.failure)?.failure?.layer ?? "call";
       throw new InfraError(layer, `none of the ${done.length} specialist passes returned a report${lateOnes ? ` (${lateOnes} cut at the time limit)` : ""}: ${reasons.join("; ")}`.slice(0, NO_PASS_WHY_MAX));
@@ -700,7 +760,7 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule, bou
   const cover: AreaCover[] = areas.map((a) => ({ files: a.files, unread: unread.filter((u) => u.area === a.n).map((u) => u.files) }));
   const ownPass = conf.integrator.ownPass;
   const section = specs.length ? candidatesSection(listed, total - listed.length, specs.length - calls.filter((x) => x.late).length, ownPass, run.plan?.areas ?? [], calls.filter((x) => x.late), cleared, clearedCut, floored ?? 0) : "## Your review\n\nNo specialist passes ran: review the change yourself.";
-  const as: TurnAs = { promptId: "task.review.integrate", model: conf.integrator.model, effort: conf.effort, maxTurns: integratorTurns(listed.length) };
+  const as: TurnAs = { promptId: "task.review.integrate", model: conf.integrator.model, effort: conf.effort, maxTurns: integratorTurns(listed.length, ownPass) };
   let verdicts = { rejected: 0, unsure: 0 };
   let unjudged: Merged[] = [];
   const passes = (): ReviewPasses => ({
@@ -727,6 +787,40 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule, bou
       await c.save(state);
     },
     finish: (end) => withPasses(end, passes()),
+  };
+}
+
+/**
+ * The harness turns the one-session review may take: its own review's (TURN_CALL's) and INTEGRATOR_TURNS_PER more for each
+ * candidate its reviewers may give it to check, up to the most the passes' integrator is given (LISTED_MAX); starting the
+ * reviewers takes a turn or two, as they start together. Subagents' turns are their own and do not count.
+ */
+export const SESSION_TURNS = TURN_CALL.maxTurns + INTEGRATOR_TURNS_PER * LISTED_MAX;
+
+/**
+ * The one-session review (`auto`): the full review's own prompt (task.review.full, so maintainers' edits of it apply) with the
+ * reviewers section and the plan the diff suggests, on Opus, with the reviewers as subagents (src/task/review/reviewers.ts). Its
+ * reviewers' work and cost are part of its one call: the call's cost is the harness's total, subagents included. The call's time
+ * is bounded by the session limits every turn has (session_cap_minutes, 3 hours by default, and the idle limit, which a
+ * reviewer's progress resets): the passes' own bound was 33 minutes and the integrator's checking well under two hours. The item
+ * file and each area's diff are placed again on a rebuild, as a workspace brought back from its checkpoint may not hold them.
+ */
+async function sessionRun(c: PassContext, base: KindModule, saved: SavedSession["session"]): Promise<PassPlan> {
+  const { name, plan } = saved;
+  const input = c.input, item = c.task.item;
+  const areas = areaFiles(plan, input.diff ?? "");
+  await c.place([itemFile(input.item), ...areas]);
+  const p = claudePromptOf("task.review.full");
+  const as: TurnAs = { promptId: "task.review.full", model: p.models[0]!, effort: p.effort, maxTurns: SESSION_TURNS, agents: reviewerAgents(item) };
+  const calls: PassCall[] = [...(saved.calls ?? [])];
+  return {
+    prompt: turnText("task.review.full", item, reviewBlock("full", input, input.context?.text ?? null, [sessionSection(plan, areas.map((f) => f.path))])),
+    kind: base, as,
+    onTurn: async (r, ms) => {
+      calls.push({ step: "integrator", model: r.model ?? as.model, effort: p.effort, ms, cost: r.cost, ...(r.stopped && { stopped: r.stopped.limit }) });
+      await c.save({ session: { name, plan, calls } } satisfies SavedSession);
+    },
+    finish: (end) => withPasses(end, { variant: name, config: null, plan: planRecord(plan), calls, totals: totalsOf(calls), candidates: 0, cut: 0, rejected: 0, unsure: 0 }),
   };
 }
 
