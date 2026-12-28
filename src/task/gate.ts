@@ -737,8 +737,35 @@ const DELETE_VERB = /\b(delete|deletion|remove|removal|drop|rename)\b/gi;
 const CHANGE_VERB = /\b(change|edit|update|add|set|remove|rename|replace|modify)\b/gi;
 const CFG_WORD = /\bcfg\b/gi;
 const escape = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-/** Where the clause a verb applies to ends: what comes after is about something else ("... and keep `y`", "`x`, which it replaces", "rename `x` to `y`"). */
-const CLAUSE_END = /\b(?:keep(?:s|ing)?|kept|retain(?:s|ing)?|stays?|remains?|which|that|but|while|instead|in\s+favou?r|to|with|for|as|so|because|since)\b/i;
+/**
+ * The words that can stand between a delete verb and the names it applies to, or lead into them: articles, which side's, "test",
+ * "module", "and"/"or", and "adds" for "the test the pull request adds". Any other word (`keep`, `take`, `use`, `not`, `rather`, `to`,
+ * `in`) starts another clause.
+ */
+const OBJECT_WORDS = new Set(["the", "a", "an", "this", "these", "those", "its", "their", "both", "new", "old", "own", "pull", "request", "pr", "default", "branch", "main", "our", "ours", "theirs", "side", "test", "tests", "module", "modules", "function", "functions", "mod", "fn", "named", "called", "and", "or", "also", "of", "add", "adds", "added", "introduce", "introduces", "introduced", "write", "writes", "wrote", "written", "has", "have"]);
+/** A word, a comma, or a name in backticks or quotes. */
+const OBJECT_TOKEN = /`[^`]*`|"[^"]*"|'[^']*'|[^\s,]+|,/g;
+
+/**
+ * The text right after a delete verb that the verb applies to: its object, up to the first word that starts another clause
+ * (OBJECT_WORDS lists what does not). Names in backticks or quotes count anywhere in it; a bare word counts only as part of `name`.
+ * "that" and "which" lead into the object only before its first name ("the test that the pull request adds, `x`"), not after it
+ * ("`x`, which it replaces").
+ */
+function objectOf(rest: string, name: string): string {
+  const parts = name.split(/\s+/);
+  let seen = false, end = 0;
+  for (const m of rest.matchAll(OBJECT_TOKEN)) {
+    const bare = m[0].replace(/^[([{]+|[)\]}.:;!?]+$/g, ""), word = bare.replace(/['\u2019]s?$/, "");
+    if (/^[`"']./.test(bare)) seen = true;
+    else if (bare && m[0] !== "," && !OBJECT_WORDS.has(word.toLowerCase()) && !(/^(that|which)$/i.test(word) && !seen)) {
+      if (!parts.includes(word)) break;
+      seen = true;
+    }
+    end = m.index + m[0].length;
+  }
+  return rest.slice(0, end);
+}
 
 /** Whether one sentence of the instruction has the verb, not negated, and names `name` exactly (not as part of a longer name or path). */
 function said(instruction: string, verb: RegExp, name: string): boolean {
@@ -752,18 +779,14 @@ function saidAs(instruction: string, verb: RegExp, named: RegExp): boolean {
 }
 
 /**
- * Whether one sentence of the instruction has the verb, not negated, and names `name` exactly in the clause the verb applies to: after
- * it, up to the next word that starts another clause (CLAUSE_END). "Keep `y` and drop `x`" names `x` for drop, not `y`.
+ * Whether one sentence of the instruction has the verb, not negated, and names `name` exactly in what the verb applies to
+ * (objectOf). "Keep `y` and drop `x`" and "drop `x` and take `y`" name `x` for drop, not `y`.
  */
 function saidOf(instruction: string, verb: RegExp, name: string): boolean {
   if (!name) return false;
   const named = new RegExp(`(^|[^\\w:/.-])${escape(name)}($|[^\\w:/-])`);
-  return sentences(instruction).some((s) => [...s.matchAll(verb)].some((m) => {
-    if ((NOUN.test(m[0]) ? NOUN_NEGATED : NEGATED).test(s.slice(0, m.index))) return false;
-    const rest = s.slice(m.index + m[0].length);
-    const end = rest.search(CLAUSE_END);
-    return named.test(end < 0 ? rest : rest.slice(0, end));
-  }));
+  return sentences(instruction).some((s) => [...s.matchAll(verb)].some((m) =>
+    !(NOUN.test(m[0]) ? NOUN_NEGATED : NEGATED).test(s.slice(0, m.index)) && named.test(objectOf(s.slice(m.index + m[0].length), name))));
 }
 
 const QUOTED = (name: string): string => `[\`'"]${escape(name)}[\`'"]`;

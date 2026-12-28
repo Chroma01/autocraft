@@ -326,8 +326,9 @@ export type MergedMods = {
   /** The modules that have configuration attributes neither side has them under, or have lost theirs. */
   misplaced: string[];
   /**
-   * The test functions the resolution leaves with an empty body where a side has it with a body, unless a side emptied it (had it
-   * empty where the merge base had a body): a side that only kept an empty merge-base test did not.
+   * The test functions the resolution leaves with an empty body where a side has it with a body, unless a side emptied it (has it
+   * empty where the merge base had a body): a side that only kept an empty merge-base test, or added an empty one that the other
+   * side added with a body, did not.
    */
   emptied: string[];
 };
@@ -562,9 +563,10 @@ export function mergedMods(now: string, ours: string, theirs: string, fork: stri
     cfg: (target) => kept && (!target?.startsWith("mod ") || (n.modCfgs.get(target.slice(4))?.size ?? 0) <= 1),
     emptied: [...new Set(n.tests.filter((d) => d.empty).filter((d) => {
       const there = [o, t].flatMap((s) => s.tests.filter((e) => e.key === d.key));
-      // A side that has it empty excuses the result only when it emptied it: not when the merge base had it empty already.
-      const was = f.tests.filter((e) => e.key === d.key);
-      return there.some((e) => !e.empty) && (!there.some((e) => e.empty) || was.some((e) => e.empty));
+      // A side that has it empty excuses the result only when it emptied it: the merge base had it with a body. Not when the merge
+      // base had it empty already, or had no such test (both sides added it, one of them empty).
+      const emptiedBySide = there.some((e) => e.empty) && f.tests.some((e) => e.key === d.key && !e.empty);
+      return there.some((e) => !e.empty) && !emptiedBySide;
     }).map((d) => d.name))],
   };
 }

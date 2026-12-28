@@ -372,6 +372,8 @@ test("a resolution's test modules and test functions are judged by the file it l
   };
   // The pull request adds `x` and `w` where the default branch adds `y`; the resolution keeps `y` alone.
   const dropped = (...ours: string[]) => [tests(t("a")), tests(t("a"), ...ours), tests(t("a"), t("y", "two();")), tests(t("a"), t("y", "two();"))] as const;
+  // The resolution keeps the pull request's `x` and drops the default branch's `y` (its attribute keeps the dropped one in the hunk).
+  const keptX = [tests(t("a")), tests(t("a"), t("x", "one();")), tests(t("a"), t("y", "two();").replace("    #[test]", "    #[should_panic]\n    #[test]")), tests(t("a"), t("x", "one();"))] as const;
   const option = "Keep the default branch's test `y` and drop the pull request's test `x`, which it replaces.";
   const cases: [what: string, passes: boolean, fork: string, ours: string, theirs: string, result: string, o?: Row][] = [
     ["one attribute line shared by two new modules", true, file(), file("#[cfg(test)]\nmod a_tests;"), file("#[cfg(test)]\nmod b_tests;"), file("#[cfg(test)]\nmod a_tests;\n#[cfg(test)]\nmod b_tests;")],
@@ -398,7 +400,11 @@ test("a resolution's test modules and test functions are judged by the file it l
     // 5. The option a person chose names the test the resolution drops.
     ["case 5, the chosen option names the test", true, ...dropped(t("x", "one();")), { chose: option }],
     ["case 5, a second test the chosen option does not name", false, ...dropped(t("x", "one();"), t("w", "three();")), { chose: option }],
-    ["case 5, the chosen option keeps `y`, and the resolution drops it and keeps `x`", false, tests(t("a")), tests(t("a"), t("x", "one();")), tests(t("a"), t("y", "two();").replace("    #[test]", "    #[should_panic]\n    #[test]")), tests(t("a"), t("x", "one();")), { chose: option }],
+    ["case 5, the chosen option keeps `y`, and the resolution drops it and keeps `x`", false, ...keptX, { chose: option }],
+    ["case 5, the chosen option drops `x` and takes `y`, and the resolution drops `y`", false, ...keptX, { chose: "Drop the pull request's test `x` and take the default branch's test `y`." }],
+    ["case 5, the chosen option drops `x`, not `y`, and the resolution drops `y`", false, ...keptX, { chose: "Drop `x`, not `y`." }],
+    ["case 5, the chosen option drops `x` rather than `y`, and the resolution drops `y`", false, ...keptX, { chose: "Drop `x` rather than `y`." }],
+    ["case 5, the chosen option names the test in a clause about the test", true, ...dropped(t("x", "one();")), { chose: "Drop the test that the pull request adds, `x`, and use the default branch's `y`." }],
     ["case 5, the option's words in a task that resolves no conflict", false, ...dropped(t("x", "one();")), { chose: option, kind: "ci-fix" }],
     // What stays refused.
     ["a test function one side adds, missing", false, ...dropped(t("x", "one();"))],
@@ -413,6 +419,8 @@ test("a resolution's test modules and test functions are judged by the file it l
     ["a test both sides change, emptied, in a file of tests alone, whose hunk names no module", false, top("one();"), top("two();"), top("three();"), top("")],
     ["a helper both sides change, emptied", true, top("one();").replace("#[test]\n", ""), top("two();").replace("#[test]\n", ""), top("three();").replace("#[test]\n", ""), top("").replace("#[test]\n", "")],
     ["a placeholder the merge base has empty, which the default branch fills in, left empty", false, tests(t("a", "")), tests(t("a", "")), tests(t("a", "one();")), tests(t("a", ""))],
+    ["a test both sides add, empty on the pull request and with a body on the default branch, left empty", false, tests(t("a")), tests(t("a"), t("x", "")), tests(t("a"), t("x", "one();")), tests(t("a"), t("x", ""))],
+    ["a test both sides add, empty on one side, kept with the body", true, tests(t("a")), tests(t("a"), t("x", "")), tests(t("a"), t("x", "one();")), tests(t("a"), t("x", "one();"))],
     ["a test the default branch empties, kept so", true, tests(t("a", "one();")), tests(t("a", "two();")), tests(t("a", "")), tests(t("a", ""))],
     ["a test no longer marked as a test", false, tests(t("a")), tests(t("a"), t("x", "one();")), tests(t("a"), t("y", "two();")), tests(t("a"), "    fn x() {\n        one();\n    }\n", t("y", "two();"))],
     ["a test ignored", false, tests(t("a")), tests(t("a"), t("x", "one();")), tests(t("a"), t("y", "two();")), tests(t("a"), t("x", "one();").replace("#[test]", "#[test]\n    #[ignore]"), t("y", "two();"))],
