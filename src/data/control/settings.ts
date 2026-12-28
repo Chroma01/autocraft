@@ -13,14 +13,15 @@ import { queryDb } from "../../db/query-db.ts";
 import { addAudit } from "./audit.ts";
 import { loadStageLimits } from "./limits.ts";
 import { loadTrackedRepos } from "./repos.ts";
-import { dropHeld, holdSettings, processSettings, processTracked, readingMark, type Held } from "./held.ts";
+import { dropHeld, heldFor, heldMark, holdSettings, onHeldMoved, patchHeld, processSettings, processTracked, readingMark, readOnce, type Held } from "./held.ts";
 import { loadTrips } from "./trips.ts";
+import { isPathGlob } from "../../core/path-globs.ts";
 import { DEFAULT_OPTIONAL_CHECKS } from "../../core/rules.ts";
 import { SESSION_LIMIT_DEFAULTS } from "../../task/contract.ts";
 import { parseExtCheckouts, parseGateWorkflow, type ExtCheckout } from "../../worker/ext-checkouts.ts";
 import { parseExtraScripts, type ExtraScript } from "../../worker/node.ts";
 import { SOURCE_MAX_MIB_DEFAULT } from "../../worker/tarball.ts";
-import type { Config, ControlSnapshot, LiveConfig, RepoConfig, SettingDef, SettingKey, SettingPatch, SettingRow, SettingType, TrackedRepo } from "./types.ts";
+import type { Config, ControlSnapshot, ExpectedCheck, LiveConfig, RepoConfig, SettingDef, SettingKey, SettingPatch, SettingRow, SettingType, TrackedRepo } from "./types.ts";
 import { outsideJob } from "../../runner/job-scope.ts";
 
 // ---- the registry ------------------------------------------------------------------------------------------------------
@@ -39,6 +40,12 @@ const intIn = (raw: string | undefined, min: number, max: number, dflt: number):
 const jsonOf = (raw: string | undefined): unknown => {
   if (raw === undefined) return undefined;
   try { return JSON.parse(raw) as unknown; } catch { return undefined; }
+};
+const expectedChecks = (raw: string | undefined): ExpectedCheck[] => {
+  const v = jsonOf(raw);
+  return (Array.isArray(v) ? (v as Partial<ExpectedCheck>[]) : []).flatMap((c) => (typeof c?.name === "string" && typeof c.app === "string" && typeof c.usualMs === "number" && c.usualMs > 0
+    && ["boolean", "undefined"].includes(typeof c.maySkip) && (c.paths === undefined || (Array.isArray(c.paths) && c.paths.length > 0 && c.paths.every(isPathGlob)))
+    ? [{ name: c.name, app: c.app, usualMs: c.usualMs, ...(c.maySkip ? { maySkip: true } : {}), ...(c.paths ? { paths: c.paths } : {}) }] : []));
 };
 const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
 
@@ -301,6 +308,16 @@ export const REPO_SETTINGS = {
   mergeBeta: reg("merge_beta", "float", 1, { owner: "merge", scope: "repo" }, (r) => { const v = Number(r); return r !== undefined && r.trim() !== "" && Number.isFinite(v) && v >= 0 && v <= 10 ? v : 1; }),
   /** The repo's whole merge queue runs dry: direct merges and the train say what they would do and push, open and merge nothing. */
   mergeDryRun: reg("merge_dry_run", "bool", false, { owner: "merge", scope: "repo" }, (r) => r === "on"),
+  /** What lands the repo's PRs: `old` (src/merge), `new` (src/train), or `shadow`: old, with the new train's decisions only logged. */
+  mergeEngine: reg<"old" | "shadow" | "new">("merge_engine", "text", "old", { owner: "merge", scope: "repo" }, (r) => (r === "new" || r === "shadow" ? r : "old")),
+  /** The checks a car of the new train must pass: JSON [{name, app, usualMs, maySkip?, paths?}]. Without a list the new train does not run the repo. */
+  mergeExpected: reg<ExpectedCheck[]>("merge_expected", "json", [], { owner: "merge", scope: "repo" }, expectedChecks),
+  /** Whether the new train checks its cars in the build pods too: `watch` only logs what that finds, `on` takes out whom it is blamed on (src/train/car-check-rules.ts). */
+  mergeCarCheck: reg<"off" | "watch" | "on">("merge_car_check", "text", "off", { owner: "merge", scope: "repo" }, (r) => (r === "watch" || r === "on" ? r : "off")),
+  /** Whether a model says why a red car of the new train failed: `watch` stores and logs its answer, and the train does not use it. `on` is not built yet and counts as `watch`. */
+  mergeCarRead: reg<"off" | "watch" | "on">("merge_car_read", "text", "off", { owner: "merge", scope: "repo" }, (r) => (r === "watch" || r === "on" ? r : "off")),
+  /** Whether a model looks at the repo's whole merge line when a car of the new train fails or landings slow down: `watch` stores its answer, and nothing uses it. */
+  mergeLineLook: reg<"off" | "watch">("merge_line_look", "text", "off", { owner: "merge", scope: "repo" }, (r) => (r === "watch" ? r : "off")),
   /** Whether AutoCraft posts its "AutoCraft merge" check run on the repo's PRs (src/merge/check.ts): "on" is on. */
   mergeCheck: reg("merge_check", "bool", false, { owner: "merge", scope: "repo" }, (r) => r === "on"),
   /**
@@ -368,6 +385,11 @@ function repoConfig(get: Get, repo: string): RepoConfig {
     get mergeRuns() { return at(REPO_SETTINGS.mergeRuns) as number; },
     get mergeBeta() { return at(REPO_SETTINGS.mergeBeta) as number; },
     get mergeDryRun() { return at(REPO_SETTINGS.mergeDryRun) as boolean; },
+    get mergeEngine() { return at(REPO_SETTINGS.mergeEngine) as "old" | "shadow" | "new"; },
+    get mergeExpected() { return at(REPO_SETTINGS.mergeExpected) as ExpectedCheck[]; },
+    get mergeCarCheck() { return at(REPO_SETTINGS.mergeCarCheck) as "off" | "watch" | "on"; },
+    get mergeCarRead() { return at(REPO_SETTINGS.mergeCarRead) as "off" | "watch" | "on"; },
+    get mergeLineLook() { return at(REPO_SETTINGS.mergeLineLook) as "off" | "watch"; },
     get mergeCheck() { return at(REPO_SETTINGS.mergeCheck) as boolean; },
     get reviewTakeoverHours() { return at(REPO_SETTINGS.reviewTakeoverHours) as number; },
     get testRepo() { return at(REPO_SETTINGS.testRepo) as boolean; },
@@ -396,6 +418,8 @@ type Store = {
   writes: number;
   /** The reading of each open transaction that found the snapshot due, for that transaction alone; `writes` as of that reading. */
   tx: WeakMap<object, { read: Promise<SettingsSnapshot>; map?: SettingsSnapshot; writes: number }>;
+  /** The open transactions that wrote the settings or the tracked repos: they read their own writes from the tables. */
+  wrote: WeakSet<object>;
   /** The tracked repos read for this reading of the snapshot (snapshotTrackedRepos); dropped when the snapshot is read again. */
   tracked?: Promise<Map<string, TrackedRepo>>;
 };
@@ -412,27 +436,35 @@ onControlWrite((db, table) => {
   if (s?.db === db) s.tracked = undefined;
   if (table !== "settings") return;
   if (s?.watch && s.db === db) {
+    const tx = s.db.transaction();
+    if (tx) s.wrote.add(tx);
     s.dirty = true;
     s.writes++;
   }
 });
+
+// After a change, both readings are made again at once in a process that runs jobs (held.ts refresh).
+onHeldMoved((db) => db.together(() => Promise.all([readSettingsSnapshot(db), loadTrackedRepos(db)])));
 
 /** A watching snapshot older than this is read again, so settings other processes change reach a long job. */
 const MAX_AGE_MS = 5000;
 
 /**
  * The snapshot's map, read again first when it is watching and due; undefined outside a snapshot on `db` and for `live` keys.
- * A read due is shared by the contexts that wait for it, except inside a transaction: a transaction that waited for a read
- * queued behind its own connection would never end. It reads on its own connection, once unless the table is written, keeps
- * that reading to itself (it may be older than the shared one, or never be committed) and leaves the shared read due.
+ * The process's held reading stands in for that read while it is current (held.ts), inside a transaction too unless the transaction
+ * wrote the settings. A read due is shared by the contexts that wait for it, except inside a transaction: a transaction that waited
+ * for a read queued behind its own connection would never end. It reads on its own connection, once unless the table is written, and
+ * keeps that reading to itself (it may be older than the shared one, or never be committed); the others look for themselves.
  */
 const snapshotOf = async (db: Db, ...keys: string[]): Promise<Map<string, string | null> | undefined> => {
   const s = pass.getStore();
   if (s?.db !== db || keys.some((k) => s.live.has(k))) return undefined;
-  if (s.watch && !s.dirty && Date.now() - s.at > s.maxAgeMs) {
-    // The process's reading stands in for a read of the table while no notification or write changed it since.
-    const held = processSettings(db, keys);
-    if (!held) s.dirty = true;
+  const tx = db.transaction();
+  const wrote = !!tx && s.wrote.has(tx);
+  let due = s.dirty || wrote;
+  if (s.watch && !due && Date.now() - s.at > s.maxAgeMs) {
+    const held = heldFor(db, keys);
+    if (!held) due = true;
     else if (held !== s.from) {
       s.map = new Map(held.value);
       s.from = held;
@@ -441,17 +473,17 @@ const snapshotOf = async (db: Db, ...keys: string[]): Promise<Map<string, string
     }
   }
   const read = (): Promise<SettingsSnapshot> => db.fresh(() => readSettingsSnapshot(db));
-  const tx = db.transaction();
   if (tx) {
     const had = s.tx.get(tx);
     if (had?.writes === s.writes) return await had.read;
-    if (!had && !s.dirty) return s.map;
+    if (!had && !due) return s.map;
     const own: NonNullable<typeof had> = { read: read(), writes: s.writes };
     s.tx.set(tx, own);
     // A read that failed is made again by the next caller.
     void own.read.then((m) => { own.map = m; }, () => { if (s.tx.get(tx) === own) s.tx.delete(tx); });
     return await own.read;
   }
+  if (due) s.dirty = true;
   while (s.dirty || s.reread) {
     if (!s.reread) {
       s.dirty = false;
@@ -469,7 +501,7 @@ const mapOf = (s: Store): Map<string, string | null> => {
 };
 
 /** Keeps the snapshot on `db` current after a write; null deletes. */
-function noteWritten(db: Db, rows: Iterable<readonly [string, string | null]>): void {
+export function noteWritten(db: Db, rows: Iterable<readonly [string, string | null]>): void {
   const s = pass.getStore();
   if (s?.db !== db) return;
   for (const map of new Set([s.map, mapOf(s)])) for (const [key, value] of rows) {
@@ -478,8 +510,23 @@ function noteWritten(db: Db, rows: Iterable<readonly [string, string | null]>): 
   }
 }
 
+/**
+ * Runs `write`, one statement that writes `rows` (null: deleted), and keeps the snapshot and the process's held reading with those
+ * values: outside a transaction, and unless another write came between, nothing is read again for them.
+ */
+async function writeKnown(db: Db, rows: readonly (readonly [string, string | null])[], write: () => Promise<unknown>): Promise<void> {
+  const s = pass.getStore();
+  const own = s?.db === db && !db.transaction() && !s.dirty && !s.reread ? s : undefined;
+  const writes = own?.writes, mark = heldMark(db);
+  await write();
+  noteWritten(db, rows);
+  patchHeld(db, mark, rows);
+  // The write is noted as it begins and as it ends (onControlWrite): two are this one's.
+  if (own && own.writes === writes! + 2 && !own.reread) own.dirty = false;
+}
+
 export interface SnapshotOptions {
-  /** Keys every read takes from the table: settings a running step polls (the pipeline switch, limits). */
+  /** Keys never served from the snapshot: settings a running step polls (the pipeline switch, limits). They come from the process's held reading while it is current for them, else from the table. */
   live?: readonly string[];
   /** Read the table again after a write to it on this handle, from any code path. */
   watchWrites?: boolean;
@@ -501,18 +548,20 @@ export async function withSettingsSnapshot<T>(db: Db, fn: () => Promise<T>, read
   const map = await (read ?? settingsReading(db));
   // A copy of the process's held reading is as old as that reading.
   const from = copies.get(map);
-  return await pass.run({ db, map, live: new Set(opts.live), watch: !!opts.watchWrites, maxAgeMs: opts.maxAgeMs ?? MAX_AGE_MS, dirty: false, at: from?.at ?? Date.now(), from, writes: 0, tx: new WeakMap() }, fn);
+  return await pass.run({ db, map, live: new Set(opts.live), watch: !!opts.watchWrites, maxAgeMs: opts.maxAgeMs ?? MAX_AGE_MS, dirty: false, at: from?.at ?? Date.now(), from, writes: 0, tx: new WeakMap(), wrote: new WeakSet() }, fn);
 }
 
 export type SettingsSnapshot = Map<string, string | null>;
 
-/** One reading of the table for withSettingsSnapshot, so a caller can start it alongside its other reads; the process holds it (held.ts). */
+/** One reading of the table for withSettingsSnapshot, so a caller can start it alongside its other reads; the process holds it, and callers that need one at once share it (held.ts). */
 export async function readSettingsSnapshot(db: Db): Promise<SettingsSnapshot> {
   const q = queryDb(db);
-  const mark = readingMark(db);
-  const map = new Map((await q.all(q.k.selectFrom("main.settings").select(["key", "value"]))).map((r) => [r.key, r.value]));
-  holdSettings(db, mark, map);
-  return map;
+  return new Map(await readOnce(db, "settings", async () => {
+    const mark = readingMark(db);
+    const map = new Map((await q.all(q.k.selectFrom("main.settings").select(["key", "value"]))).map((r) => [r.key, r.value]));
+    holdSettings(db, mark, map);
+    return map;
+  }));
 }
 
 /** The held reading each copy settingsReading handed out was made from. */
@@ -596,14 +645,14 @@ export async function hasSetting(db: Db, key: string): Promise<boolean> {
 
 export async function writeSetting(db: Db, key: string, value: string): Promise<void> {
   const q = queryDb(db);
-  await q.run(q.k.insertInto("main.settings").values({ key, value }).onConflict((oc) => oc.column("key").doUpdateSet(kx.excluded(["value"]))));
-  noteWritten(db, [[key, value]]);
+  const upsert = q.k.insertInto("main.settings").values({ key, value }).onConflict((oc) => oc.column("key").doUpdateSet(kx.excluded(["value"])));
+  // In a pipelined write it goes with the COMMIT.
+  await writeKnown(db, [[key, value]], async () => { if (q.defers()) await q.defer(upsert); else await q.run(upsert); });
 }
 
 export async function deleteSetting(db: Db, key: string): Promise<void> {
   const q = queryDb(db);
-  await q.run(q.k.deleteFrom("main.settings").where("key", "=", key));
-  noteWritten(db, [[key, null]]);
+  await writeKnown(db, [[key, null]], () => q.run(q.k.deleteFrom("main.settings").where("key", "=", key)));
 }
 
 // ---- configuration ----------------------------------------------------------------------------------------------------
@@ -646,7 +695,7 @@ export const configOf = (rows: ReadonlyMap<string, string | null>): Config => ma
 /**
  * The settings snapshot's whole map of stored values (withSettingsSnapshot), as `setting` and `readConfig` read them inside one:
  * the caller takes the `keys` it needs from it. Undefined outside a snapshot, where they read the table (settingsQuery), and when a
- * key of `keys` is live (read from the table on every use, never from the snapshot).
+ * key of `keys` is live (never read from the snapshot).
  */
 export const heldSettings = (db: Db, ...keys: string[]): Promise<Map<string, string | null> | undefined> => snapshotOf(db, ...keys);
 
@@ -659,10 +708,12 @@ export const settingsQuery = (db: Db, keys: readonly string[]) => queryDb(db).k.
  */
 export async function freshConfig(db: Db, keys: readonly SettingKey[]): Promise<Config> {
   const held = processSettings(db, keys)?.value;
-  if (held) return makeConfig((k) => held.get(k) ?? undefined);
-  const q = queryDb(db);
-  const rows = new Map((await q.all(q.k.selectFrom("main.settings").select(["key", "value"]).where(kx.inList(db, "key", [...keys])))).map((r) => [r.key, r.value] as const));
-  return makeConfig((k) => rows.get(k) ?? undefined);
+  return held ? makeConfig((k) => held.get(k) ?? undefined) : await storedConfig(db, keys);
+}
+
+/** `keys` from the table, whatever the process holds: for a switch that another process may have set a moment ago. */
+export async function storedConfig(db: Db, keys: readonly SettingKey[]): Promise<Config> {
+  return configOf(new Map((await queryDb(db).all(settingsQuery(db, keys))).map((r) => [r.key, r.value] as const)));
 }
 
 const LIVE_KEYS = [...new Set(Object.values(SETTINGS).filter((d) => d.live).map((d) => d.name))];
@@ -727,7 +778,8 @@ export async function saveSettingsIfAbsent(db: Db, rows: { key: string; value: s
 /** Read model for the admin settings page: every stored row with its registry entry (null for a key the registry does not carry). `shown` keeps the rows the page lists. */
 export async function listSettings(db: Db, f?: { scope?: "instance" | "repo"; shown?: boolean }): Promise<SettingRow[]> {
   const q = queryDb(db);
-  const held = processSettings(db, "all")?.value;
+  // A job's snapshot serves the repo-scope rows: no live key is among them. The settings page reads outside one.
+  const held = (f?.scope === "repo" ? await snapshotOf(db) : undefined) ?? processSettings(db, "all")?.value;
   const stored = held ? [...held].map(([key, value]) => ({ key, value })).sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)) : await q.all(q.k.selectFrom("main.settings").select(["key", "value"]).orderBy("key"));
   const rows = stored.map((r): SettingRow => {
     const d = defOf(r.key);

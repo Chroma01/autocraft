@@ -45,7 +45,7 @@ export type DepReader = {
    */
   repin?: {
     lock: string; manifest(path: string): boolean; pins(files: ReadonlyMap<string, string>): DepPin[];
-    setPin(text: string, slug: string, commit: string, branch?: string): string; lockCommand(names: readonly string[]): string[];
+    setPin(text: string, slug: string, commit: string, branch?: string): string; lockCommand: readonly string[];
   };
 };
 

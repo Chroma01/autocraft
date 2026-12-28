@@ -928,10 +928,8 @@ export type RouteCand = { task: Task; row: RouteRow; /** A quiet pull request's.
  * (asksElsewhere). `taskId`: only that task, when it is queued.
  */
 export async function queuedCands(db: Db, now: string, o: { taskId?: number } = {}): Promise<RouteCand[]> {
-  const queued = routable(await queuedRouteCands(db, o), now);
-  if (!queued.length) return [];
-  const [tracked, cfg] = await db.together(() => Promise.all([loadTrackedRepos(db), readConfig(db, ["pipeline_enabled"])]));
-  const cands = switchedOn(queued, tracked, cfg.pipelineEnabled);
+  const [rows, tracked, cfg] = await db.together(() => Promise.all([queuedRouteCands(db, o), loadTrackedRepos(db), readConfig(db, ["pipeline_enabled"])]));
+  const cands = switchedOn(routable(rows, now), tracked, cfg.pipelineEnabled);
   const asks = quietAsks(cands);
   const quiet = asks.length ? await loadQuiet(db, asks) : new Set<string>();
   return cands.map((c) => ({ ...c, quiet: quiet.has(itemId(c.task.item)) }));
@@ -1046,7 +1044,7 @@ export async function aheadFor(db: Db, nowMs: number): Promise<AheadView> {
 /** Runs and keeps one pass over the queued tasks (aheadOf) unless one is kept; called outside any transaction. */
 export async function primeAhead(db: Db, nowMs: number): Promise<void> {
   if (cachedAhead(db, nowMs)) return;
-  const [v, cands] = await Promise.all([loadRouteView(db, nowMs), queuedCands(db, new Date(nowMs).toISOString())]);
+  const [v, cands] = await db.together(() => Promise.all([loadRouteView(db, nowMs), queuedCands(db, new Date(nowMs).toISOString())]));
   keepAhead(db, nowMs, aheadOf(v, cands));
 }
 

@@ -61,6 +61,11 @@ export interface WriteOptions {
   /** How long to wait for the write lock before failing with a lock timeout. Defaults to the handle's busy timeout. */
   lockTimeoutMs?: number;
   /**
+   * Postgres: how long a batch (src/db/query-db.ts) sent as a transaction of its own waits for its answer, in place of the limit its
+   * statement timeouts give it. Past it the batch fails as on a lost connection, and its connection is closed; it may still commit.
+   */
+  answerMs?: number;
+  /**
    * Postgres: a named lock the transaction takes in place of the one writer lock, so it runs alongside other writes and
    * waits only for transactions under the same name. For a transaction whose read-then-write concerns only rows that
    * writes under this name change, its other writes being compare-and-set. A write inside an open transaction must name

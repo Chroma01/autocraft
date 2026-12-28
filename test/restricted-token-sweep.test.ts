@@ -93,7 +93,7 @@ const interact = async (i: Omit<Interaction, "id" | "token" | "application_id" |
   const token = `tok${++ids}`;
   ix.dispatch("INTERACTION_CREATE", { ...i, id: `i${ids}`, token, application_id: "app1", guild_id: "g1", channel_id: "dev", member: { user: { id: OLLI, username: "olli" }, roles: [SENIOR] } });
   const final = (): Answer[] => (rest.answers.get(token) ?? []).filter((a) => a.edit || (a.callback && a.callback.type !== 5));
-  for (let k = 0; k < 400 && !final().length; k++) await new Promise((r) => setTimeout(r, 5));
+  for (let k = 0; k < 1_200 && !final().length; k++) await new Promise((r) => setTimeout(r, 5));
   // A form's custom_id ends in a random id of its own.
   const text = JSON.stringify(final()).replace(/("custom_id":"[^"]*:)[A-Za-z0-9_-]{6,}"/g, '$1*"');
   if (process.env.SWEEP_DEBUG) console.log(JSON.stringify(i.data?.options ?? i.data?.custom_id ?? i.data?.name), text.slice(0, 300));

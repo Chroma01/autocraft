@@ -11,7 +11,7 @@
 import type { Querier } from "../mirror.ts";
 import { ghRepo } from "../owners.ts";
 import { isRateLimited } from "../github/unsent.ts";
-import { markGateFailures, saveGates } from "../data/mirror/index.ts";
+import { markGateFailures, saveGates, type GateRead } from "../data/mirror/index.ts";
 import type { Db } from "../db/index.ts";
 import { AUTO_RULE, type ItemRow, type StandingReview } from "../item/contract.ts";
 import type { Command } from "../commands/contract.ts";
@@ -97,7 +97,7 @@ export const heldReason = (by: readonly string[]): string => `changes requested 
 const SMALL_QUERY = `query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { ${FORMAL_REVIEWS} } } }`;
 
 /** A small live read of one PR's writer reviews; undefined when it fails. With `limits`, an error that reads as a rate limit is thrown instead. */
-async function readReviews(q: Querier, repo: string, number: number, log: (line: string) => void, limits = false): Promise<WriterReview[] | undefined> {
+export async function readReviews(q: Querier, repo: string, number: number, log: (line: string) => void, limits = false): Promise<WriterReview[] | undefined> {
   try {
     const res = await q.query(SMALL_QUERY, { ...ghRepo(repo), number });
     const pr = res?.repository?.pullRequest;
@@ -129,23 +129,13 @@ let reviewIdsClient: Querier | undefined;
  * the step that found it): a success is stored like any reading, so the takeover's time follows from it; a failure counts no failed
  * read, since nothing waits on this one. The client does not wait out a rate limit inside the reducer's late reads.
  */
-export async function readReviewIds(db: Db, repo: string, number: number): Promise<void> {
+export async function readReviewIds(db: Db, repo: string, number: number, save?: (reading: GateRead) => void): Promise<void> {
   // Loaded here: the mirror module sits above the item core, which calls this.
   const { Client } = await import("../mirror.ts");
   const reviews = await readReviews(reviewIdsClient ??= new Client(1000, undefined, { waits: false }), repo, number, (line) => console.warn(line));
-  if (reviews) await saveGates(db, [gateRow(repo, number, reviews, new Date().toISOString())]);
-}
-
-/**
- * Just before a merge lands: a live read of the PR's writer reviews (readGate). `blocked`: why a writer's review holds the PR
- * (heldBy with `instructed`); the caller must not land it. `failures`: on a failed read, the failed reads in a row so far; the
- * caller skips the PR instead of merging blind.
- */
-export async function liveGateChecked(db: Db, q: Querier, repo: string, number: number, log: (line: string) => void, o: { instructed?: Instructions; at?: string } = {}): Promise<{ blocked: string | null } | { failures: number }> {
-  const r = await readGate(db, q, repo, number, log, o.at ?? new Date().toISOString());
-  if ("failures" in r) return r;
-  const by = heldBy(r.reviews, o.instructed ?? new Map());
-  return { blocked: by.length ? heldReason(by) : null };
+  if (!reviews) return;
+  const reading = gateRow(repo, number, reviews, new Date().toISOString());
+  if (save) save(reading); else await saveGates(db, [reading]);
 }
 
 /**
@@ -162,8 +152,8 @@ export type ReviewText = {
   threads: { path: string; line: number | null; outdated: boolean; comments: { author: string; body: string }[]; leftOut?: string[]; hidden?: number }[];
 };
 
-/** Who counts in a reading of the reviews: a login's checked write access to the repo (src/remote/permission.ts freshWrite), and AutoCraft's own logins. */
-export type ReviewAccess = { access: (login: string) => Promise<WriteCheck>; own: (login: string) => boolean };
+/** Who counts in a reading of the reviews: logins' checked write access to the repo, by lower-cased login (src/remote/permission.ts freshWrites), and AutoCraft's own logins. */
+export type ReviewAccess = { access: (logins: readonly string[]) => Promise<Map<string, WriteCheck>>; own: (login: string) => boolean };
 
 /** The fields of a page of a thread's comments. */
 export const THREAD_COMMENTS = "pageInfo { hasNextPage endCursor } nodes { author { login __typename } body pullRequestReview { id } }";
@@ -221,28 +211,33 @@ export async function readReviewTexts(q: Querier, repo: string, number: number, 
     const comments = await allNodes(t.comments, async (after) => ((await q.query(THREAD_COMMENTS_QUERY, { id: t.id, after })) as { node?: { comments?: Page<ThreadComment> } | null } | null)?.node?.comments);
     threads.push({ t, comments });
   }
-  const checks = new Map<string, Promise<WriteCheck>>();
-  const canWrite = async (login: string, reviewer = false): Promise<boolean> => {
-    const key = lower(login);
-    const w = await (checks.get(key) ?? checks.set(key, who.access(login)).get(key)!);
+  // Everyone whose access may decide below, asked for together.
+  const people = new Set((res?.nodes ?? []).flatMap((n) => (n?.author?.login ? [lower(n.author.login)] : [])));
+  for (const { t: th, comments } of threads) {
+    if (th.isResolved && th.resolvedBy?.login && !who.own(th.resolvedBy.login)) people.add(lower(th.resolvedBy.login));
+    for (const c of comments) if (c.author?.login && c.author.__typename !== "Bot") people.add(lower(c.author.login));
+  }
+  const checks = people.size ? await who.access([...people]) : new Map<string, WriteCheck>();
+  const canWrite = (login: string, reviewer = false): boolean => {
+    const w = checks.get(lower(login))!;
     if (w.kind === "unknown" || (w.kind === "unread" && (reviewer || !w.stranger))) throw new Error(`the write access of ${login} could not be checked: ${w.why}`);
     return w.kind === "yes";
   };
-  const resolved = async (t: ThreadJson): Promise<boolean> => {
+  const resolved = (t: ThreadJson): boolean => {
     const by = t.isResolved ? t.resolvedBy?.login : undefined;
-    return !!by && (who.own(by) || (await canWrite(by)));
+    return !!by && (who.own(by) || canWrite(by));
   };
   const out: ReviewText[] = [];
   for (const n of res?.nodes ?? []) {
-    if (!n?.id || !n.author?.login || !n.state || !(await canWrite(n.author.login, true))) continue;
+    if (!n?.id || !n.author?.login || !n.state || !canWrite(n.author.login, true)) continue;
     const login = lower(n.author.login);
     const standing: ReviewText["threads"] = [];
     for (const { t: th, comments } of threads) {
-      if (!comments.some((c) => c.pullRequestReview?.id === n.id || (c.author?.login && lower(c.author.login) === login)) || (await resolved(th))) continue;
+      if (!comments.some((c) => c.pullRequestReview?.id === n.id || (c.author?.login && lower(c.author.login) === login)) || resolved(th)) continue;
       const said: { author: string; body: string }[] = [];
       for (const c of comments) {
         // GitHub gives an app's login without its `[bot]`, which a person may have as their name.
-        if (c.author?.login && c.author.__typename !== "Bot" && (await canWrite(c.author.login))) said.push({ author: c.author.login, body: c.body ?? "" });
+        if (c.author?.login && c.author.__typename !== "Bot" && canWrite(c.author.login)) said.push({ author: c.author.login, body: c.body ?? "" });
       }
       // The reviewer's first comment says what they ask for, so it stays whatever came after it.
       const first = said.findIndex((c) => lower(c.author) === login);

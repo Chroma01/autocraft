@@ -5,13 +5,15 @@ import { queryDb } from "../../db/query-db.ts";
 import { atomically } from "../../db/rows.ts";
 import { batches, greatest, inList, least, schemaEb, tupleIn, valuesTable, ref, type Eb } from "../../db/kx.ts";
 import { approvedLaneJob, openRunCall, resumingJobs } from "../jobs/fragments.ts";
-import { loadJobs, wakeJobs, wakeKey } from "../jobs/index.ts";
+import { deferWakeJobs, loadJobs, wakeJobs, wakeKey } from "../jobs/index.ts";
 import { adoptableCall } from "./fragments.ts";
+import { deferFinishRuns } from "../inference/index.ts";
 import { finishCalls } from "./calls-unlease.ts";
 import { DECLARED_CALLS_MAX, ITEM_WITHDRAWN_PREFIX, callDomain, callsWrite, dropQueueCache, jobCallsDomain, laneOfPrompt, queuedMsAfter } from "./calls-shared.ts";
 import { itemsGoneExpr } from "./cross.ts";
 import { reuseKey } from "../../remote/reuse-key.ts";
 import type { NewCall } from "./types.ts";
+import type { ItemRef } from "../../../web/src/api/types.ts";
 import { DEFAULT_BAND } from "../../rank/level.ts";
 import { LEVELS } from "../../priority/score.ts";
 import { TERMINAL_STATES } from "../../item/contract.ts";
@@ -28,35 +30,45 @@ export const RESUME_REPLACED = "replaced by the resumed run's call";
  */
 const adoptions = scoped(() => ({ adopted: new Set<number>(), earlier: new Set<number>(), turn: Promise.resolve() as Promise<unknown> }));
 
-const parentOf = (c: NewCall) => (eb: Eb) => (c.parentId === undefined ? eb("parent_id", "is", null) : eb("parent_id", "=", c.parentId));
+/** An unread call of a job, as adoptEarlier matches it. */
+type EarlierCall = { id: number; jobId: number; since: number; promptId: string; promptVersion: string; hash: string; parentId: number | null; state: string; items: ItemRef[] };
+
+/** A call to queue in a resumed job: its reuse key (src/remote/reuse-key.ts) and when the job's present run began (ms). */
+type Resumed = { c: NewCall; hash: string; startedMs: number };
+
+const refText = (i: { repo: string; number: number }): string => `${i.repo}#${i.number}`;
 
 /**
- * In a resumed job: adopts a call of the job's earlier runs with the same prompt, version, reuse key (src/remote/reuse-key.ts) and parent that is
- * still open or answered and unread, and returns its id. When there is none, the earlier runs' open calls with the same prompt and parent whose
- * items are all among its own (or that name no item, like it) asked about input this call replaces (a job's item list grows between runs): the
- * queued ones are withdrawn; leased ones run on, since a later call of the run may still adopt them. Earlier calls that name other items too end
- * with the job. At most 4 statements per call.
+ * In a resumed job: adopts for each of `calls` a call of the job's earlier runs (among `earlier`) with the same prompt, version, reuse
+ * key and parent that is still open or answered and unread, and returns the adopted ids in the order given (null: none). For the
+ * calls without one, the earlier runs' open calls with the same prompt and parent whose items are all among the call's own (or that
+ * name no item, like it) asked about input this call replaces (a job's item list grows between runs): the queued ones are withdrawn;
+ * leased ones run on, since a later call of the run may still adopt them. Earlier calls that name other items too end with the job.
+ * One write for the calls adopted and one for those withdrawn, whatever their number.
  */
-function adoptEarlier(db: Db, jobId: number, startedMs: number, c: NewCall, hash: string, now: number): Promise<number | null> {
-  const q = queryDb(db);
+function adoptEarlier(db: Db, earlier: readonly EarlierCall[], calls: readonly Resumed[], now: number): Promise<(number | null)[]> {
   const a = adoptions();
-  const turn = a.turn.then(async (): Promise<number | null> => {
-    const taken = [...a.adopted];
-    const earlier = await q.get(q.k.selectFrom("main.remote_calls").select("id").where("job_id", "=", jobId).where("since", "<", startedMs).where("prompt_id", "=", c.promptId)
-      .where("prompt_version", "=", c.promptVersion).where("bundle_hash", "=", hash).where(parentOf(c)).where((eb) => adoptableCall(eb))
-      .$if(taken.length > 0, (b) => b.where(inList(db, "id", taken, "bigint", true))).orderBy("id").limit(1));
-    if (earlier && await takeEarlier(db, Number(earlier.id), now)) return Number(earlier.id);
-    const refs = c.items.map((i) => [i.repo, i.number] as const), kept = [...a.earlier];
-    const stale = await q.all(q.k.selectFrom("main.remote_calls").select("id").where("job_id", "=", jobId).where("since", "<", startedMs).where("prompt_id", "=", c.promptId)
-      .where((eb) => {
-        const items = () => schemaEb(eb).selectFrom("main.remote_call_items as ri").select(eb.lit(1).as("one")).where("ri.call_id", "=", ref<number>("remote_calls.id"));
-        return refs.length
-          ? eb.and([eb.exists(items()), eb.not(eb.exists(items().where(eb.not(tupleIn(db, ["ri.repo", "ri.number"], refs, ["text", "bigint"])))))])
-          : eb("items", "=", "[]");
-      })
-      .where(parentOf(c)).where("state", "=", "queued").$if(kept.length > 0, (b) => b.where(inList(db, "id", kept, "bigint", true))));
-    if (stale.length) await withdrawCalls(db, stale.map((r) => ({ id: Number(r.id), reason: RESUME_REPLACED })), { states: ["queued"], now });
-    return null;
+  const turn = a.turn.then(async (): Promise<(number | null)[]> => {
+    const of = (x: Resumed): EarlierCall[] => earlier.filter((e) => e.jobId === x.c.job.jobId && e.since < x.startedMs && e.promptId === x.c.promptId && e.parentId === (x.c.parentId ?? null));
+    const chosen = new Set<number>();
+    const picks = calls.map((x) => {
+      const e = of(x).find((r) => r.promptVersion === x.c.promptVersion && r.hash === x.hash && !a.adopted.has(r.id) && !chosen.has(r.id));
+      if (e) chosen.add(e.id);
+      return e?.id ?? null;
+    });
+    const taken = await takeEarlierAll(db, [...chosen], now);
+    const ids = picks.map((id) => (id !== null && taken.has(id) ? id : null));
+    const stale = new Set<number>();
+    calls.forEach((x, i) => {
+      if (ids[i] !== null) return;
+      const own = new Set(x.c.items.map(refText));
+      for (const e of of(x)) {
+        if (e.state !== "queued" || a.earlier.has(e.id) || chosen.has(e.id)) continue;
+        if (own.size ? e.items.length > 0 && e.items.every((r) => own.has(refText(r))) : e.items.length === 0) stale.add(e.id);
+      }
+    });
+    if (stale.size) await withdrawCalls(db, [...stale].map((id) => ({ id, reason: RESUME_REPLACED })), { states: ["queued"], now });
+    return ids;
   });
   a.turn = turn.catch(() => undefined);
   return turn;
@@ -123,42 +135,82 @@ export async function adoptCalls(db: Db, ids: readonly number[], now: number = D
   return await turn;
 }
 
-/**
- * Queues calls: one read wave (the jobs, parent rows, item authors), then one write with a multi-row insert of `remote_calls` and `remote_call_items`.
- * A resumed job adopts an equal earlier call instead of inserting. Returns the call ids in the order given.
- */
-export async function enqueueCalls(db: Db, calls: NewCall[], now: number = Date.now()): Promise<number[]> {
-  if (!calls.length) return [];
+/** What enqueueCalls reads before its write (loadQueueReads): the calls' jobs, the rows of their parents and the jobs' unread calls. */
+export type QueueReads = { jobs: ReadonlyMap<number, { resumes: number | string; started_at: string | null }>; parents: ReadonlyMap<number, ParentRow>; earlier: readonly EarlierCall[] };
+
+/** The reads of enqueueCalls for `calls`, in one wave (inside `together` they join it): a caller that reads more for its calls reads it beside them. */
+export async function loadQueueReads(db: Db, calls: readonly Pick<NewCall, "job" | "parentId" | "promptId">[]): Promise<QueueReads> {
   const q = queryDb(db);
   const jobIds = [...new Set(calls.flatMap((c) => (c.job.jobId === null ? [] : [c.job.jobId])))];
   const parentIds = [...new Set(calls.flatMap((c) => (c.parentId === undefined ? [] : [c.parentId])))];
-  const [jobs, parents] = await db.together(async () => await Promise.all([
+  const [jobs, parents, earlier] = await db.together(async () => await Promise.all([
     jobIds.length ? loadJobs(db, jobIds) : Promise.resolve(new Map<number, { resumes: number; started_at: string | null }>()),
     parentIds.length ? q.all(q.k.selectFrom("main.remote_calls").select(["id", "user_login", "for_login", "bound_slot", "lane", "restricted"]).where(inList(db, "id", parentIds, "bigint"))) : Promise.resolve([]),
+    jobIds.length ? q.all(q.k.selectFrom("main.remote_calls").select(["id", "job_id", "since", "prompt_id", "prompt_version", "bundle_hash", "parent_id", "state", "items"]).where(inList(db, "job_id", jobIds, "bigint"))
+      .where(inList(db, "prompt_id", [...new Set(calls.map((c) => c.promptId))])).where((eb) => adoptableCall(eb)).orderBy("id")) : Promise.resolve([]),
   ]));
-  const parentRow = new Map(parents.map((r) => [Number(r.id), r]));
-  const ids: (number | null)[] = [];
-  const fresh: { c: NewCall; at: number; hash: string }[] = [];
-  for (const c of calls) {
+  return {
+    jobs, parents: new Map(parents.map((r) => [Number(r.id), r])),
+    earlier: earlier.map((r) => ({ id: Number(r.id), jobId: Number(r.job_id), since: Number(r.since), promptId: r.prompt_id, promptVersion: r.prompt_version, hash: String(r.bundle_hash), parentId: r.parent_id === null ? null : Number(r.parent_id),
+      state: r.state, items: JSON.parse(r.items) as ItemRef[] })),
+  };
+}
+
+/** The items of each call of prompt `promptId` that job `jobId` may still adopt (adoptableCall), oldest first. */
+export async function loadUnreadCallItems(db: Db, jobId: number, promptId: string): Promise<ItemRef[][]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.remote_calls").select("items").where("job_id", "=", jobId).where("prompt_id", "=", promptId).where((eb) => adoptableCall(eb)).orderBy("id"));
+  return rows.map((r) => JSON.parse(r.items) as ItemRef[]);
+}
+
+/**
+ * Queues calls: one read wave (loadQueueReads, or `reads` the caller made), then one write that inserts their `remote_calls` and
+ * `remote_call_items` rows: one statement in one round trip on Postgres, one transaction on SQLite. A resumed job adopts an equal
+ * earlier call instead of inserting. Returns the call ids in the order given.
+ */
+export async function enqueueCalls(db: Db, calls: NewCall[], now: number = Date.now(), reads?: QueueReads): Promise<number[]> {
+  if (!calls.length) return [];
+  const { jobs, parents, earlier } = reads ?? await loadQueueReads(db, calls);
+  const hashes = calls.map((c) => reuseKey(c.bundle, c.items));
+  const ids: (number | null)[] = calls.map(() => null);
+  const resumed = calls.flatMap((c, at) => {
     const job = c.job.jobId === null ? undefined : jobs.get(c.job.jobId);
-    const hash = reuseKey(c.bundle, c.items);
-    const adoptedId = job && Number(job.resumes) > 0 && job.started_at ? await adoptEarlier(db, c.job.jobId!, Date.parse(job.started_at), c, hash, now) : null;
-    ids.push(adoptedId);
-    if (adoptedId === null) fresh.push({ c, at: ids.length - 1, hash });
-  }
+    return job && Number(job.resumes) > 0 && job.started_at ? [{ c, hash: hashes[at]!, startedMs: Date.parse(job.started_at), at }] : [];
+  });
+  if (resumed.length) (await adoptEarlier(db, earlier, resumed, now)).forEach((id, i) => { ids[resumed[i]!.at] = id; });
+  const fresh = calls.flatMap((c, at) => (ids[at] === null ? [{ c, at, hash: hashes[at]! }] : []));
   if (fresh.length) {
-    const inserted = await callsWrite(db, [...new Set(fresh.map(({ c }) => jobCallsDomain(c.job.jobId)))], async () => {
-      const rows = fresh.map(({ c, hash }) => callRow(c, c.parentId === undefined ? undefined : parentRow.get(c.parentId), hash, now));
-      const inserted: number[] = [];
-      for (const b of batches(rows)) for (const r of await q.all(q.k.insertInto("main.remote_calls").values(b).returning("id"))) inserted.push(Number(r.id));
-      const items = fresh.flatMap(({ c }, i) => c.items.map((it, pos) => ({ call_id: inserted[i]!, pos, repo: it.repo, number: it.number })));
-      for (const b of batches(items)) await q.run(q.k.insertInto("main.remote_call_items").values(b));
-      return inserted;
-    });
+    const rows = fresh.map(({ c, hash }) => callRow(c, c.parentId === undefined ? undefined : parents.get(c.parentId), hash, now));
+    const inserted = await insertCalls(db, [...new Set(fresh.map(({ c }) => jobCallsDomain(c.job.jobId)))], rows, fresh.map(({ c }) => c.items));
     fresh.forEach(({ c, at }, i) => { ids[at] = inserted[i]!; if (c.job.jobId !== null) adopt(db, adoptions().adopted, inserted[i]!); });
     dropQueueCache(db);
   }
   return ids as number[];
+}
+
+/** Inserts call rows and the rows of their items (`items[i]`: those of `rows[i]`) in one write under `locks`; the ids in the order given. */
+async function insertCalls(db: Db, locks: readonly string[], rows: readonly ReturnType<typeof callRow>[], items: readonly (readonly ItemRef[])[]): Promise<number[]> {
+  const q = queryDb(db);
+  if (db.dialect === "postgres") {
+    const cols = Object.keys(CALL_ROW_TYPES) as (keyof typeof CALL_ROW_TYPES)[];
+    const v = valuesTable(db, rows.map((r, i) => ({ ord: i + 1, ...r })), { ord: "bigint", ...CALL_ROW_TYPES }, "v");
+    const x = valuesTable(db, items.flatMap((list, i) => list.map((it, pos) => ({ ord: i + 1, pos, repo: it.repo, number: it.number }))), { ord: "bigint", pos: "bigint", repo: "text", number: "bigint" }, "x");
+    // The rows are inserted in `ord` order, and one statement's identity values rise in that order: numbering the returned ids in
+    // order gives each its `ord`, which the item rows join on.
+    const stmt = (q.k as any)
+      .with("c", (k: any) => k.insertInto("main.remote_calls").columns(cols).expression(k.selectFrom(v).select(cols.map((n) => `v.${n}`)).orderBy("v.ord")).returning("id"))
+      .with("ids", (k: any) => k.selectFrom("c").select((eb: Eb) => ["c.id", eb.fn.agg<number>("row_number").over((o) => o.orderBy("c.id")).as("ord")]))
+      .with("i", (k: any) => k.insertInto("main.remote_call_items").columns(["call_id", "pos", "repo", "number"]).expression(k.selectFrom(x).innerJoin("ids", "ids.ord", "x.ord").select(["ids.id", "x.pos", "x.repo", "x.number"])))
+      .selectFrom("ids").select("id").orderBy("ord");
+    const [r] = await q.batch([stmt], { locks, joinAny: true });
+    return r!.rows.map((row) => Number(row.id));
+  }
+  return await callsWrite(db, locks, async () => {
+    const ids: number[] = [];
+    for (const b of batches(rows)) for (const r of await q.all(q.k.insertInto("main.remote_calls").values(b).returning("id"))) ids.push(Number(r.id));
+    for (const b of batches(items.flatMap((list, i) => list.map((it, pos) => ({ call_id: ids[i]!, pos, repo: it.repo, number: it.number }))))) await q.run(q.k.insertInto("main.remote_call_items").values(b));
+    return ids;
+  });
 }
 
 type ParentRow = { user_login: string | null; for_login: string | null; bound_slot: number | string; lane: string | null; restricted: number | string };
@@ -323,24 +375,45 @@ async function withdrawWhere(db: Db, reason: string, now: number, where: (eb: Eb
 /** Withdraws calls in the given states with a per-row reason and finishes their runs in the same transaction. Returns the ids withdrawn. */
 export async function withdrawCalls(db: Db, rows: { id: number; reason: string }[], opts: { states?: string[]; now?: number } = {}): Promise<number[]> {
   if (!rows.length) return [];
-  const now = opts.now ?? Date.now(), states = opts.states ?? ["queued", "leased"];
+  const now = opts.now ?? Date.now(), states = opts.states ?? OPEN_CALL;
   const q = queryDb(db);
   const reasons = new Map(rows.map((r) => [r.id, r.reason]));
   const ended = await callsWrite(db, reasons.size <= DECLARED_CALLS_MAX ? [...reasons.keys()].map(callDomain) : [], async () => {
     const out: { id: number; run_id: number | null }[] = [];
-    for (const chunk of batches(rows.map((r) => ({ id: r.id, reason: r.reason })))) {
-      const v = valuesTable(db, chunk, { id: "bigint", reason: "text" }, "v");
-      const got = await q.all((q.k.updateTable("main.remote_calls") as any).from(v)
-        .set((eb: Eb) => ({ state: "failed", error: eb.ref("v.reason"), ended_at: now, queued_ms: queuedMsAfter(db, eb, now), queued_since: null }))
-        .where((eb: Eb) => eb.and([eb("remote_calls.id", "=", eb.ref("v.id")), eb("remote_calls.state", "in", states)])).returning(["remote_calls.id as id", "remote_calls.run_id as run_id"]));
+    for (const chunk of batches(rows)) {
+      const got = await q.all(withdrawal(db, chunk, states, now).returning(["remote_calls.id as id", "remote_calls.run_id as run_id"]));
       out.push(...got.map((r: any) => ({ id: Number(r.id), run_id: r.run_id as number | null })));
     }
     await finishCalls(db, out.filter((r) => r.run_id !== null).map((r) => ({ id: r.run_id!, state: "failed" as const, error: reasons.get(r.id)!, summary: "withdrawn" })));
-    await wakeCallJobs(db, out.map((r) => r.id));
+    if (db.defers()) await deferWakeJobs(db, out.map((r) => wakeKey.call(r.id)));
+    else await wakeCallJobs(db, out.map((r) => r.id));
     return out;
   });
   if (ended.length) dropQueueCache(db);
   return ended.map((r) => r.id);
+}
+
+const OPEN_CALL: readonly string[] = ["queued", "leased"];
+
+/** The update of withdrawCalls: those of `rows` in one of `states` fail with their own reason. */
+const withdrawal = (db: Db, rows: readonly { id: number; reason: string }[], states: readonly string[], now: number) =>
+  (queryDb(db).k.updateTable("main.remote_calls") as any).from(valuesTable(db, rows.map((r) => ({ id: r.id, reason: r.reason })), { id: "bigint", reason: "text" }, "v"))
+    .set((eb: Eb) => ({ state: "failed", error: eb.ref("v.reason"), ended_at: now, queued_ms: queuedMsAfter(db, eb, now), queued_since: null }))
+    .where((eb: Eb) => eb.and([eb("remote_calls.id", "=", eb.ref("v.id")), eb("remote_calls.state", "in", [...states])]));
+
+/**
+ * withdrawCalls for open calls whose rows the caller's write has locked, with the run each one had (`runId`): deferred in a pipelined
+ * write. The caller wakes the jobs parked on the calls (wakeKey.call).
+ */
+export async function withdrawHeldCalls(db: Db, rows: readonly { id: number; runId: number | null; reason: string }[]): Promise<void> {
+  if (!rows.length) return;
+  const q = queryDb(db), now = Date.now();
+  for (const chunk of batches(rows)) {
+    const update = withdrawal(db, chunk, OPEN_CALL, now);
+    if (q.defers()) await q.defer(update); else await q.run(update);
+  }
+  await deferFinishRuns(db, rows.flatMap((r) => (r.runId === null ? [] : [{ id: r.runId, state: "failed" as const, error: r.reason, summary: "withdrawn" }])));
+  dropQueueCache(db);
 }
 
 /**
@@ -404,10 +477,20 @@ export async function withdrawUnownedItemCalls(db: Db, a: { ref: string; steps: 
  */
 export async function withdrawGoneItemCalls(db: Db, refs: readonly { repo: string; number: number }[], now: number = Date.now()): Promise<number[]> {
   if (!refs.length) return [];
-  const named = (eb: Eb) => eb.exists(schemaEb(eb).selectFrom("main.remote_call_items as ni").select(eb.lit(1).as("one")).where("ni.call_id", "=", ref<number>("remote_calls.id"))
-    .where(tupleIn(db, ["ni.repo", "ni.number"], refs.map((r) => [r.repo, r.number] as const), ["text", "bigint"])));
-  return await withdrawGone(db, now, named);
+  return await withdrawGone(db, now, naming(db, refs));
 }
+
+/** The calls withdrawGoneItemCalls withdraws for `refs` (not empty), as a statement for a write that ends the items in the same message: with no row there is nothing to withdraw. */
+export const goneItemCalls = (db: Db, refs: readonly { repo: string; number: number }[]) => queryDb(db).k.selectFrom("main.remote_calls").select("id").where((eb) => goneExpr(eb, naming(db, refs)));
+
+/** A call that names one of `refs`. */
+const naming = (db: Db, refs: readonly { repo: string; number: number }[]) => (eb: Eb) =>
+  eb.exists(schemaEb(eb).selectFrom("main.remote_call_items as ni").select(eb.lit(1).as("one")).where("ni.call_id", "=", ref<number>("remote_calls.id"))
+    .where(tupleIn(db, ["ni.repo", "ni.number"], refs.map((r) => [r.repo, r.number] as const), ["text", "bigint"])));
+
+/** A queued call whose items all merged or closed (itemsGoneExpr), within `more`. */
+const goneExpr = (eb: Eb, more: (eb: Eb) => Expression<SqlBool> | null): Expression<SqlBool> => eb.and([eb("state", "=", "queued"), ...[more(eb)].filter((x) => x !== null),
+  itemsGoneExpr(eb, "remote_calls.id", { lane: "remote_calls.lane", promptId: "remote_calls.prompt_id", forLogin: "remote_calls.for_login" })]);
 
 /** Withdraws every queued call whose items all merged or closed (itemsGoneExpr), however they got there: the maintenance sweep's backstop for sync. Returns the ids withdrawn. */
 export async function withdrawGoneCalls(db: Db, now: number = Date.now()): Promise<number[]> {
@@ -415,8 +498,7 @@ export async function withdrawGoneCalls(db: Db, now: number = Date.now()): Promi
 }
 
 const withdrawGone = async (db: Db, now: number, more: (eb: Eb) => Expression<SqlBool> | null): Promise<number[]> =>
-  await withdrawWhere(db, `${ITEM_WITHDRAWN_PREFIX}every item it names was merged or closed`, now, (eb) => eb.and([eb("state", "=", "queued"), ...[more(eb)].filter((x) => x !== null),
-    itemsGoneExpr(eb, "remote_calls.id", { lane: "remote_calls.lane", promptId: "remote_calls.prompt_id", forLogin: "remote_calls.for_login" })]), { declare: true });
+  await withdrawWhere(db, `${ITEM_WITHDRAWN_PREFIX}every item it names was merged or closed`, now, (eb) => goneExpr(eb, more), { declare: true });
 
 /** Sets the claim level of the queued calls of each item (the highest level named when a call has several items). */
 export async function setCallLevels(db: Db, rows: { ref: string; level: number }[]): Promise<number> {

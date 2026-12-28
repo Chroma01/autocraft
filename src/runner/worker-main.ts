@@ -2,9 +2,9 @@
 // runner sends it side by side, each in its own scope (src/runner/job-scope.ts) with its own log file, on one database pool
 // (role `worker`) and the runner's listening connection (src/db/ipc-listener.ts). Messages on the IPC channel:
 //   runner → worker  start {id, step, logPath, deadlineMin, holder, epoch}  stop {id}  hosts {fewest}
-//   worker → runner  ready  ended {id, code}  stuck {id}  beat {rssMb, lagMs, jobs, hosts}; and path-stats {rows} (src/db/path-meter.ts)
+//   worker → runner  ready  ended {id, code, recorded}  stuck {id}  beat {rssMb, lagMs, jobs, hosts}; and path-stats {rows} (src/db/path-meter.ts)
 // `ended` carries the exit code the job's own process would have exited with (src/runner/exec.ts), so the runner records
-// every end the same way (endJob). `holder` and `epoch` are the lease of the runner's claim, which the job's writes are fenced
+// every end the same way (endJob), but for one the job's own last write already recorded (`recorded`). `holder` and `epoch` are the lease of the runner's claim, which the job's writes are fenced
 // to (src/db/fence.ts).
 import { appendFileSync } from "node:fs";
 import { monitorEventLoopDelay } from "node:perf_hooks";
@@ -24,7 +24,7 @@ export type ToWorker =
   | { k: typeof POOL_KIND; op: "hosts"; fewest: number | null };
 export type FromWorker =
   | { k: typeof POOL_KIND; op: "ready" }
-  | { k: typeof POOL_KIND; op: "ended"; id: number; code: number }
+  | { k: typeof POOL_KIND; op: "ended"; id: number; code: number; recorded?: boolean }
   | { k: typeof POOL_KIND; op: "stuck"; id: number }
   | { k: typeof POOL_KIND; op: "beat"; rssMb: number; lagMs: number; jobs: number[]; hosts: number };
 
@@ -78,7 +78,7 @@ export async function workerMain(o: { settleMs?: number } = {}): Promise<void> {
       // so a stop of the worker does not exit in between and leave a finished job to be resumed.
       await handOffPaths(null);
       jobs.delete(m.id);
-      send({ k: POOL_KIND, op: "ended", id: m.id, code });
+      send({ k: POOL_KIND, op: "ended", id: m.id, code, ...(run.recorded() && { recorded: true }) });
     });
   };
   const handle = (m: ToWorker): void => {

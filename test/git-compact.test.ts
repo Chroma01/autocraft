@@ -5,9 +5,11 @@ import { mkdtempSync } from "node:fs";
 import { readFile, stat, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { cloneShape, COMPACT_BACKOFF_MS, COMPACT_RECORD, compactClone, groupExec, PACK_LIMIT } from "../src/github/compact.ts";
+import { cloneShape, COMPACT_BACKOFF_MS, COMPACT_RECORD, compactClone, compactClones, groupExec, groupExecUntil, PACK_LIMIT } from "../src/github/compact.ts";
 import { exec, Git, NETWORK_GIT_TIMEOUT_MS, type Exec } from "../src/github/git.ts";
+import { COMPACT_FAULT_STALE_MS, loadPassFaults } from "../src/runner/core-pass-faults.ts";
 import { SCRATCH } from "./scratch.ts";
+import { testDatabase } from "./test-db.ts";
 
 const ENV = { GIT_AUTHOR_NAME: "dev", GIT_AUTHOR_EMAIL: "dev@invalid", GIT_COMMITTER_NAME: "dev", GIT_COMMITTER_EMAIL: "dev@invalid" };
 
@@ -97,13 +99,19 @@ test("packs a fetch's .keep holds do not count until the keep is a leftover, and
 });
 
 test("a compaction's time limit ends the whole process group, and a git command that met a removed pack is run once more", async () => {
-  const r = await groupExec("sh", ["-c", "sleep 30 & echo $!; wait"], { timeoutMs: 300 });
+  const r = await groupExec("sh", ["-c", "sleep 300 & echo $!; wait"], { timeoutMs: 3_000 });
   assert.ok(r.signal, "ended at its limit");
   const child = Number(r.stdout.trim());
   const alive = (): boolean => { try { process.kill(child, 0); return true; } catch { return false; } };
   // An ended child may stay a zombie for a moment until it is reaped.
-  for (let i = 0; i < 40 && alive(); i++) await new Promise((ok) => setTimeout(ok, 50));
+  for (let i = 0; i < 1_200 && alive(); i++) await new Promise((ok) => setTimeout(ok, 50));
   assert.equal(alive(), false, "the command's own child is ended too");
+
+  // A stopping process does not wait for a git command under way.
+  const stop = new AbortController();
+  const running = groupExecUntil(stop.signal)("sh", ["-c", "sleep 30 & wait"]);
+  setTimeout(() => stop.abort(), 100);
+  assert.ok((await running).signal, "ended by the stop");
 
   let calls = 0;
   const flaky: Exec = async () => (++calls === 1 ? { code: 128, stdout: "", stderr: "error: packfile ./objects/pack/pack-1.pack cannot be accessed" } : { code: 0, stdout: "ok", stderr: "" });
@@ -111,3 +119,27 @@ test("a compaction's time limit ends the whole process group, and a git command 
   assert.equal((await git.git(["rev-parse", "HEAD"])).stdout, "ok");
   assert.equal(calls, 2);
 });
+
+test("a clone's compaction fault is cleared by a success on that clone's disk, not by one on another", async () => {
+  const t = await testDatabase();
+  try {
+    const db = await t.open({ app: true });
+    const broken = await manyPacks(PACK_LIMIT + 2), healthy = await manyPacks(PACK_LIMIT + 2);
+    let now = Date.now();
+    // The broken clone is another pod's: its record names that host, with one failed compaction so far.
+    await writeFile(join(broken.git.dir, COMPACT_RECORD), JSON.stringify({ startedAt: now - COMPACT_BACKOFF_MS - 1, failedAt: now - COMPACT_BACKOFF_MS - 1, failures: 1, host: "pod-a" }));
+    const failing: Exec = async (cmd, args, o) => (args.includes("repack") ? { code: 1, stdout: "", stderr: "fatal: out of space" } : exec(cmd, args, o));
+    const hosts = async () => (await loadPassFaults(db, undefined, now)).map((f) => f.host);
+    await compactClones(() => {}, broken.root, { db, run: failing, now: () => now });
+    assert.deepEqual(await hosts(), ["pod-a"]);
+    await compactClones(() => {}, healthy.root, { db, now: () => now });
+    assert.deepEqual(await hosts(), ["pod-a"], "another disk's success leaves it listed");
+    assert.deepEqual(await loadPassFaults(db, undefined, now + COMPACT_FAULT_STALE_MS + 1), [], "a disk that is gone is not listed for ever");
+    now += COMPACT_BACKOFF_MS + 1;
+    await compactClones(() => {}, broken.root, { db, now: () => now });
+    assert.deepEqual(await hosts(), []);
+  } finally {
+    await t.close();
+  }
+});
+

@@ -37,7 +37,7 @@ import type { Db } from "../db/index.ts";
 import { envVar } from "../env.ts";
 import { holderGone, holderId, mayTakeOver } from "./holder.ts";
 import type { ExecResult, KPod, KubeApi } from "./kube-api.ts";
-import { addWorkspaceCalls, loadEnvs, loadRunningSeeds, loadToolCalls, markCalls } from "../data/build/index.ts";
+import { addWorkspaceCalls, loadEnvs, loadRunningSeeds, loadSeedFetch, markCalls, type SeedFetchCall } from "../data/build/index.ts";
 import { envSettings } from "./envs.ts";
 import { MIRROR_WAIT_CONTAINER, PULL_REASONS } from "./pods.ts";
 import { cutMiddle, seconds } from "./workspace-tool-specs.ts";
@@ -378,7 +378,7 @@ export type FetchNeed = "fetch" | "unchanged" | "no-mirror";
  */
 export async function seedFetchNeed(db: Db, w: Pick<WorkspaceRow, "repo" | "toolchain" | "env_id" | "warm_commit" | "warm">, at: string, o: { lockChanged?: boolean } = {}): Promise<FetchNeed> {
   if (isNodeToolchain(w.toolchain)) return "fetch";
-  if (!o.lockChanged && !await cargoLocksDiffer(w.repo, w.warm_commit ?? warmOf(w)?.crates ?? null, at)) return "unchanged";
+  if (!o.lockChanged && !await cargoLocksDiffer(db, w.repo, w.warm_commit ?? warmOf(w)?.crates ?? null, at)) return "unchanged";
   const s = envSettings((await loadEnvs(db, { ids: [w.env_id] }))[0] ?? { settings: null });
   return s.crateMirror ? "fetch" : "no-mirror";
 }
@@ -787,8 +787,10 @@ export async function seedFetchIdle(db: Db, workspaceId: number, o: { pollMs?: n
 export type SeedFetchRow = { id: number; state: string; output: string; noMirror: boolean; dropped: boolean };
 
 /** The workspace's latest seed fetch row, running or ended, or null when none was recorded. */
-export async function latestSeedFetch(db: Db, workspaceId: number): Promise<SeedFetchRow | null> {
-  const row = (await loadToolCalls(db, workspaceId, { tool: "seed" })).filter((r) => seedFetchDir(r.args) !== null).at(-1);
+export const latestSeedFetch = async (db: Db, workspaceId: number): Promise<SeedFetchRow | null> => seedFetchOf(await loadSeedFetch(db, workspaceId));
+
+/** A stored seed fetch row as latestSeedFetch gives it. Pure. */
+export function seedFetchOf(row: SeedFetchCall | null): SeedFetchRow | null {
   if (!row) return null;
   let output = "";
   try {

@@ -7,22 +7,23 @@
 // the rule approved is checked again before its merge (PrFacts.sensitive, next()).
 import type { Db } from "../db/index.ts";
 import { freshConfig, loadTrackedRepos, repoGates, SETTINGS } from "../data/control/index.ts";
-import { itemsInStates, loadItemRows } from "../data/item/index.ts";
+import { itemsInStates, loadItemRows, loadSensitive, type SensitiveRow, type SensitiveStored } from "../data/item/index.ts";
+import { loadOwnIntegration } from "../data/merge/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { classifyRun, loadDupeState, loadSettled, prDuplicates } from "../data/triage/index.ts";
 import { tierKey, tiersOf } from "../whitelist.ts";
 import { autoEligible, sizeOf } from "../core/rules.ts";
-import { sensitiveReader, type SensitiveRead } from "../core/sensitive-read.ts";
+import { answerHolds, readLogged, sensitiveReader, sensitiveRules, type SensitiveRead } from "../core/sensitive-read.ts";
 import { refereeClosed } from "../classify/settled.ts";
-import { isCarryBranch, itemId, type AutoReviewMark, type ItemKey } from "./contract.ts";
+import { isCarryBranch, isTrainBranch, itemId, type AutoReviewMark, type ItemKey } from "./contract.ts";
 import { emit } from "./events.ts";
-import { loadFactsMany } from "./facts.ts";
+import { keepSensitive, loadFactsMany } from "./facts.ts";
 
 /**
  * An idle open PR nobody started, not a draft and not on a carry branch, with its mirror row, whether the automatic review was
  * decided on it (ItemRow.autoReview) and when a sync last saw it marked ready (ItemRow.readyAt).
  */
-export type IdlePr = { item: ItemKey; head: string; author: string; authorId: number | null; authorType: string | null; lines: number; autoReview: AutoReviewMark | null; readyAt: string | null; createdAt: string | null };
+export type IdlePr = { item: ItemKey; head: string; base: string; author: string; authorId: number | null; authorType: string | null; lines: number; autoReview: AutoReviewMark | null; readyAt: string | null; createdAt: string | null };
 
 /** The idle PRs of each repo, read once for the automatic rule and the automatic review of one pass (idleOf). */
 export type IdleCache = Map<string, Promise<IdlePr[]>>;
@@ -50,10 +51,11 @@ export async function idlePrs(db: Db, repo: string, items?: readonly ItemKey[]):
   });
   if (!keys.length) return [];
   const prs = await loadItems(db, keys, "pr");
+  const own = [...prs.values()].some((p) => isTrainBranch(p.head_ref)) ? await loadOwnIntegration(db, [repo]) : null;
   return keys.flatMap((k) => {
     const p = prs.get(itemId(k));
-    if (p?.state !== "OPEN" || Number(p.is_draft ?? 0) === 1 || !p.head_oid || !p.author || isCarryBranch(p.head_ref)) return [];
-    return [{ item: k, head: p.head_oid, author: p.author, authorId: p.author_id ?? null, authorType: p.author_type ?? null, lines: (p.additions ?? 0) + (p.deletions ?? 0), autoReview: rows.get(itemId(k))?.autoReview ?? null, readyAt: rows.get(itemId(k))?.readyAt ?? null, createdAt: p.created_at ?? null }];
+    if (p?.state !== "OPEN" || Number(p.is_draft ?? 0) === 1 || !p.head_oid || !p.author || isCarryBranch(p.head_ref) || own?.has(`${k.repo}#${k.number}`)) return [];
+    return [{ item: k, head: p.head_oid, base: p.base_ref ?? "", author: p.author, authorId: p.author_id ?? null, authorType: p.author_type ?? null, lines: (p.additions ?? 0) + (p.deletions ?? 0), autoReview: rows.get(itemId(k))?.autoReview ?? null, readyAt: rows.get(itemId(k))?.readyAt ?? null, createdAt: p.created_at ?? null }];
   });
 }
 
@@ -80,20 +82,40 @@ export async function meetRule(db: Db, repo: string, open: readonly IdlePr[], ru
  * that meet the rule's own criteria now. A PR the automatic review took up is not the rule's: its push release (src/item/reduce.ts)
  * leaves it to a person, so the rule does not review it again at a new head.
  */
-export async function autoRuleCandidates(db: Db, o: { repos?: string[]; idle?: IdleCache } = {}): Promise<{ item: ItemKey; head: string }[]> {
+export async function autoRuleCandidates(db: Db, o: { repos?: string[]; idle?: IdleCache } = {}): Promise<CheckedPr[]> {
   if (!(await freshConfig(db, [SETTINGS.pipelineEnabled.name])).pipelineEnabled) return [];
   const tracked = await loadTrackedRepos(db, o.repos);
   const repos = [...tracked.values()].filter((r) => repoGates(r).merge).map((r) => r.name).sort();
-  const out: { item: ItemKey; head: string }[] = [];
+  const out: CheckedPr[] = [];
   const run = await classifyRun(db);
   for (const repo of repos) {
     const open = (await idleOf(db, repo, o.idle)).filter((p) => !p.autoReview?.taken);
-    for (const p of await meetRule(db, repo, open, run)) out.push({ item: p.item, head: p.head });
+    for (const p of await meetRule(db, repo, open, run)) out.push({ item: p.item, head: p.head, base: p.base });
   }
   return out;
 }
 
 export const readSensitive = sensitiveReader();
+
+/** A PR the sensitive-content check is made of, at `head` against `base`. */
+export type CheckedPr = Pick<IdlePr, "item" | "head" | "base">;
+
+/**
+ * The reasons of the PRs' heads: the stored answer where one holds, else read from GitHub now, which adds it to `fresh` for the caller
+ * to store (keepSensitive). A head that could not be read is absent.
+ */
+export async function sensitiveReasonsOf(prs: readonly CheckedPr[], stored: ReadonlyMap<string, SensitiveStored>, read: SensitiveRead, now: string, fresh: SensitiveRow[]): Promise<Map<string, string[]>> {
+  const out = new Map<string, string[]>();
+  for (const { item, head, base } of prs) {
+    const id = itemId(item), kept = stored.get(id)?.answer;
+    if (kept?.head === head && kept.base === base && answerHolds(kept, now)) { out.set(id, kept.reasons); continue; }
+    const reasons = await readLogged(read, item.repo, item.number, head);
+    if (!Array.isArray(reasons)) continue;
+    out.set(id, reasons);
+    fresh.push({ item, answer: { head, base, rules: sensitiveRules(), reasons, at: now } });
+  }
+  return out;
+}
 
 /**
  * Sends `auto-eligible` for each candidate a ready opted-in Task Runner can review now and whose head has no sensitive-content
@@ -106,12 +128,10 @@ export async function emitAutoEligible(db: Db, now: string, o: { repos?: string[
   if (!candidates.length) return 0;
   const facts = await loadFactsMany(db, candidates.map((c) => c.item), now);
   const ready = candidates.filter((c) => facts.get(itemId(c.item))?.runner.review?.ready === true);
-  const read = o.sensitive ?? readSensitive;
-  const clean: typeof ready = [];
-  for (const c of ready) {
-    const reasons = await read(c.item.repo, c.item.number, c.head);
-    if (Array.isArray(reasons) && reasons.length === 0) clean.push(c);
-  }
+  const fresh: SensitiveRow[] = [];
+  const reasons = await sensitiveReasonsOf(ready, await loadSensitive(db, ready.map((c) => c.item)), o.sensitive ?? readSensitive, now, fresh);
+  await keepSensitive(db, fresh);
+  const clean = ready.filter((c) => reasons.get(itemId(c.item))?.length === 0);
   const events = clean.map((c) => ({ item: c.item, at: now, key: `auto-eligible:${c.head}`, kind: "auto-eligible" as const }));
   if (events.length) await emit(db, ...events);
   return events.length;

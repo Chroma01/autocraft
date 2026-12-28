@@ -43,7 +43,7 @@ test("a runner change steps only the items the runner takes now; the next ones f
     taskOf.set(itemId(item), task.id);
   }
 
-  const stepped = await applyRunnerChange(db, { kind: "runner-changed", login: "maint", at: at(1), keys: [{ kind: "runner", ref: "login:maint" }, { kind: "runner", ref: "repo:app" }] });
+  const stepped = await applyRunnerChange(db, [{ kind: "runner-changed", login: "maint", at: at(1), keys: [{ kind: "runner", ref: "login:maint" }, { kind: "runner", ref: "repo:app" }] }]);
   assert.deepEqual(stepped.map((r) => itemId(r.item)), ["app#1", "app#2"], "the two items the runner takes now, in claim order, and no more");
   const rows = await loadItemRows(db, items);
   for (const item of items.slice(2)) {
@@ -93,7 +93,7 @@ test("a shared runner going offline under many waiting items steps none of them 
   }
 
   const later = new Date(Date.parse(now) + 1_000).toISOString();
-  const stepped = await applyRunnerChange(db, { kind: "runner-changed", login: "pool", at: later, keys: [{ kind: "runner", ref: "login:pool" }, { kind: "runner", ref: "repo:app" }] });
+  const stepped = await applyRunnerChange(db, [{ kind: "runner-changed", login: "pool", at: later, keys: [{ kind: "runner", ref: "login:pool" }, { kind: "runner", ref: "repo:app" }] }]);
   assert.deepEqual(stepped, [], "the runner takes none of them, so none takes a step");
   const rows = await w.rows("SELECT wait_ref, wait_since, version FROM item_state WHERE repo = 'app' ORDER BY number");
   assert.equal(rows.length, n);

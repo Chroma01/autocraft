@@ -82,6 +82,9 @@ class Client {
   jar = new Map<string, string>();
   async req(method: string, path: string, opts: { json?: Record<string, string>; html?: boolean; headers?: Record<string, string> } = {}): Promise<Response> {
     const headers: Record<string, string> = {
+      // A connection per request: the server closes an idle one after 5 s, so on a machine that stalls this process that
+      // long, a request sent on a reused connection is reset (ECONNRESET).
+      connection: "close",
       ...opts.headers,
       cookie: [...this.jar].map(([k, v]) => `${k}=${v}`).join("; "),
       accept: opts.html === false ? "application/json" : "text/html",
@@ -349,7 +352,7 @@ describe("a queued token revocation", () => {
     for (const path of ["/api/remote/claim", "/mcp"]) {
       await db.run(db.k.insertInto("user_token_revocations").values({ login: "gone", token_enc: "unreadable", queued_at: new Date().toISOString() }));
       await fetch(`${base}${path}`, { method: "POST", body: "{}" });
-      for (let i = 0; i < 40 && await queued(); i++) await sleep(50);
+      for (let i = 0; i < 1_200 && await queued(); i++) await sleep(50);
       assert.equal(await queued(), 0, path);
     }
   });

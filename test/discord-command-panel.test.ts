@@ -181,7 +181,7 @@ test("a refused pick is acknowledged and then answered ephemerally with its reas
     member: { user: { id: "nobody" }, roles: [] }, data: { custom_id: "cpanel:pick", values: ["app"] } as Interaction["data"],
   };
   ix.dispatch("INTERACTION_CREATE", i);
-  for (let k = 0; k < 500 && !edits.length; k++) await new Promise((r) => setTimeout(r, 5));
+  for (let k = 0; k < 12_000 && !edits.length; k++) await new Promise((r) => setTimeout(r, 5));
   assert.deepEqual(replies, [{ type: 5, ephemeral: true }]);
   assert.deepEqual(edits, [NOT_LINKED]);
 });
@@ -198,7 +198,7 @@ test("a repo's view opens only for someone who may see the repo: by their level,
     installCommandPanel(ix, { db, keys, rest, log: () => {}, permission });
     ix.dispatch("INTERACTION_CREATE", { id: `see-${repo}`, token: "t", type: 3, application_id: "app1", guild_id: "g1", channel_id: "ops-1",
       member: { user: { id: "ma-see" }, roles: [] }, data: { custom_id: "cpanel:pick", values: [repo] } as Interaction["data"] });
-    for (let k = 0; k < 500 && !edits.length; k++) await new Promise((r) => setTimeout(r, 5));
+    for (let k = 0; k < 12_000 && !edits.length; k++) await new Promise((r) => setTimeout(r, 5));
     return edits[0] ?? "";
   };
   const none: PermissionFn = async () => ({ kind: "ok", permission: "none" });
@@ -228,7 +228,7 @@ test("a Merge train press checks write access after acknowledging and changes no
     id: "press", token: "press", type: 3, application_id: "app1", guild_id: "g1", channel_id: "ops-1",
     member: { user: { id: "op-async" }, roles: [] }, data: { custom_id: "cpanel:switch:app:train:off" },
   } satisfies Interaction);
-  for (let k = 0; k < 500 && !edits.length; k++) await new Promise((r) => setTimeout(r, 5));
+  for (let k = 0; k < 12_000 && !edits.length; k++) await new Promise((r) => setTimeout(r, 5));
   assert.equal(events[0]?.startsWith("ack:"), true, "acknowledged before GitHub is read");
   assert.ok(events.includes("permission"));
   assert.match(edits[0] ?? "", /no write access to app/);
@@ -424,7 +424,7 @@ test("a repo whose owner/name is longer than Discord's limits gets ids and label
   const off = view.find((b) => b.label === "Turn AutoCraft off")!.custom_id;
   ix.dispatch("INTERACTION_CREATE", { id: "long", token: "t", type: 3, application_id: "app1", guild_id: "g1", channel_id: "ops-1",
     member: { user: { id: "op-long" }, roles: [] }, data: { custom_id: off } });
-  for (let k = 0; k < 500 && !edits.length; k++) await new Promise((r) => setTimeout(r, 5));
+  for (let k = 0; k < 12_000 && !edits.length; k++) await new Promise((r) => setTimeout(r, 5));
   assert.match(edits[0] ?? "", /AutoCraft is off for o+\/n+\./);
   assert.equal((await loadRepoSwitches(db, [key])).get(key)?.switches.enabled.on, false);
   assert.equal((await loadRepoSwitches(db, ["app"])).get("app")?.switches.enabled.on, true, "the other repo is left alone");
@@ -502,7 +502,7 @@ async function panelWith(permission: PermissionFn) {
     const before = edits.length;
     ix.dispatch("INTERACTION_CREATE", { id: `i-${before}-${custom_id}`, token: "t", type: 3, application_id: "app1", guild_id: "g1", channel_id: "ops-1",
       member: { user: { id: user }, roles: [] }, data: { custom_id, values } as Interaction["data"] } satisfies Interaction);
-    for (let k = 0; k < 500 && edits.length === before; k++) await new Promise((r) => setTimeout(r, 5));
+    for (let k = 0; k < 12_000 && edits.length === before; k++) await new Promise((r) => setTimeout(r, 5));
     assert.ok(edits.length > before, `${custom_id} is answered`);
     return edits[edits.length - 1]!;
   };

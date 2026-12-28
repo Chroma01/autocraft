@@ -1,11 +1,11 @@
 // Whose reviews and review threads count as outside findings (src/task/outside.ts). A finding starts a session that changes code, so
-// only two kinds of author may raise one: a person whose write access to the repository is confirmed (freshWrite, never GitHub's
+// only two kinds of author may raise one: a person whose write access to the repository is confirmed (freshWrites, never GitHub's
 // author association), and a reviewer app on the operator's list (SETTINGS.outsideReviewApps). Everyone else's words count for
 // nothing here, and so does an author whose access cannot be read.
 import { readConfig, SETTINGS } from "../../data/control/index.ts";
 import type { Db } from "../../db/index.ts";
 import type { OutsideSource, Part } from "../../item/contract.ts";
-import { freshWrite, type WriteCheck } from "../../remote/permission.ts";
+import { freshWrites, type WriteCheck } from "../../remote/permission.ts";
 import { t } from "../../i18n/index.ts";
 import type { ListedOutside } from "../../data/task/index.ts";
 import type { DiscussionEntry, OutsidePart } from "../contract.ts";
@@ -13,10 +13,9 @@ import { outsideAuthors, type Author, type LivePr } from "./discussion.ts";
 
 /** Why an author's outside finding counts, with their login; null for an author who may not. */
 export type OutsideAccess = (author: Author | undefined) => { login: string; access: "write" | "app" } | null;
-export type CheckWrite = (db: Db, login: string, repo: string) => Promise<WriteCheck>;
+/** The write access of logins, given in lower case, to a repo, by login (src/remote/permission.ts freshWrites). */
+export type CheckWrites = (db: Db, logins: readonly string[], repo: string) => Promise<Map<string, WriteCheck>>;
 
-/** Permission checks sent to GitHub at once. */
-const CHECKS_AT_ONCE = 8;
 /** An app's account name, with or without the suffix GitHub's REST API gives it. */
 const appName = (login: string): string => login.toLowerCase().replace(/\[bot\]$/, "");
 
@@ -25,29 +24,28 @@ async function listedApps(db: Db): Promise<ReadonlySet<string>> {
 }
 
 /** The write access of each of `logins` (by lower-cased login) to `repo`, each checked once. A check that fails is unknown; none throws. */
-async function checksOf(db: Db, repo: string, logins: Iterable<string>, check: CheckWrite): Promise<Map<string, WriteCheck>> {
+async function checksOf(db: Db, repo: string, logins: Iterable<string>, check: CheckWrites): Promise<Map<string, WriteCheck>> {
   const all = [...new Set([...logins].map((l) => l.toLowerCase()))];
-  const out = new Map<string, WriteCheck>();
-  for (let i = 0; i < all.length; i += CHECKS_AT_ONCE) {
-    await Promise.all(all.slice(i, i + CHECKS_AT_ONCE).map(async (login) => {
-      const w = await check(db, login, repo).catch((e: unknown): WriteCheck => ({ kind: "unknown", why: e instanceof Error ? e.message : String(e) }));
-      out.set(login, w);
-      if (w.kind !== "yes" && w.kind !== "no") console.log(`core: the write access of ${login} to ${repo} is not known, so their words do not count as a maintainer's: ${w.why}`);
-    }));
+  if (!all.length) return new Map();
+  const checked = await check(db, all, repo).catch((e: unknown): WriteCheck => ({ kind: "unknown", why: e instanceof Error ? e.message : String(e) }));
+  const out = new Map(all.map((login) => [login, checked instanceof Map ? checked.get(login)! : checked] as const));
+  for (const [login, w] of out) {
+    if (w.kind !== "yes" && w.kind !== "no") console.log(`core: the write access of ${login} to ${repo} is not known, so their words do not count as a maintainer's: ${w.why}`);
   }
   return out;
 }
 
 /** Those of `logins`, in lower case, whose write access to `repo` is confirmed. */
-export const writersOf = async (db: Db, repo: string, logins: Iterable<string>, check: CheckWrite = freshWrite): Promise<Set<string>> =>
+export const writersOf = async (db: Db, repo: string, logins: Iterable<string>, check: CheckWrites = freshWrites): Promise<Set<string>> =>
   new Set([...await checksOf(db, repo, logins, check)].flatMap(([login, w]) => (w.kind === "yes" ? [login] : [])));
 
-/** The access of the authors of `pr`'s open reviews and threads (OutsideAccess), from one check per login. */
-export async function outsideAccess(db: Db, repo: string, pr: LivePr, own: (login: string | null) => boolean, check: CheckWrite = freshWrite): Promise<OutsideAccess> {
+/** The people, not apps, who wrote `pr`'s open reviews and threads: only GitHub's account type tells an app from a person; a name never does. */
+export const outsidePeople = (pr: LivePr, own: (login: string | null) => boolean): string[] => outsideAuthors(pr, own).flatMap((a) => (a?.login && a.__typename !== "Bot" ? [a.login] : []));
+
+/** The access of the authors of the open reviews and threads of `pr`, or of several PRs of the repo (OutsideAccess), from one check per login. */
+export async function outsideAccess(db: Db, repo: string, pr: LivePr | readonly LivePr[], own: (login: string | null) => boolean, check: CheckWrites = freshWrites): Promise<OutsideAccess> {
   const apps = await listedApps(db);
-  // Only GitHub's account type tells an app from a person; a name never does.
-  const people = outsideAuthors(pr, own).flatMap((a) => (a?.login && a.__typename !== "Bot" ? [a.login] : []));
-  const writers = await writersOf(db, repo, people, check);
+  const writers = await writersOf(db, repo, [pr].flat().flatMap((p: LivePr) => outsidePeople(p, own)), check);
   return (a) => {
     if (!a?.login) return null;
     if (a.__typename === "Bot") return apps.has(appName(a.login)) ? { login: a.login, access: "app" } : null;
@@ -62,7 +60,7 @@ export async function outsideAccess(db: Db, repo: string, pr: LivePr, own: (logi
  * left out and the task goes on without it. One stored with no `access` for its listing is never listed, whoever raised it: its text
  * may hold anyone's replies.
  */
-export async function stillCounted(db: Db, repo: string, listed: readonly ListedOutside[], begun: boolean, check: CheckWrite = freshWrite): Promise<{ parts: OutsidePart[]; left: string[]; revoked: boolean }> {
+export async function stillCounted(db: Db, repo: string, listed: readonly ListedOutside[], begun: boolean, check: CheckWrites = freshWrites): Promise<{ parts: OutsidePart[]; left: string[]; revoked: boolean }> {
   const known = listed.flatMap(({ access, ...p }) => (access === null ? [] : [{ ...p, access }]));
   if (!known.length) return { parts: [], left: [], revoked: false };
   const apps = await listedApps(db);
@@ -77,7 +75,7 @@ export async function stillCounted(db: Db, repo: string, listed: readonly Listed
  * access (an app's are never in a discussion). A writer's reply in someone else's thread heads what is left of it. The pull
  * request's plain comments stay.
  */
-export async function writersDiscussion(db: Db, repo: string, entries: readonly DiscussionEntry[], check: CheckWrite = freshWrite): Promise<DiscussionEntry[]> {
+export async function writersDiscussion(db: Db, repo: string, entries: readonly DiscussionEntry[], check: CheckWrites = freshWrites): Promise<DiscussionEntry[]> {
   const reviews = (e: DiscussionEntry): boolean => e.kind === "review" || e.kind === "thread";
   const writers = await writersOf(db, repo, entries.filter(reviews).flatMap((e) => [e.author, ...(e.replies ?? []).map((r) => r.author)]), check);
   return entries.flatMap((e): DiscussionEntry[] => {

@@ -2,7 +2,7 @@
 // the push check call, then the push through src/github/write.ts. A refusal names every problem.
 import type { Db } from "../db/index.ts";
 import { AUTO_RULE, startedByPerson } from "../item/contract.ts";
-import { GATE_STEPS, type GateInput, type GateProblem, type GateProblemCode, type GateResult, type GateStep, type LicenceFailure, type TaskKind } from "./contract.ts";
+import { GATE_STEPS, type GateInput, type GateProblem, type GateProblemCode, type GateResult, type GateStep, type LicenceFailure, type Task, type TaskKind } from "./contract.ts";
 import { loadItems, refKey } from "../data/mirror/index.ts";
 import { loadItemRow, openQuestion } from "../data/item/index.ts";
 import { loadTask } from "../data/task/index.ts";
@@ -15,8 +15,8 @@ import { dependencyChanges, lintsAllowed, riskChanges } from "./manifest.ts";
 import { blankTrackedPins, lockPackageKeys } from "../deps/cargo.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { slugOf } from "../owners.ts";
-import { NODE_SOURCE, nodeSilencing, rustAttrChange, rustTests, TEST_PATH, type RustTests } from "./test-guard.ts";
-import { buildTestOnPod, GateCannot, licencesOnPod, lintOnPod, npmLicencesOnPod, PackagesMissingError, SourceRefusedError } from "./build-check.ts";
+import { mergedMods, NODE_SOURCE, nodeSilencing, rustAttrChange, rustTests, TEST_PATH, type MergedMods, type RustTests } from "./test-guard.ts";
+import { asInCar, buildTestOnPod, GateCannot, licencesOnPod, lintOnPod, lintsRust, npmLicencesOnPod, PackagesMissingError, SourceRefusedError } from "./build-check.ts";
 import type { NpmLicenceTarget } from "../worker/node.ts";
 import { npmDependencyChanges, pnpmWorkspaceChanges } from "./pnpm-lock.ts";
 import { packageJsonChanges } from "../core/package-json.ts";
@@ -24,13 +24,14 @@ import { isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
 import { repoHasNoCi } from "../merge/no-ci.ts";
 import { pushCheck } from "./push-check.ts";
 import { InfraError } from "../effects/infra.ts";
-import { guardRepo, guardTaskPush, liveOf, TASK_PUSH_ACTION, type Live } from "../github/guard.ts";
+import { guardRepo, guardTaskPush, liveOf, STILL_QUEUED, TASK_PUSH_ACTION, type Live } from "../github/guard.ts";
 import { pushBranch, pushOwnBranch, type Writer } from "../github/write.ts";
 import { isReadOnlyRefusal } from "../github/read-only.ts";
 import { forkOf } from "../github/fork.ts";
 import { isFork } from "../github/pushable.ts";
 import { pipelineActor } from "../github/pipeline-account.ts";
 import { FORK_WORKFLOWS_REASON, PUSH_DENIED, pushFailure, transientError, unreadablePush } from "../github/push-error.ts";
+import { keepUnpushed } from "../build/clone-commit.ts";
 import { CloneIncompleteError, githubRepairFetch, repairClone, type RepairFetch } from "../build/clone-repair.ts";
 import type { ExecResult } from "../github/exec.ts";
 import { Client } from "../mirror.ts";
@@ -76,6 +77,9 @@ const cloneOf = async (input: GateInput): Promise<Git> => {
   return g;
 };
 
+/** Whether a task's merge is kept on AutoCraft's side for a merge train car, and not pushed to the pull request's branch. */
+const keptForCar = (task: Task): boolean => task.kind === "conflict" && task.trigger.batchResolve === true;
+
 /**
  * The real seam. Lint, the build and test of a repo with no CI, and the licence lookup are build tasks on a fresh build pod (src/task/build-check.ts), the push check a
  * call on the task's Task Runner (src/task/push-check.ts). An implement task's push opens its own PR (`openImplementationPr`);
@@ -83,19 +87,35 @@ const cloneOf = async (input: GateInput): Promise<Git> => {
  */
 export const gateDeps: GateDeps = {
   tree: cloneOf,
-  lint: async (input, db) => {
-    const tree = await cloneOf(input);
-    const noCi = await repoHasNoCi(db, input.repo);
+  lint: async (given, db) => {
+    const tree = await cloneOf(given);
+    const noCi = await repoHasNoCi(db, given.repo);
+    const input = noCi || lintsRust(given) ? await asInCar(db, given) : given;
+    if (Array.isArray(input)) return input;
     // In a Node repo with no CI the build and test leaves the lint scripts to the lint step, which compares them with the base.
-    const [lint, built] = await Promise.all([lintOnPod(db, input, tree), noCi ? buildTestOnPod(db, input, tree) : []]);
+    const [lint, built] = await Promise.all([lintOnPod(db, input, tree, { butBase: !noCi && keptForCar(input.task) }), noCi ? buildTestOnPod(db, input, tree) : []]);
     // A change too large for a build task is one problem, not one per step that could not queue it.
     return [...lint, ...(lint.some((p) => p.code === "too-large") ? built.filter((p) => p.code !== "too-large") : built)];
   },
   pushCheck: async (input, db) => await pushCheck(input, db),
-  push: async (input, db) => input.task.kind === "implement" ? await openImplementationPr(db, input) : await pushPrHead(db, input),
+  push: async (input, db) => input.task.kind === "implement" ? await pushImplementation(db, input) : await pushPrHead(db, input),
   licences: async (input, crates, db) => await licencesOnPod(db, input, crates, await cloneOf(input), licenceAllowed),
   npmLicences: async (input, packages, db) => await npmLicencesOnPod(db, input, packages, await cloneOf(input), licenceAllowed),
 };
+
+/**
+ * An implement task's push (openImplementationPr). A push that throws leaves the commit for a later try, which may run in a process
+ * with another clone (src/task/kinds/implement.ts prepareImplement), so the commit is kept in the database.
+ */
+async function pushImplementation(db: Db, input: GateInput): ReturnType<typeof openImplementationPr> {
+  try {
+    return await openImplementationPr(db, input);
+  } catch (e) {
+    await cloneOf(input).then((g) => keepUnpushed(db, g, input.repo, input.commit))
+      .catch((x: unknown) => console.error(`task ${input.task.id}: the commit whose push failed was not kept for the next try: ${(x as Error).message}`));
+    throw e;
+  }
+}
 
 /**
  * `live`: GitHub's PR as it is now (head, state), which the grant reads right before the push. `repairFetch`: the clone repair's
@@ -230,6 +250,8 @@ export async function pushPrHead(db: Db, input: GateInput, d: PushDeps = realPus
   const action = TASK_PUSH_ACTION[input.task.kind];
   if (!action) return { ok: false, detail: `a ${input.task.kind} task pushes no pull request branch` };
   const g = await guardTaskPush(db, { repo, number }, input.task.id, input.base, d.live);
+  // The item did not hear yet that the PR leaves the merge queue (ItemEvent `outside-fix`, kept in the inbox): tried again after it did.
+  if ("refused" in g && g.code === STILL_QUEUED) throw new InfraError("database", oneLine(g.refused));
   if ("refused" in g) return { ok: false, detail: g.refused };
   const row = (await loadItems(db, [{ repo, number }], "pr")).get(refKey(repo, number));
   if (!row || row.kind !== "pr" || !row.head_repo || !row.head_ref) return { ok: false, detail: `${repo}#${number} has no head branch AutoCraft knows` };
@@ -420,7 +442,8 @@ export type ChangeContext = {
   /**
    * Each changed Rust or test file whole, at the base, at the commit, at each of the input's other parents and at the merge base
    * of the base with each of them (null: no such file there; "unreadable": the clone could not give it, or no merge base could
-   * be found). Read only when the change's hunks lose a test (testLosses): the losses are judged on them (judgeTests).
+   * be found). Read only when the change's hunks lose a test (testLosses) or a conflict resolution's hunks show a module: the
+   * losses are judged on them (judgeTests).
    */
   rust: Map<string, FileSides>;
   /**
@@ -431,7 +454,7 @@ export type ChangeContext = {
 };
 
 type Side = string | null | "unreadable";
-type FileSides = { base: Side; commit: Side; parents: Side[]; mergeBases: Side[] };
+type FileSides = { base: Side; commit: Side; parents: Side[]; mergeBases: Side[]; /** Some parent has several merge bases with the base, of which `mergeBases` has one. */ manyBases?: boolean };
 
 type Manifest = { before: string | null; after: string | null; parents: (string | null | "unreadable")[] };
 
@@ -535,17 +558,20 @@ export async function changeContext(tree: TreeReader, input: GateInput, o: { nod
   };
   const rust = new Map<string, FileSides>();
   const l = testLosses(input.diff);
-  if (l.files.length || l.cfgs.length || l.tests.length || l.mods.length) {
+  // A resolution can take a module out of its attribute, or put one under it, with no line of either changed (misplaced in judgeTests).
+  const resolvesMods = input.task.kind === "conflict" && input.diff.some((f) => RUST_FILE.test(f.path) && /\b(mod|cfg)\b/.test(f.patch));
+  if (l.files.length || l.cfgs.length || l.tests.length || l.mods.length || resolvesMods) {
     // What a parent lacks is the parent's removal only where the merge base still had it: else the pull request added it.
     const bases = await Promise.all(parents.map(async (q) => {
-      const r = await tree.git(["merge-base", input.base, q]);
-      const sha = r.stdout.trim();
-      return r.code === 0 && /^[0-9a-f]{40,64}$/.test(sha) ? sha : null;
+      const r = await tree.git(["merge-base", "--all", input.base, q]);
+      const [sha = "", ...more] = r.stdout.trim().split("\n");
+      return { sha: r.code === 0 && /^[0-9a-f]{40,64}$/.test(sha) ? sha : null, many: more.length > 0 };
     }));
     for (const p of new Set(input.diff.flatMap((f) => [f.from, f.path]).filter((x): x is string => !!x && (RUST_FILE.test(x) || TEST_PATH.test(x)))))
       rust.set(p, {
         base: await side(input.base, p), commit: await side(input.commit, p), parents: await Promise.all(parents.map((q) => side(q, p))),
-        mergeBases: await Promise.all(bases.map((b) => (b === null ? "unreadable" as const : side(b, p)))),
+        mergeBases: await Promise.all(bases.map(({ sha }) => (sha === null ? "unreadable" as const : side(sha, p)))),
+        manyBases: bases.some((b) => b.many),
       });
   }
   const manifests = await sidesOf(MANIFEST);
@@ -610,6 +636,9 @@ const normalized = (s: string): string => s.replace(/\s+/g, " ").trim();
  * changed the same way since the merge base (not one the pull request added, which the default branch never had) is the default branch's, not the change's, so the merge keeping that is no loss (and bringing it back
  * would be a change outside the pull request's purpose). A rename is no loss either: a test that went while a new test with
  * the same signature and body came, or a test file whose content, or whose every test, is still there after the change.
+ * A conflict resolution is judged by the file it leaves, not by the lines it changes: git puts an attribute line both sides have once,
+ * or a module both sides add twice, so no such line is a loss where every module and configuration attribute is as the merge of both
+ * sides has it (mergedMods).
  * Without the whole files (unreadable), every loss stands.
  */
 function judgeTests(input: GateInput, ctx: ChangeContext) {
@@ -636,11 +665,30 @@ function judgeTests(input: GateInput, ctx: ChangeContext) {
   };
   const cfgsOf = (w: Whole, path: string, target: string | null): string =>
     (w.cfgs.get(path) ?? []).filter((k) => target === null || k.endsWith(`@${target}`)).toSorted().join("\n");
+  const resolved = new Map<string, MergedMods[]>();
+  /** A conflict resolution's Rust file against both sides of the merge, by other parent; null when that cannot be told. */
+  const mergedAt = (path: string): MergedMods[] | null => {
+    if (input.task.kind !== "conflict" || !parents.length || !commit || !base || ctx.rust.get(path)?.manyBases) return null;
+    const src = (w: Whole): string => w.files.get(path) ?? "";
+    const sides = parents.map((p, i) => (p && forks[i] ? [p, forks[i]!] as const : null));
+    if (sides.some((s) => s === null)) return null;
+    if (!resolved.has(path)) resolved.set(path, sides.map((s) => mergedMods(src(commit), src(base), src(s![0]), src(s![1]))));
+    return resolved.get(path)!;
+  };
+  /** Whether the configuration attributes of a resolved file, and so the one on `target`, are as the merge has them. */
+  const cfgAsMerged = (path: string, target: string | null): boolean =>
+    mergedAt(path)?.every((m) => m.cfg(target?.startsWith("mod ") ? target.slice(4) : null)) ?? false;
+  /** Whether the resolution leaves the declarations of module `name` as the merge has them, in every file it changes. */
+  const modAsMerged = (name: string): boolean => {
+    const said = [...ctx.rust.keys()].filter((p) => RUST_FILE.test(p)).map((p) => mergedAt(p)?.map((m) => m.mod(name)) ?? [false]).flat();
+    return said.includes(true) && !said.includes(false);
+  };
   return {
     test: (name: string): boolean => everyParent((p, c, f) => n(p.tests, name) > n(c.tests, name) || n(f.tests, name) <= n(p.tests, name)) && !renamedTo(name),
-    mod: (name: string): boolean => everyParent((p, c, f) => n(p.mods, name) > n(c.mods, name) || n(f.mods, name) <= n(p.mods, name)),
+    mod: (name: string): boolean => everyParent((p, c, f) => n(p.mods, name) > n(c.mods, name) || n(f.mods, name) <= n(p.mods, name)) && !modAsMerged(name),
     cfg: (c: { path: string; target: string | null }): boolean =>
-      everyParent((p, w, f) => cfgsOf(p, c.path, c.target) !== cfgsOf(w, c.path, c.target) || cfgsOf(f, c.path, c.target) === cfgsOf(p, c.path, c.target)),
+      everyParent((p, w, f) => cfgsOf(p, c.path, c.target) !== cfgsOf(w, c.path, c.target) || cfgsOf(f, c.path, c.target) === cfgsOf(p, c.path, c.target)) && !cfgAsMerged(c.path, c.target),
+    misplaced: [...ctx.rust.keys()].filter((p) => RUST_FILE.test(p)).flatMap((path) => [...new Set(mergedAt(path)?.flatMap((m) => m.misplaced) ?? [])].map((name) => ({ path, name }))),
     file: (path: string): boolean => {
       if (!everyParent((p, _c, f) => p.files.has(path) || !f.files.has(path))) return false;
       const was = base?.files.get(path);
@@ -806,6 +854,8 @@ export function mechanical(input: GateInput, ctx: ChangeContext): GateProblem[] 
   for (const p of lost.files) if (judged.file(p) && !asks.deletes(p, fileName(p))) add("test-deleted", `the test file ${p} is deleted`, { path: p });
   for (const c of lost.cfgs)
     if (judged.cfg(c) && !asks.cfg(c.target)) add("test-deleted", `${c.path}:${c.line} changes \`${c.text}\`${c.target ? ` on ${c.target}` : ""}, which decides whether tests are compiled`, { path: c.path, line: c.line });
+  for (const { path, name } of judged.misplaced)
+    if (!asks.cfg(`mod ${name}`)) add("test-deleted", `${path} has mod ${name} under other \`cfg\` attributes than either side of the merge, which decides whether tests are compiled`, { path });
   for (const name of lost.tests) if (judged.test(name) && !asks.deletes(name)) add("test-deleted", `test \`${name}\` is removed or no longer marked as a test`);
   for (const name of lost.mods) if (judged.mod(name) && !asks.deletes(`mod ${name}`)) add("test-deleted", `test module \`${name}\` is removed, renamed or no longer under cfg(test)`);
   return out;

@@ -190,7 +190,7 @@ function limitOf(params: string): number | null {
  * (the same work running, the step already working `cap` repos, a running job of a mutex step) are the SQL twin of
  * `jobBlock` with `states: ["running"]`. `lane`: the job's lane param; a per-item job (`approved` or `item`) is one per PR
  * `number`, outside the repo count, and an `item` job also clashes with a job of its repo without a lane. A core `task` job is
- * one per `task`; a step with `shared` runs that many jobs at once, whatever their repo. Under the job queue's domain: under READ COMMITTED two claims whose rules clash would each find the other's
+ * one per `task`; a step with `shared` runs one job per repo (and one that names none), that many at once, whatever `cap`. Under the job queue's domain: under READ COMMITTED two claims whose rules clash would each find the other's
  * job still queued.
  * The claim takes the job's lease for `holder` (src/data/jobs/leases.ts): `held_by`, `held_until` JOB_HOLD_MS ahead of the server's clock, and the next
  * claim number, which it returns; null when no row changed. A job whose saved_version is newer than this build's
@@ -199,10 +199,30 @@ function limitOf(params: string): number | null {
  * job's earlier holder, and that holder's later writes find the new claim number and are refused.
  */
 export async function claimJob(db: Db, c: ClaimRules & { id: number; holder: string }): Promise<number | null> {
+  return (await claimJobs(db, c.holder, [c]))[0]?.row.hold_epoch ?? null;
+}
+
+/**
+ * claimJob's update for each of `jobs` in turn, in one batch (one round trip on Postgres): a job an earlier one of them now blocks is
+ * not claimed. Returns those claimed, with their rows as the claim left them. `dispatched`: only while the runner has dispatched it.
+ */
+async function claimJobs(db: Db, holder: string, jobs: readonly (ClaimRules & { id: number })[], o: { dispatched?: boolean } = {}): Promise<{ id: number; row: JobRow }[]> {
+  if (!jobs.length) return [];
+  const pg = db.dialect === "postgres";
+  const out = await jobsBatch(db, jobs.flatMap((c) => [...(pg ? [jobClaimLock(db, c.id)] : []), claimUpdate(db, holder, c, !!o.dispatched)]));
+  // Each update's result comes after its job's fence lock's.
+  return jobs.flatMap((c, i) => {
+    const row = out[pg ? 2 * i + 1 : i]!.rows[0] as JobRow | undefined;
+    return row ? [{ id: c.id, row: { ...row, id: Number(row.id), hold_epoch: Number(row.hold_epoch) } }] : [];
+  });
+}
+
+/** claimJob's guarded update; it returns the row. */
+function claimUpdate(db: Db, holder: string, c: ClaimRules & { id: number }, dispatched: boolean) {
   const q = queryDb(db);
   const running = (eb: kx.AnyEb, alias: string): any => (kx.schemaEb(eb) as any).selectFrom(`jobs as ${alias}`).where(`${alias}.state`, "=", "running");
-  const all = await jobsBatch(db, [...(db.dialect === "postgres" ? [jobClaimLock(db, c.id)] : []), q.k.updateTable("jobs").set((eb) => ({ state: "running", started_at: nowIso(), log_path: c.logPath, held_by: c.holder, held_until: kx.serverIso(db, JOB_HOLD_MS), hold_epoch: eb("hold_epoch", "+", 1) }))
-    .where("id", "=", c.id).where("state", "=", "queued")
+  return q.k.updateTable("jobs").set((eb) => ({ state: "running", started_at: nowIso(), log_path: c.logPath, held_by: holder, held_until: kx.serverIso(db, JOB_HOLD_MS), hold_epoch: eb("hold_epoch", "+", 1) }))
+    .where("id", "=", c.id).where("state", "=", "queued").$if(dispatched, (b) => b.where("dispatched_at", "is not", null))
     .where((eb) => {
       // The claimed row's own step and repo, not values: the batch's text carries no job parameters.
       const same = running(eb, "s").whereRef("s.step", "=", "jobs.step").select(eb.lit(1).as("one"));
@@ -219,9 +239,10 @@ export async function claimJob(db: Db, c: ClaimRules & { id: number; holder: str
         : c.number !== null ? (e: kx.AnyEb) => e.or([laneless(e), e.and([perItemOf(db, e, "s.params"), sameNumber(e)])])
         : (e: kx.AnyEb) => e(e.fn.coalesce(kx.jsonText(db, "s.params", "$.lane"), e.val("")), "<>", "approved");
       const sameWork = c.repo === null ? same : same.where((e: kx.AnyEb) => e.or([e("s.repo", "is", null), e.and([e("s.repo", "=", e.ref("jobs.repo")), lane(e)])]));
-      const conds = [c.shared == null ? eb.not(eb.exists(sameWork))
-        : eb(running(eb, "n").whereRef("n.step", "=", "jobs.step").select((e: kx.AnyEb) => e.fn.countAll<number>().as("n")), "<", c.shared)];
-      if (c.cap !== null && !perItem) {
+      const sameRepo = same.where((e: kx.AnyEb) => e(e.fn.coalesce("s.repo", e.val("")), "=", e.fn.coalesce("jobs.repo", e.val(""))));
+      const conds = [eb.not(eb.exists(c.shared == null ? sameWork : sameRepo))];
+      if (c.shared != null) conds.push(eb(running(eb, "n").whereRef("n.step", "=", "jobs.step").select((e: kx.AnyEb) => e.fn.countAll<number>().as("n")), "<", c.shared));
+      else if (c.cap !== null && !perItem) {
         const repos = running(eb, "p").whereRef("p.step", "=", "jobs.step").where((e: kx.AnyEb) => e.not(perItemOf(db, e, "p.params")));
         conds.push(eb.or([
           eb(repos.select((e: kx.AnyEb) => e.fn.count<number>(e.fn.coalesce("p.repo", e.val(""))).distinct().as("n")), "<", c.cap),
@@ -232,16 +253,13 @@ export async function claimJob(db: Db, c: ClaimRules & { id: number; holder: str
       // A job whose saved state a newer build wrote stays queued for a worker of that build.
       conds.push(eb.or([eb("jobs.saved_version", "is", null), eb("jobs.saved_version", "<=", eb.lit(SAVED_STATE_VERSION))]));
       return eb.and(conds);
-    }).returning("hold_epoch")]);
-  // The update's result is the last; the fence lock's comes before it.
-  const row = all[all.length - 1]!.rows[0];
-  return row ? Number(row.hold_epoch) : null;
+    }).returning(kx.cols("jobs"));
 }
 
 /**
  * What claimJob checks of a job beside its row: its step, repo, item, task and lane, its step's repo cap and mutex steps, and the
- * log file it gets. `shared`: how many jobs of the step run at once whatever their repo, in place of the same-work rule
- * (src/runner/steps.ts SHARED_STEPS).
+ * log file it gets. `shared`: how many jobs of the step run at once, each on a repo of its own, in place of the same-work
+ * rule and the cap (src/runner/steps.ts SHARED_STEPS).
  */
 export type ClaimRules = { step: string; repo: string | null; number: number | null; task?: number | null; lane?: string | null; cap: number | null; mutexSteps: string[]; shared?: number | null; logPath: string };
 
@@ -257,7 +275,7 @@ const READY_SCAN = 4;
 /**
  * Dispatches queued jobs to the job workers (the runner's start pass under job_host `workers`): each row's job becomes claimable
  * (claimReady) at `rank`, its place in the claim order. A job already dispatched keeps its `dispatched_at` and takes the new rank;
- * a job that left the queue meanwhile is untouched. One statement per 500 rows under the job queue's domain; once a write that
+ * a job that left the queue meanwhile is untouched. One batch per 500 rows under the job queue's domain; once a write that
  * dispatched a job commits, a NOTIFY on JOBS_READY_CHANNEL wakes the workers (Db.afterCommit); new ranks alone wake nobody.
  * Returns the rows changed.
  */
@@ -269,62 +287,93 @@ export async function dispatchJobs(db: Db, rows: readonly { id: number; rank: nu
     let n = 0, fresh = false;
     for (const part of kx.batches([...rows])) {
       const [first, ...rest] = part as [{ id: number; rank: number }, ...{ id: number; rank: number }[]];
-      const changed = await q.all(q.k.updateTable("jobs").set((eb) => {
+      const ranked = q.k.updateTable("jobs").set((eb) => {
         // The ranks as integer literals, so Postgres reads the CASE as a number; the ids are bound.
         let rank = eb.case("id").when(first.id).then(eb.lit(Math.trunc(first.rank)));
         for (const r of rest) rank = rank.when(r.id).then(eb.lit(Math.trunc(r.rank)));
-        return { dispatched_at: eb.fn.coalesce("dispatched_at", eb.val(at)), dispatch_rank: rank.end() };
-      }).where(kx.inList(q, "id", part.map((r) => r.id), "bigint")).where("state", "=", "queued").returning("dispatched_at"));
-      n += changed.length;
-      // A job dispatched now has this call's time; one dispatched before keeps its own.
-      fresh ||= changed.some((r) => r.dispatched_at === at);
+        return { dispatch_rank: rank.end() };
+      }).where(kx.inList(q, "id", part.map((r) => r.id), "bigint")).where("state", "=", "queued");
+      // Update already dispatched jobs first so a new dispatch is counted only once.
+      // Equal timestamps cannot distinguish a new dispatch from a rank change.
+      const [reranked, dispatched] = await q.batch([
+        ranked.where("dispatched_at", "is not", null),
+        ranked.where("dispatched_at", "is", null).set({ dispatched_at: at }),
+      ]);
+      n += reranked!.changes + dispatched!.changes;
+      fresh ||= dispatched!.changes > 0;
     }
     if (fresh) db.afterCommit(() => db.notify(JOBS_READY_CHANNEL, ""));
     return n;
   });
 }
 
+/** A page of dispatched queued jobs in their claim order (readyPage). */
+export type ReadyPage = { jobs: (ReadyJob & { rank: number })[]; /** The queue goes on past it. */ more: boolean };
+
 /**
- * Claims up to `limit` dispatched queued jobs (dispatchJobs) for `holder`, in their dispatch order (`dispatch_rank`, then id), in one
- * transaction under the job queue's domain; a queued job the runner has not dispatched is never claimed. The rows are read page by
- * page in that order, each page `limit * READY_SCAN` rows past the last one read, so rows that are blocked, or that `rules` leaves
- * queued, do not hide claimable jobs behind them; the reads stop at `limit` claims or a short page (the queue's end). On Postgres
- * the rows are read `FOR UPDATE SKIP LOCKED`, so a row another transaction holds is passed over, not waited for; SQLite runs every
- * write alone and reads them plainly. `rules` gives each row's ClaimRules, or null to leave it queued (a step this process does not
- * run); each row then takes claimJob's guarded update, which applies its block rules and takes its lease, so a row a claim earlier
- * in the same transaction blocks stays queued. A claimed job keeps its dispatch: a wake or resume queues it claimable again.
- * It takes the jobs' fence locks exclusive in dispatch order, while a write batch of several jobs takes them shared in key order
- * (src/db/fence.ts), so Postgres can end the claim as a deadlock whatever the write mode; the claim runs again (retryRows) then.
- * Returns the jobs claimed with their claim numbers.
+ * The dispatched queued jobs (dispatchJobs) a claim of up to `limit` jobs reads first, in their dispatch order (`dispatch_rank`, then
+ * id): `limit * READY_SCAN` rows, past `after` when given. One plain read; joins the caller's wave.
  */
-export async function claimReady(db: Db, o: { holder: string; limit: number; rules: (job: ReadyJob) => ClaimRules | null }): Promise<(ReadyJob & { epoch: number })[]> {
-  if (o.limit <= 0) return [];
+export async function readyPage(db: Db, limit: number, after?: { rank: number; id: number }): Promise<ReadyPage> {
   const q = queryDb(db);
-  const page = o.limit * READY_SCAN;
-  return await retryRows(db, () => jobsWrite(db, async () => {
-    // Fresh per try: the write runs again after a deadlock.
-    const out: (ReadyJob & { epoch: number })[] = [];
-    let lastRank: number | null = null, lastId = 0;
-    for (;;) {
-      // Past the last (rank, id) read, not OFFSET: jobs claimed on earlier pages leave the queued set and would shift an offset.
-      const rank: number | null = lastRank, id: number = lastId;
-      const rows: { id: number; step: string; repo: string | null; params: string; requested_by: string; resumes: number; dispatch_rank: number | null }[] = await q.all(q.k.selectFrom("jobs")
-        .select(["id", "step", "repo", "params", "requested_by", "resumes", "dispatch_rank"]).where("state", "=", "queued").where("dispatched_at", "is not", null)
-        .$if(rank !== null, (b) => b.where((eb) => eb.or([eb("dispatch_rank", ">", rank!), eb.and([eb("dispatch_rank", "=", rank!), eb("id", ">", id)])])))
-        .orderBy("dispatch_rank").orderBy("id").limit(page).$if(db.dialect === "postgres", (b) => b.forUpdate().skipLocked()));
-      for (const r of rows) {
-        if (out.length >= o.limit) break;
-        const job: ReadyJob = { id: Number(r.id), step: r.step, repo: r.repo, params: r.params, limit: limitOf(r.params), requested_by: r.requested_by, resumes: Number(r.resumes) };
-        lastRank = Number(r.dispatch_rank ?? 0);
-        lastId = job.id;
-        const rules = o.rules(job);
-        if (!rules) continue;
-        const epoch = await claimJob(db, { ...rules, id: job.id, holder: o.holder });
-        if (epoch !== null) out.push({ ...job, epoch });
+  const page = limit * READY_SCAN;
+  // Past the last (rank, id) read, not OFFSET: jobs claimed meanwhile leave the queued set and would shift an offset.
+  const rows = await q.all(q.k.selectFrom("jobs").select(["id", "step", "repo", "params", "requested_by", "resumes", "dispatch_rank"]).where("state", "=", "queued").where("dispatched_at", "is not", null)
+    .$if(!!after, (b) => b.where((eb) => eb.or([eb("dispatch_rank", ">", after!.rank), eb.and([eb("dispatch_rank", "=", after!.rank), eb("id", ">", after!.id)])])))
+    .orderBy("dispatch_rank").orderBy("id").limit(page));
+  return {
+    jobs: rows.map((r) => ({ id: Number(r.id), step: r.step, repo: r.repo, params: r.params, limit: limitOf(r.params), requested_by: r.requested_by, resumes: Number(r.resumes), rank: Number(r.dispatch_rank ?? 0) })),
+    more: rows.length >= page,
+  };
+}
+
+/** A job claimReady claimed: its claim number, its row as the claim left it, and when the claim was sent (performance.now), which its lease runs from. */
+export type ClaimedJob = ReadyJob & { epoch: number; row: JobRow; heldAt: number };
+
+/**
+ * Claims up to `limit` dispatched queued jobs (dispatchJobs) for `holder`, in their dispatch order; a queued job the runner has not
+ * dispatched is never claimed. The queue is read page by page (readyPage; `first`, a page the caller has just read, spares the first
+ * read), so rows that are blocked, or that `rules` leaves queued, do not hide claimable jobs behind them; the reads stop at `limit`
+ * claims or the queue's end. `rules` gives each row's ClaimRules, or null to leave it queued (a step this process does not run). The
+ * rows are read without a lock: each then takes claimJob's guarded update, which finds a job another process claimed since no longer
+ * queued, applies its block rules and takes its lease. As many jobs as may still be claimed go in one batch, a transaction under the
+ * job queue's domain, so a row a claim earlier in it blocks stays queued. A claimed job keeps its dispatch: a wake or resume queues
+ * it claimable again.
+ * A batch takes the jobs' fence locks exclusive in dispatch order, while a write batch of several jobs takes them shared in key order
+ * (src/db/fence.ts), so Postgres can end the claim as a deadlock whatever the write mode; the batch runs again (retryRows) then. What
+ * an earlier batch claimed is returned also when a later read or batch fails: those jobs run.
+ */
+export async function claimReady(db: Db, o: { holder: string; limit: number; rules: (job: ReadyJob) => ClaimRules | null; first?: ReadyPage }): Promise<ClaimedJob[]> {
+  if (o.limit <= 0) return [];
+  const out: ClaimedJob[] = [];
+  try {
+    for (let page = o.first ?? await readyPage(db, o.limit); ;) {
+      for (let i = 0; i < page.jobs.length && out.length < o.limit;) {
+        const batch: { job: ReadyJob; rules: ClaimRules }[] = [];
+        for (; i < page.jobs.length && out.length + batch.length < o.limit; i++) {
+          const { rank: _, ...job } = page.jobs[i]!;
+          const rules = o.rules(job);
+          if (rules) batch.push({ job, rules });
+        }
+        let heldAt = 0;
+        const claimed = new Map((await retryRows(db, () => {
+          heldAt = performance.now();
+          return claimJobs(db, o.holder, batch.map((b) => ({ ...b.rules, id: b.job.id })), { dispatched: true });
+        })).map((c) => [c.id, c.row]));
+        for (const { job } of batch) {
+          const row = claimed.get(job.id);
+          if (row) out.push({ ...job, epoch: row.hold_epoch, row, heldAt });
+        }
       }
-      if (out.length >= o.limit || rows.length < page) return out;
+      const last = page.jobs.at(-1);
+      if (out.length >= o.limit || !page.more || !last) return out;
+      page = await readyPage(db, o.limit, last);
     }
-  }));
+  } catch (e) {
+    if (!out.length) throw e;
+    console.error(`claim: stopped after ${out.length} jobs: ${(e as Error)?.message ?? String(e)}`);
+    return out;
+  }
 }
 
 /**

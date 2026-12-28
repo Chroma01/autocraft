@@ -144,7 +144,7 @@ export async function userForLogin(db: Db, box: TokenBox, provider: Provider, lo
     const known = (await permissions()).get(repo);
     const had = within(known, p);
     if (had !== "unknown" || role === "viewer") return had;
-    const live = await githubLevels().live(db, login, repo);
+    const live = (await githubLevels().live(db, [{ login, repo }])).get(access.permKey(login, repo))!;
     return live.kind === "level" ? within({ source: { level: live.level, checkedAt: new Date().toISOString() }, lowered: known?.lowered ?? null }, p) : had;
   };
   // With no session, a write's permission comes from the GitHub App when the cached one is over a minute old.

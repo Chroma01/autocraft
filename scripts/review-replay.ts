@@ -277,7 +277,7 @@ const workspace: import("../src/task/workspace.ts").WorkspaceDeps = {
     await moveWorkspace(db2, workspaceId, ["requested"], "seeding", { pod });
     log(`starting the workspace container ${CONTAINER}`);
     startContainer(pod);
-    const src = await sourceArchive(name, at, 2 * 1024 ** 3);
+    const src = await sourceArchive(db2, name, at, 2 * 1024 ** 3);
     const r = await execWs(db2, api, workspaceId, ["untar"], { tool: "seed", args: { repo: name, sha: at, bytes: src.bytes }, stdin: src.open(), timeoutMs: 600_000 });
     const commit = r.header?.kind === "ok" ? r.header.fields[0] : undefined;
     if (!commit || !SHA.test(commit)) throw new InfraError("workspace", `ws untar: ${r.error ?? JSON.stringify(r.header)} ${r.stderr}`);

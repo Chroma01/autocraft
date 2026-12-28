@@ -193,6 +193,15 @@ async function fixRuns(w: World, path: string, push: PushAnswer, lint: GateDeps[
   return end;
 }
 
+test("a fix-up with a change to push takes its PR out of its merge car before the gate checks the change", async () => {
+  const w = await setup();
+  await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1')").run();
+  await w.db.prepare("UPDATE item_state SET merge_paused = ? WHERE repo = 'app' AND number = 1").run(JSON.stringify({ head: HEAD, at: at(1), judging: at(2) }));
+  let atGate: unknown = "the gate did not run";
+  await fixRuns(w, "src/a.rs", { ok: true, head: PUSHED }, async () => { atGate = (await loadItemRow(w.db, item))!.mergePaused ?? null; return []; });
+  assert.equal(atGate, null);
+});
+
 test("a blocker a fix-up for outside findings fixed in a change the gate refused or could not check asks a person; one its push fixed asks nobody", async () => {
   const landed: PushAnswer = { ok: true, head: PUSHED };
   const lacking: GateDeps["lint"] = async () => { throw new PackagesMissingError("lint", "the image lacks ffmpeg", { toolchain: "rust-stable", image: "rust:1", packages: ["ffmpeg"] }); };
@@ -306,13 +315,15 @@ test("review activity newer than the stored reading is read again at the same he
   await reviewed(w, "R2", "eve", 5);
   assert.equal((await reads(w)).length, 1, "one read, still to be sent, covers both");
 
-  // The read finds eve's new thread: a fix-up starts, and the PR leaves the merge queue.
+  // The read finds eve's new thread: a fix-up starts, and the PR waits in its car.
   assert.equal((await loadItemRow(w.db, item))?.mergeQueued?.head, HEAD, "nothing waited for the read");
   await saveOutsideRead(w.db, item, HEAD, [finding("T2", 5)], at(6));
   await w.db.prepare("UPDATE effects SET state = 'done', done_at = ? WHERE kind = 'outside-read'").run(at(6));
   await reduceItem(w.db, { item, at: at(6), kind: "outside-read", head: HEAD, readAt: at(6) }, deps);
   assert.ok((await fixes(w)).some((t) => t.state === "queued" && t.trigger.outsideOnly));
-  assert.ok((await effectsOf(w.db, item)).some((e) => e.effect.kind === "leave-merge"), "its car lets it go at once");
+  const held = await loadItemRow(w.db, item);
+  assert.deepEqual([held?.mergeQueued, held?.mergePaused?.head], [null, HEAD], "nothing lands while it is judged");
+  assert.ok(!(await effectsOf(w.db, item)).some((e) => e.effect.kind === "leave-merge"), "and it keeps its car");
   assert.equal((await reads(w)).length, 1, "the reading covers the activity");
 });
 

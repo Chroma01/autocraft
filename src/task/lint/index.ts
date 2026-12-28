@@ -9,7 +9,7 @@ import { sourceRefusalOf, type SourceRefusal } from "../../build/tasks.ts";
 import { parsePackagesMissing, type PackagesMissing } from "../../build/pods.ts";
 import { SOURCE_SUMMARY_MAX } from "../../worker/tarball.ts";
 import { loadArtifactFiles, loadLogTails, loadTasks, type TaskRecord } from "../../data/build/index.ts";
-import { FORMAT_ARTIFACT, FORMAT_SCRIPT, gitFormatDiff } from "./format.ts";
+import { FORMAT_ARTIFACT, FORMAT_SCRIPT, gitFormatDiff, UNFORMATTED_ARTIFACT, UNFORMATTED_SCRIPT } from "./format.ts";
 import { rustPlan } from "../../worker/rust.ts";
 import { CLIPPY_COMMAND } from "../../worker/rust-targets.ts";
 import type { Db } from "../../db/index.ts";
@@ -23,7 +23,10 @@ const RENDERED_CAP = 2000;
 
 // The step ends in `true`: clippy exits non-zero on findings, and the artifacts must come back either way. The JSON message
 // format changes only the output, not what cargo builds, so the warm producer's units still match.
-const CLIPPY_SCRIPT = `${CLIPPY_COMMAND.replace(" -- ", " --message-format=json -- ")} > /out/${CLIPPY_ARTIFACT} 2> /out/${CLIPPY_ERR_ARTIFACT}; true`;
+const clippyStep = (flags = ""): TaskStep => ({
+  name: "clippy", cmd: ["sh", "-c", `${CLIPPY_COMMAND.replace(" -- ", ` --message-format=json${flags} -- `)} > /out/${CLIPPY_ARTIFACT} 2> /out/${CLIPPY_ERR_ARTIFACT}; true`],
+  network: "none", timeoutSec: 3600, artifacts: [CLIPPY_ARTIFACT, CLIPPY_ERR_ARTIFACT],
+});
 
 /** The paths of the patch's `.rs` files, new side (deleted files excluded). */
 export function changedRsFiles(patch: string): string[] {
@@ -43,7 +46,19 @@ export function lintSteps(files: string[]): TaskStep[] {
   const named = [...new Set(files.filter((f) => f.endsWith(".rs")))].slice(0, LINT_FILES_MAX);
   return [
     { name: "format", cmd: ["sh", "-c", FORMAT_SCRIPT, "format", ...named], network: "none", timeoutSec: 600, bare: true, artifacts: [FORMAT_ARTIFACT, FORMAT_ERR_ARTIFACT] },
-    { name: "clippy", cmd: ["sh", "-c", CLIPPY_SCRIPT], network: "none", timeoutSec: 3600, artifacts: [CLIPPY_ARTIFACT, CLIPPY_ERR_ARTIFACT] },
+    clippyStep(),
+  ];
+}
+
+/**
+ * The lint of a commit by itself: the formatter over the whole workspace, since each resolution made onto the commit changes other
+ * files, and clippy past the first crate that fails, since cargo stops at another one each time.
+ */
+export function baseLintPlan(): TaskStep[] {
+  return [
+    rustPlan({ test: false })[0]!,
+    { name: "format", cmd: ["sh", "-c", UNFORMATTED_SCRIPT], network: "none", timeoutSec: 600, bare: true, artifacts: [UNFORMATTED_ARTIFACT] },
+    clippyStep(" --keep-going"),
   ];
 }
 
@@ -110,10 +125,10 @@ const trimRendered = (s: string): string => s.trim().slice(0, RENDERED_CAP);
 /**
  * The diagnostics of clippy's JSON lines that belong to the patch: a primary span touching an added line, or a compile
  * error (no code, or an E-code) anywhere, since the patch broke the build. A failed build with no diagnostic at all is one finding
- * made of cargo's own output.
+ * made of cargo's own output. A null patch: every diagnostic there is.
  */
-export function findingsOf(jsonLines: string, stderr: string, patch: string): Finding[] {
-  const lines = patchLines(patch);
+export function findingsOf(jsonLines: string, stderr: string, patch: string | null): Finding[] {
+  const lines = patchLines(patch ?? "");
   const touched = (file: string, a: number, b: number): boolean => {
     for (const [p, set] of lines) if (p === file || file.endsWith(`/${p}`) || p.endsWith(`/${file}`)) for (let n = a; n <= b; n++) if (set.has(n)) return true;
     return false;
@@ -134,7 +149,7 @@ export function findingsOf(jsonLines: string, stderr: string, patch: string): Fi
     const code = m.code?.code ?? null;
     // Under -D warnings a rustc lint (unused_imports, dead_code) is an error too, but it counts only on touched lines; a compile error has no code or an E0000 code.
     const compileError = m.level === "error" && (code === null || /^E\d{4}$/.test(code));
-    if (!compileError && !touched(span.file_name, span.line_start, span.line_end)) continue;
+    if (patch !== null && !compileError && !touched(span.file_name, span.line_start, span.line_end)) continue;
     out.push({ level: m.level, code, message: m.message ?? "", file: span.file_name, line: span.line_start, rendered: trimRendered(m.rendered ?? m.message ?? "") });
   }
   if (!out.length && !diagnostics && finished !== true) {
@@ -192,7 +207,7 @@ export function touchesCargoFiles(patch: string): boolean {
  * network, as no retry fetches it differently. Any other fetch failure (no lock-file refusal in its log) is infra on the
  * network layer, which the session cannot fix.
  */
-export async function readLint(db: Db, taskId: number, o: { /** A diff whose added lines count; default: the task's own patch. */ against?: string } = {}): Promise<LintRead> {
+export async function readLint(db: Db, taskId: number, o: { /** A diff whose added lines count; default: the task's own patch. Null: every finding counts. */ against?: string | null } = {}): Promise<LintRead> {
   const t = (await loadTasks(db, [taskId])).get(taskId);
   if (!t) return { kind: "infra-failed", reason: "the lint task is gone" };
   if (t.state === "queued" || t.state === "claimed" || t.state === "running") return { kind: "pending" };
@@ -236,6 +251,34 @@ export async function readLint(db: Db, taskId: number, o: { /** A diff whose add
   // (over the size cap, or the task's artifact budget was used up), so its diagnostics are lost and the stderr has none to report.
   if (clippy === null && clippyErr === null) return { kind: "infra-failed", reason: "the lint task returned no clippy output" };
   if (clippy === null && CARGO_BUILT.test((clippyErr ?? "").replace(ANSI, ""))) return { kind: "infra-failed", reason: "the lint task's clippy output was not returned although cargo got as far as building" };
-  const findings = [...formatErrorFindings(await artifactText(db, taskId, FORMAT_ERR_ARTIFACT) ?? ""), ...findingsOf(clippy ?? "", clippyErr ?? "", o.against ?? patch)];
+  const findings = [...formatErrorFindings(await artifactText(db, taskId, FORMAT_ERR_ARTIFACT) ?? ""), ...findingsOf(clippy ?? "", clippyErr ?? "", o.against === undefined ? patch : o.against)];
   return { kind: "result", formatDiff: fmt && fmt.trim() ? gitFormatDiff(fmt) : null, findings };
+}
+
+/** What is wrong with a commit by itself (baseLintPlan). */
+export type BaseLint = { unformatted: Set<string>; findings: Finding[] };
+
+/** What a task of baseLintPlan found; null when it did not run its steps, or its output was not returned. */
+export async function readBaseLint(db: Db, taskId: number): Promise<BaseLint | null> {
+  const r = await readLint(db, taskId, { against: null });
+  if (r.kind !== "result") return null;
+  return { unformatted: new Set((await artifactText(db, taskId, UNFORMATTED_ARTIFACT) ?? "").split("\n").filter(Boolean)), findings: r.findings };
+}
+
+/** What makes two findings the same failure: file, code and message, never the line. One without a file is told by its error lines. */
+function failureKey(f: Finding): string | null {
+  const text = f.file ? f.message : (f.rendered.replace(ANSI, "").match(/^error.*$/gm) ?? []).join("\n");
+  // A closure's type names its place in the file.
+  return text ? [f.file, f.code ?? "", text.replace(/:\d+:\d+/g, "")].join("\0") : null;
+}
+
+/** The findings of `now` that `was` does not have as often. A crate is built once more for its tests, which gives a finding twice at one line. */
+export function newFindings(now: Finding[], was: Finding[]): Finding[] {
+  const places = (all: Finding[]): Map<string | null, Set<number>> => {
+    const out = new Map<string | null, Set<number>>();
+    for (const f of all) { const key = failureKey(f); out.set(key, (out.get(key) ?? new Set()).add(f.line)); }
+    return out;
+  };
+  const here = places(now), there = places(was);
+  return now.filter((f) => { const key = failureKey(f); return key === null || here.get(key)!.size > (there.get(key)?.size ?? 0); });
 }

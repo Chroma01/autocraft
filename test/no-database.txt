@@ -45,7 +45,6 @@ prompt-harness.test.ts
 prompt-segments.test.ts
 prose.test.ts
 referee-final.test.ts
-remote-archive.test.ts
 reply-lint.test.ts
 repo-docs.test.ts
 runner-sec3.test.ts

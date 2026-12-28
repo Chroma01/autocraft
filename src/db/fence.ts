@@ -17,9 +17,11 @@
 // its writes then take each job's fence lock shared and check each lease, as a write from inside each job would.
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Compilable } from "kysely";
+import { holderId } from "../build/holder.ts";
 import { envVar } from "../env.ts";
-import { currentScope } from "../runner/job-scope.ts";
+import { currentScope, scoped } from "../runner/job-scope.ts";
 import type { Db } from "./index.ts";
+import * as kx from "./kx.ts";
 import { queryDb } from "./query-db.ts";
 import { sql } from "./sql.ts";
 
@@ -164,10 +166,48 @@ export class FencedError extends Error {
   readonly code = FENCED_CODE;
 }
 
+/** How long before a job's lease runs out a read of it no longer answers for it. */
+export const LEASE_MARGIN_MS = 5_000;
+
+/**
+ * What the running job has read of its own lease: safe `until` (performance.now()), and whether it gave the lease up itself (its
+ * park). One per job scope, so per job, holder and claim number.
+ */
+const leaseRead = scoped(() => ({ until: -Infinity, givenUp: false }));
+
+/** The running job is about to give its lease up (its park): from now on assertFence reads the job's row again at every call. */
+export function leaseGivenUp(jobId: number): void {
+  if (currentScope()?.jobId === jobId) leaseRead().givenUp = true;
+}
+
+/**
+ * Until when (performance.now()) the running job's lease `j` is known to be good without a read; null when nothing says so.
+ *
+ * Nobody but its holder takes a running job before `held_until`, so a row read as held by this process answers for the job until
+ * then. Every write that moves a job out of `running` is one of these:
+ *  - the job's own park (parkJob), which calls leaseGivenUp before it is sent;
+ *  - the end its host records (src/runner/lifecycle.ts endJob: done, failed, cancelled, or queued again after a stop, a lost
+ *    connection or a handover), written after the job's scope ended; an ended scope is not answered from memory;
+ *  - a take-back (takeBack, of reclaimExpired and recoverJobs) of a job whose lease has run out by the server's clock, checked
+ *    again in the write, or whose
+ *    holder is a process of the taker's machine that has exited (mayRecover). A job's work can outlive its holder only in a child
+ *    process (a pool worker, `runner exec`), so only a job whose holder is this very process is answered from memory.
+ * A cancel (an operator's, the CLI's, the pipeline's switch-off) and a stop at the deadline only mark a running job, and the writes
+ * that end jobs by hand (markCancelQueued, markEndedQueued, failQueued) match queued and waiting rows alone.
+ */
+function leaseKnownUntil(j: JobFence): number | null {
+  const scope = currentScope();
+  if (!scope || scope.ended || j.holder !== holderId()) return null;
+  const known = leaseRead();
+  return known.givenUp ? null : known.until;
+}
+
 /**
  * Throws a FencedError when this process's fence no longer holds, or inside a leased job when the job was taken back or
  * another holder claimed it: for actions outside the database (Kubernetes calls). Does nothing without either or on SQLite,
- * where nothing is fenced.
+ * where nothing is fenced. The role's lease is read at every call. The job's is read again only once its last read no longer
+ * answers for it (leaseKnownUntil): that read gives the time the lease still ran on the server's clock, counted here from before
+ * the read was sent, less LEASE_MARGIN_MS.
  */
 export async function assertFence(db: Db): Promise<void> {
   const f = currentFence();
@@ -179,9 +219,13 @@ export async function assertFence(db: Db): Promise<void> {
     if (r === undefined || Number(r.epoch) !== f.epoch) throw new FencedError(`this process no longer leads the ${f.role}: another copy took over`);
   }
   if (j) {
-    const r = await q.get(q.k.selectFrom("jobs").select(["held_by", "hold_epoch", "started_at"]).where("id", "=", j.jobId));
+    const sent = performance.now();
+    if (sent < (leaseKnownUntil(j) ?? -Infinity)) return;
+    const known = leaseRead();
+    const r = await q.get(q.k.selectFrom("jobs").select(["held_by", "hold_epoch", "started_at", "held_until", kx.serverIso(db).as("now")]).where("id", "=", j.jobId));
     if (r === undefined || Number(r.hold_epoch) !== j.epoch || (r.held_by !== null && r.held_by !== j.holder)) throw new FencedError(lostJob(j.jobId));
     // A row without a holder whose start was cleared by a take-back (STARTED).
     if (r.held_by === null && r.started_at === null) throw new FencedError(lostJob(j.jobId));
+    if (r.held_by === j.holder && r.held_until !== null) known.until = sent + Date.parse(r.held_until) - Date.parse(r.now) - LEASE_MARGIN_MS;
   }
 }

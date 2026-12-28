@@ -250,6 +250,13 @@ function queueLine(q: NonNullable<View["queue"]>): string {
   return q.place <= QUEUE_EXACT ? t("Place {place} in the merge train.", { place: q.place }) : t("In the merge train.");
 }
 
+/** The approved version of the PR that a merge car landed while the PR's newer commits did not (View.landed). */
+function landedLine(l: NonNullable<View["landed"]>, state: View["state"]): string {
+  const v = { head: l.head.slice(0, 7), sha: l.sha.slice(0, 7) };
+  return state === "closed" ? t("The approved version at {head} was merged as {sha}. The newer commits were not merged.", v)
+    : t("The approved version at {head} was merged as {sha}. The newer commits are not merged and stay open in this pull request.", v);
+}
+
 /** The downstream consumers the newest full review found the change breaks: "Breaks: app (12 uses), tool (1 use)." */
 export function breaksLine(breaks: NonNullable<View["breaks"]>): string {
   const list = breaks.map((b) => (b.uses === 1 ? t("{consumer} (1 use)", { consumer: b.consumer }) : t("{consumer} ({uses} uses)", { consumer: b.consumer, uses: b.uses }))).join(", ");
@@ -302,6 +309,7 @@ export function statusText(v: View, o: { slug: string | null; base: string | nul
   if (people) out.push(people);
   if (approval) out.push(approval);
   if (v.queue) out.push(queueLine(v.queue));
+  if (v.landed) out.push(landedLine(v.landed, v.state));
   if (v.parts.length) {
     const s = partsShown(v, { login: o.login });
     out.push([t("Parts:"), ...v.parts.map((p) => partLine(p, s))].join("\n"));

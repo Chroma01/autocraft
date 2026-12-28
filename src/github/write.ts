@@ -7,7 +7,7 @@
 import type { Grant, Guarded, GuardedFiling, GuardedItem, GuardedLand, GuardedRepo, Live } from "./guard.ts";
 import type { PrReview } from "../task/contract.ts";
 import { isBotLogin } from "./bots.ts";
-import { auditIdentity, githubIdentity, identityFor, ownLoginTest, plainLogin, type WriteKind } from "./identity.ts";
+import { githubIdentity, identityFor, ownLoginOf, ownLoginTest, plainLogin, type GithubIdentity, type WriteKind } from "./identity.ts";
 import { pipelineLogin } from "./pipeline-account.ts";
 
 /** The PR writes that push to a contributor's branch: a fix-up, a CI fix, a merge of the default branch. */
@@ -34,8 +34,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { filterSeq, mapSeq } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
-import { getBatch } from "../data/merge/index.ts";
-import { abandonWrites, addAudit, addOwnCommits, addOwnPush, beginPacedWrite, beginWrite, beginWrites, BULK_ACTIONS, CONTENT_ACTIONS, finishWrite, finishWrites, landOwnPush, loadMadeBefore, loadPaceWaits, loadTakenWrites, loadWriteTries, releasePace, reservePace, SECONDARY_LIMIT, secondaryPause, snapshotTrackedRepos, type WritePace } from "../data/control/index.ts";
+import { getBatch, type RunCancel } from "../data/merge/index.ts";
+import { abandonWrites, addAudit, addOwnCommits, addOwnPush, beginGrouped, beginPacedWrite, beginWrite, beginWrites, BULK_ACTIONS, CONTENT_ACTIONS, endGrouped, finishWrite, finishWrites, landOwnPush, loadMadeBefore, loadPaceWaits, loadTakenWrites, loadWriteTries, loadWriteTriesMany, releasePace, reservePace, SECONDARY_LIMIT, secondaryPause, snapshotTrackedRepos, type AlongWrite, type WritePace } from "../data/control/index.ts";
 import { effect } from "../db/effects.ts";
 import { retryRows } from "../db/rows.ts";
 
@@ -45,7 +45,7 @@ export { unclearWrite } from "./unsent.ts";
 export type { Note } from "./note.ts";
 
 /** Who writes (the audit login: the stage name, or the operator for manual actions) and where the row goes. */
-export type Writer = { db: Db; login: string; /** Replaces the clock (tests). */ now?: () => number; /** Replaces the pacing sleep (tests). */ sleep?: (ms: number) => Promise<void>; /** Replaces the installation-token minter (tests). */ mint?: (owner: string, repo: string, scope?: TokenScope) => Promise<string>; /** Replaces the app lane's GraphQL client (tests). */ appClient?: (env: Record<string, string>) => Pick<Querier, "query"> };
+export type Writer = { db: Db; login: string; /** The GitHub identity, where writes made together share one reading of it. */ identity?: () => Promise<GithubIdentity>; /** Replaces the clock (tests). */ now?: () => number; /** Replaces the pacing sleep (tests). */ sleep?: (ms: number) => Promise<void>; /** Replaces the installation-token minter (tests). */ mint?: (owner: string, repo: string, scope?: TokenScope) => Promise<string>; /** Replaces the app lane's GraphQL client (tests). */ appClient?: (env: Record<string, string>) => Pick<Querier, "query"> };
 type Details = Record<string, unknown>;
 type Retry = <T>(f: () => Promise<T>) => Promise<T>;
 
@@ -70,11 +70,12 @@ function opensOwnPr(g: Grant | Guarded<"implement">, repo: string): void {
   if (!ok) throw new Error(`a ${g.scope === "repo" ? `grant for ${g.need ?? "no approval"}` : `${g.action.kind} grant`} does not allow a push to a new branch or a new pull request`);
 }
 
+const identityNow = (w: Writer): Promise<GithubIdentity> => w.identity?.() ?? githubIdentity(w.db);
 /**
  * Who a write is made as, for the audit row's `identity`: `legacy` while the grant's repo is on the box account, else
  * the grant's identity (src/github/identity.ts). Every write takes it from its grant, so none goes unmapped.
  */
-const idOf = async (w: Writer, g: AnyGrant, kind: WriteKind = "other"): Promise<string> => await auditIdentity(w.db, g, kind);
+const idOf = async (w: Writer, g: AnyGrant, kind: WriteKind = "other"): Promise<string> => (await identityNow(w) === "box" ? "legacy" : identityFor(g, kind));
 
 /** The text a write puts on GitHub: the note line and the text, with anything that looks like a credential hidden. */
 const posted = (note: Note, text: string): string => withNote(note, scrub(text));
@@ -89,7 +90,7 @@ const posted = (note: Note, text: string): string => withNote(note, scrub(text))
 
 /** Read before the request a lane is chosen for, so a failure of it sent nothing. */
 const inAppLane = async (w: Writer, g: AnyGrant, kind: WriteKind = "other"): Promise<boolean> =>
-  await githubIdentity(w.db).catch((e) => { throw markUnsent(e); }) === "app" && identityFor(g, kind) === "app";
+  await identityNow(w).catch((e) => { throw markUnsent(e); }) === "app" && identityFor(g, kind) === "app";
 
 /**
  * The child environment for a grant's repo, holding an installation token that reaches that repo only (and `scope`'s).
@@ -339,7 +340,21 @@ export function writeBudget(db: Db, targets: () => Promise<readonly BudgetTarget
  * the final details of the writes the send made, which the outbox records in the write that settles the effect (writeHeld).
  * `claim`: the effect's lease when the outbox left it to the send's first write (EffectClaim), taken in that write's audit row.
  */
-export type EffectSend = { mayHaveSent: boolean; budget?: WriteBudget; held: HeldWrites; claim?: EffectClaim };
+export type EffectSend = { mayHaveSent: boolean; budget?: WriteBudget; held: HeldWrites; claim?: EffectClaim; group?: WriteGroup };
+
+/** A write of a group (beginGroup): what its `started` row says, with the details a later run finds it by (`writeKey`). */
+export type PlannedWrite = { action: string; target: string; details: Details; /** The write looks for its earlier tries (Once `find`): the group reads them for all such writes together. */ looks?: true };
+
+/**
+ * Several GitHub writes that cost one round trip before the first of them and one after the last: `begun` holds the committed `started`
+ * rows no write took yet, by action, target and `writeKey`, `held` the results not recorded yet and `commits` the pushed commits to record as
+ * AutoCraft's own. A write made in inGroup takes its row in place of beginning one, so its intent was committed before its call as for
+ * any other write. `limited`: the pacing keys on which a write of the group hit GitHub's secondary limit: a paced write of such a key no
+ * longer takes its row, and begins on its own, which reads the pause.
+ */
+export type WriteGroup = { begun: Map<string, number>; limited: Set<string>; held: HeldWrites; commits: { repo: string; sha: string; action: string }[]; /** The earlier tries of the planned writes that look for them, by plannedKey. */ tries?: Map<string, Tried[]> };
+const limitKey = (details: Details, owner: string): string => `${String(details.identity ?? "")}\t${owner}`;
+const plannedKey = (action: string, target: string, details: Details): string => `${action}\t${target}\t${String(details.writeKey ?? "")}`;
 
 /**
  * An effect's lease that goes with the first audit row its send begins (beginWrite `claim`), so the claim and the row cost one round
@@ -576,11 +591,22 @@ async function begin(w: Writer, action: string, target: string, details: Details
   const sleep = w.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const t0 = clock();
   // An effect's send parked here records the writes it made before (held, EffectSend) first, so they leave the writes in flight.
-  const held = sending.getStore()?.held;
+  const send = sending.getStore();
+  const held = send?.held;
   const cleanup = async (): Promise<void> => {
     if (held) await flushHeld(w.db, held);
+    if (send?.group) await dropBegun(w.db, send.group);
     await beforePark?.();
   };
+  const planned = send?.group?.begun.get(plannedKey(action, target, details));
+  if (planned !== undefined) {
+    // Checked and taken in one turn of the event loop, as a row begun below: a stop waits for this write, or it is not made.
+    if (g.stoppedWhy !== null) return await park(cleanup);
+    send!.group!.begun.delete(plannedKey(action, target, details));
+    const f = g.inFlight.get(planned);
+    if (!f || f.unpaced || f.owner === null || !send!.group!.limited.has(limitKey(details, f.owner))) return planned;
+    try { await abandonWrites(w.db, [planned]); } finally { untrack(planned); }
+  }
   for (;;) {
     if (g.stoppedWhy !== null) return await park(cleanup);
     const now = clock();
@@ -646,7 +672,10 @@ async function finishMany(w: Writer, rows: readonly { id: number; details: Detai
     const owner = f && (!f.unpaced || limited) ? f.owner : null;
     const final = owner === null ? d : { ...d, paceOwner: owner };
     if (send) {
-      if (limited && owner !== null) send.budget?.spoil({ identity: String(r.details.identity ?? ""), owner });
+      if (limited && owner !== null) {
+        send.budget?.spoil({ identity: String(r.details.identity ?? ""), owner });
+        send.group?.limited.add(limitKey(r.details, owner));
+      }
       if (f && !limited) {
         send.held.push({ id: r.id, details: final });
         continue;
@@ -660,6 +689,86 @@ async function finishMany(w: Writer, rows: readonly { id: number; details: Detai
   } finally {
     g.owed++;
     for (const r of now) untrack(r.id);
+  }
+}
+
+/**
+ * Begins the writes `rows` as one group: their `started` rows, and with them the caller's own rows (`also`), in one write. The writes
+ * are then made in inGroup, in any order, and recorded with endGroup. Refused as each write would be on its
+ * own (the read-only mode, a repo switched off), before any row is written. A paced write (CONTENT_ACTIONS) is left out of the group when
+ * its key has no room for all of them now: it then begins on its own, at its turn, and waits or is left paced as ever.
+ */
+export async function beginGroup(w: Writer, rows: readonly PlannedWrite[], also?: AlongWrite, group: WriteGroup = { begun: new Map(), limited: new Set(), held: [], commits: [] }): Promise<WriteGroup> {
+  refuseEnded();
+  for (const r of rows) refuseReadOnly(r.action, r.target);
+  for (const action of new Set(rows.map((r) => r.action))) await refuseDisabled(w, action, rows.filter((r) => r.action === action));
+  const g = gate();
+  g.owed = Math.max(0, g.owed - 1);
+  g.wake?.();
+  if (g.stoppedWhy !== null) return await park();
+  // Before the group's own rows are there.
+  const looking = rows.filter((r) => r.looks);
+  if (looking.length) {
+    const [found] = await w.db.together(() => Promise.all([loadWriteTriesMany(w.db, looking.map((r) => ({ action: r.action, target: r.target, key: String(r.details.writeKey) }))), readJobRun(w.db)]));
+    found.forEach((tries, i) => (group.tries ??= new Map()).set(plannedKey(looking[i]!.action, looking[i]!.target, looking[i]!.details), tries));
+  }
+  const now = (w.now ?? Date.now)();
+  // Two writes with the same action, target and key cannot be told apart: the later one begins on its own.
+  const mine = [...new Map(rows.map((r) => [plannedKey(r.action, r.target, r.details), r] as const)).values()].map((r) => {
+    const identity = String(r.details.identity ?? "");
+    const paced = CONTENT_ACTIONS.has(r.action) && !identity.startsWith("user:");
+    return { ...r, identity, paced, owner: identity.startsWith("user:") ? null : paceOwner(identity, r.target) };
+  });
+  const begun = await beginGrouped(w.db, mine.map((r) => ({
+    at: new Date(now).toISOString(), login: w.login, action: r.action, target: r.target, details: { ...r.details, ...jobOf(), ...(r.paced ? { paceOwner: r.owner } : {}) },
+    pace: r.paced ? { identity: r.identity, owner: r.owner!, bulk: BULK_ACTIONS.has(r.action) } : null,
+  })), now, also);
+  mine.forEach((r, i) => {
+    const id = begun[i];
+    if (id === null || id === undefined) return;
+    group.begun.set(plannedKey(r.action, r.target, r.details), id);
+    track(id, r.owner, !r.paced && r.owner !== null);
+  });
+  if (g.stoppedWhy !== null) return await park(() => dropBegun(w.db, group));
+  return group;
+}
+
+/** Begins more writes of the group that the caller runs in (inGroup), once it is known which; without one, or for a single write, each begins on its own. */
+export async function beginInGroup(w: Writer, rows: readonly PlannedWrite[]): Promise<void> {
+  const group = sending.getStore()?.group;
+  const more = group ? rows.filter((r) => !group.begun.has(plannedKey(r.action, r.target, r.details))) : [];
+  if (more.length > 1) await beginGroup(w, more, undefined, group);
+}
+
+/** Runs `fn`, whose writes take the group's rows and hold their results until endGroup. */
+export const inGroup = <T>(group: WriteGroup, fn: () => Promise<T>): Promise<T> => sending.run({ mayHaveSent: true, held: group.held, group }, fn);
+
+/** Deletes the rows of the group's writes that were not made; they leave the writes in flight. */
+async function dropBegun(db: Db, group: WriteGroup): Promise<void> {
+  const ids = [...group.begun.values()];
+  group.begun.clear();
+  try {
+    await abandonWrites(db, ids);
+  } finally {
+    for (const id of ids) untrack(id);
+  }
+}
+
+/**
+ * Records the group: every result, the commits it pushed, the caller's own rows (`also`), and the rows of the writes that were not made
+ * deleted, in one write. Call it whatever became of the writes.
+ */
+export async function endGroup(w: Writer, group: WriteGroup, also?: AlongWrite): Promise<void> {
+  const held = group.held.splice(0);
+  const unmade = [...group.begun.values()];
+  group.begun.clear();
+  const done = held.flatMap((h) => ("id" in h ? [h] : []));
+  try {
+    await endGrouped(w.db, { done, unmade, commits: group.commits.splice(0) }, also);
+    for (const h of held) if ("record" in h) await h.record();
+  } finally {
+    if (done.length) gate().owed++;
+    for (const id of [...done.map((h) => h.id), ...unmade]) untrack(id);
   }
 }
 
@@ -678,7 +787,10 @@ async function finish(w: Writer, id: number, details: Details, error?: string, o
   const send = sending.getStore();
   if (send) {
     const limited = owner !== null && error !== undefined && SECONDARY_LIMIT.test(error);
-    if (limited) send.budget?.spoil({ identity: String(details.identity ?? ""), owner });
+    if (limited) {
+      send.budget?.spoil({ identity: String(details.identity ?? ""), owner });
+      send.group?.limited.add(limitKey(details, owner));
+    }
     // Recorded now: a write begun outside this send (not tracked), and a secondary-limit failure, whose row pauses the key
     // for every writer (paceWait) and so cannot wait for the settle.
     if (f && !limited) {
@@ -724,6 +836,20 @@ const earlierWrites = (db: Db, job: number, before: string): Promise<Awaited<Ret
   return byJob.get(key) ?? byJob.set(key, loadMadeBefore(db, job, before).catch((e) => { byJob.delete(key); throw e; })).get(key)!;
 };
 
+const runs = scoped((): { by: WeakMap<Db, Map<number, ReturnType<typeof resumedRun>>> } => ({ by: new WeakMap() }));
+/** resumedRun of the job running here: it cannot change while the job's run lasts, so every write of the run shares one read. Outside a job's scope it is read each time. */
+function runOf(db: Db, job: number): ReturnType<typeof resumedRun> {
+  if (currentScope()?.jobId !== job) return resumedRun(db, job);
+  const { by } = runs();
+  const mine = by.get(db) ?? by.set(db, new Map()).get(db)!;
+  return mine.get(job) ?? mine.set(job, resumedRun(db, job).catch((e) => { mine.delete(job); throw e; })).get(job)!;
+}
+/** Reads what the job's first write reads (runOf), so a caller's wave of reads can carry it. */
+export async function readJobRun(db: Db): Promise<void> {
+  const job = currentJobId();
+  if (job !== null && currentScope()?.jobId === job) await runOf(db, job);
+}
+
 type Tried = { id: number; at: string; details: Details };
 /**
  * The details of the write when an earlier run made it, or the row of a try whose outcome is unknown (the run was stopped before
@@ -737,12 +863,12 @@ async function madeBefore(w: Writer, action: string, target: string, once: Pick<
     return row ? { unknown: { ...row, at: list[list.length - 1]!.at } } : null;
   };
   const job = currentJobId();
-  const run = job === null ? null : await resumedRun(w.db, job);
+  const run = job === null ? null : await runOf(w.db, job);
   const mine = job !== null && run ? (await earlierWrites(w.db, job, run.startedAt)).get(`${action}\t${target}`)?.filter((r) => typeof r.details.writeKey === "string" && keys.includes(r.details.writeKey)) ?? [] : [];
   const made = mine.find((r) => r.details.state === "done");
   if (made) return { done: made.details };
   if (once.find) {
-    const tries = await loadWriteTries(w.db, { action, target, keys });
+    const tries = sending.getStore()?.group?.tries?.get(plannedKey(action, target, { writeKey: once.key })) ?? await loadWriteTries(w.db, { action, target, keys });
     const at = tries.findIndex((r) => r.details.state === "done");
     if (once.lasting && at >= 0) return { done: tries[at]!.details };
     // A try older than a done one was settled by it: the same text may be posted again later.
@@ -1251,6 +1377,9 @@ export async function ghEditOwnPr(w: Writer, g: GuardedItem, exec: Exec, o: { re
   return edited.skipped.length ? { ...sent, left: edited.skipped } : sent;
 }
 
+/** GitHub keeps one open PR per head and base; `once` tells it apart from an earlier one there. */
+const openPrKey = (o: { repo: string; base: string; head: string; once?: string }): string => onceKey(o.repo, o.base, o.head, ...(o.once ? [o.once] : []));
+
 /**
  * Opens a PR from the pipeline's own branch; `draft` opens it as a draft. `once` tells this PR apart from an earlier one on the same
  * head branch (a reused integration branch: the car's tip).
@@ -1261,7 +1390,7 @@ export async function ghOpenPr(w: Writer, g: Grant, exec: Exec, action: string, 
   const body = posted(note, o.body);
   // GitHub keeps one open PR per head and base: a resumed job's PR is the one its earlier run opened, whatever the text.
   return viaGh(w, idOf(w, g), exec, action, o.target, { ...details, text: body, ...(o.draft && { draft: true }) },
-    ["pr", "create", "--repo", `${slugOf(o.repo)}`, "--base", o.base, "--head", o.head, "--title", scrub(o.title), "--body-file", "-", ...(o.draft ? ["--draft"] : [])], body, onceKey(o.repo, o.base, o.head, ...(o.once ? [o.once] : [])));
+    ["pr", "create", "--repo", `${slugOf(o.repo)}`, "--base", o.base, "--head", o.head, "--title", scrub(o.title), "--body-file", "-", ...(o.draft ? ["--draft"] : [])], body, openPrKey(o));
 }
 
 /**
@@ -1270,7 +1399,7 @@ export async function ghOpenPr(w: Writer, g: Grant, exec: Exec, action: string, 
  * open, whose head is not `branch` (an integration branch) on the pipeline's `fork`, or whose author is not AutoCraft is refused, so
  * only AutoCraft's own integration PR is rewritten. Under the grant of the car's push.
  */
-export async function ghEditBatchPr(w: Writer, g: Grant, exec: Exec, o: { repo: string; number: number; branch: string; fork: string; title: string; body: string }, note: Note, details: Details = {}): Promise<ExecResult> {
+export async function ghEditBatchPr(w: Writer, g: Grant, exec: Exec, o: { repo: string; number: number; branch: string; fork: string; title: string; body: string; /** AutoCraft's logins as the caller read them (ownLogins); read here when absent. */ own?: ReadonlySet<string> }, note: Note, details: Details = {}): Promise<ExecResult> {
   opensOwnPr(g, o.repo);
   exec = await laneExec(w, g, exec);
   const ref = refOf(o.repo, o.number);
@@ -1282,7 +1411,8 @@ export async function ghEditBatchPr(w: Writer, g: Grant, exec: Exec, o: { repo: 
   try { pr = JSON.parse(read.stdout) as typeof pr; } catch { return refuse("GitHub's answer for the pull request is not JSON"); }
   if (pr.state !== "open") return refuse("it is not open");
   if (pr.head?.ref !== o.branch || pr.head.repo?.full_name?.toLowerCase() !== o.fork.toLowerCase()) return refuse(`its head is not ${o.fork}:${o.branch}`);
-  if (!(await ownLoginTest(w.db, o.repo))(pr.user?.login ?? null)) return refuse(`its author ${pr.user?.login ?? "(unknown)"} is not AutoCraft`);
+  const ours = o.own ? ownLoginOf(o.own) : await ownLoginTest(w.db, o.repo);
+  if (!ours(pr.user?.login ?? null)) return refuse(`its author ${pr.user?.login ?? "(unknown)"} is not AutoCraft`);
   const body = posted(note, o.body), title = scrub(o.title);
   return viaGh(w, idOf(w, g), exec, "batch-pr-edit", ref, { ...details, title, text: body },
     ["pr", "edit", String(o.number), "--repo", `${slugOf(o.repo)}`, "--title", title, "--body-file", "-"], body);
@@ -1315,6 +1445,9 @@ export async function ghCloseCarried(w: Writer, g: GuardedRepo, exec: Exec, live
 
 /** The merge train's integration branches (src/data/merge/train.ts openBurst): `integration-<repo>-<yyyymmdd>-<n>`. */
 const INTEGRATION_BRANCH = /^integration-[A-Za-z0-9._-]+-\d{8}-\d+$/;
+/** A car's branch, named after its commit (src/train/io.ts carBranch). */
+const TRAIN_BRANCH = /^autocraft-train\/[0-9a-f]{40,64}$/;
+const isCarBranch = (branch: string): boolean => INTEGRATION_BRANCH.test(branch) || TRAIN_BRANCH.test(branch);
 
 /**
  * Deletes one of the pipeline's own branches (`autocraft/…`, or a merge train car's integration branch) of `remote`: the base
@@ -1322,8 +1455,8 @@ const INTEGRATION_BRANCH = /^integration-[A-Za-z0-9._-]+-\d{8}-\d+$/;
  */
 export async function ghDeleteOwnBranch(w: Writer, g: GuardedRepo, exec: Exec, o: { repo: string; remote: string; branch: string }, details: Details = {}, action = "branch-delete"): Promise<ExecResult> {
   // An ended car's branch is cleanup of AutoCraft's own, as closing the car's PR is: a close-own grant covers it.
-  covers(g, o.repo, undefined, INTEGRATION_BRANCH.test(o.branch) ? { closeOwn: true } : {});
-  if (!(/^autocraft\/[A-Za-z0-9._/-]+$/.test(o.branch) || INTEGRATION_BRANCH.test(o.branch)) || o.branch.includes("..")) throw new Error("not one of the pipeline's own branches");
+  covers(g, o.repo, undefined, isCarBranch(o.branch) ? { closeOwn: true } : {});
+  if (!(/^autocraft\/[A-Za-z0-9._/-]+$/.test(o.branch) || isCarBranch(o.branch)) || o.branch.includes("..")) throw new Error("not one of the pipeline's own branches");
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9._-]+$/.test(o.remote)) throw new Error("the branch's repository is not owner/name");
   exec = await laneExec(w, g, exec);
   const gone: ExecResult = { code: 0, stdout: "gone", stderr: "" };
@@ -1566,6 +1699,26 @@ export async function ghRerunMainFailed(w: Writer, g: GuardedRepo, exec: Exec, o
     ["run", "rerun", String(o.runId), ...(o.all ? [] : ["--failed"]), "--repo", `${slugOf(o.repo)}`], undefined, run);
 }
 
+/** ghRerunMainFailed of several runs of one commit, whose audit rows begin together. Ends at the first that fails, and gives its result. */
+export async function ghRerunRuns(w: Writer, g: GuardedRepo, exec: Exec, o: { repo: string; head: string; runIds: readonly number[]; all?: boolean }): Promise<ExecResult> {
+  covers(g, o.repo);
+  exec = await laneExec(w, g, exec);
+  const identity = await idOf(w, g), target = `${o.repo}:${o.head.slice(0, 8)}`;
+  const runs: { details: Details; args: string[]; once: { key: string; also: string[] } }[] = [];
+  for (const runId of o.runIds) {
+    const once = await rerunOf(identity, exec, o.repo, runId, o.head);
+    if ("off" in once) return once.off;
+    runs.push({ once, details: { run: runId, ...(o.all && { all: true }) }, args: ["run", "rerun", String(runId), ...(o.all ? [] : ["--failed"]), "--repo", slugOf(o.repo)] });
+  }
+  await beginInGroup(w, runs.map(({ details, once }) => ({ action: "ci-rerun", target, details: { ...details, identity, writeKey: once.key } })));
+  let last: ExecResult = { code: 0, stdout: "", stderr: "" };
+  for (const { details, args, once } of runs) {
+    last = await viaGh(w, identity, exec, "ci-rerun", target, details, args, undefined, once);
+    if (last.code !== 0 || last.signal) break;
+  }
+  return last;
+}
+
 /** Workflow run states GitHub gives a run that has not ended. */
 const RUN_OPEN = new Set(["queued", "in_progress", "waiting", "requested", "pending"]);
 
@@ -1575,18 +1728,24 @@ const COMPLETED: ExecResult = { code: 0, stdout: "completed", stderr: "" };
 /** What a cancel of a run GitHub has not queued yet gives: nothing can be cancelled yet. */
 const NOT_QUEUED: ExecResult = { code: 0, stdout: "not queued", stderr: "" };
 
+const cancelKey = (runId: number): string => onceKey("cancel", runId);
+const forceCancelKey = (runId: number): string => onceKey("force-cancel", runId);
+/** The audit target of the cancels at a car's tip. */
+const tipTarget = (repo: string, head: string): string => `${repo}:${head.slice(0, 8)}`;
+
 /**
  * Cancels one workflow run, made once per job (`ci-cancel`, keyed by the run). A run that ended between the read and the cancel
  * counts as done, recorded with `completed: true` and no error; `completed` says so. GitHub answers that race with HTTP 409 in one of
  * two wordings: "Cannot cancel a workflow run that is completed" or "Cannot cancel a workflow run that is not in progress". A run GitHub
  * has not queued yet ("Cannot cancel a workflow run that has not been queued yet") is also not a failure, recorded with `notQueued: true`,
  * no error, and no `writeKey` so a resumed run of the same job tries cancelling it again rather than replaying `notQueued`; `notQueued`
- * says so. Every other failure is recorded as failed.
+ * says so. Every other failure is recorded as failed. `force`: GitHub's force-cancel (`ci-force-cancel`), which also ends the jobs a cancel
+ * leaves going, those with `if: always()`; its 409 answers are taken the same way.
  */
-async function cancelRun(w: Writer, identity: string, exec: Exec, o: { repo: string; target: string; runId: number; head: string }, details: Details): Promise<{ r: ExecResult; completed: boolean; notQueued: boolean }> {
-  const r = await recorded(w, identity, "ci-cancel", o.target, { ...details, run: o.runId, head: o.head },
+async function cancelRun(w: Writer, identity: string, exec: Exec, o: { repo: string; target: string; runId: number; head: string; force?: true }, details: Details): Promise<{ r: ExecResult; completed: boolean; notQueued: boolean }> {
+  const r = await recorded(w, identity, o.force ? "ci-force-cancel" : "ci-cancel", o.target, { ...details, run: o.runId, head: o.head },
     async () => {
-      const x = await exec("gh", ["api", "-X", "POST", `repos/${slugOf(o.repo)}/actions/runs/${o.runId}/cancel`], identity === "legacy" ? { inherit: true } : undefined);
+      const x = await exec("gh", ["api", "-X", "POST", `repos/${slugOf(o.repo)}/actions/runs/${o.runId}/${o.force ? "force-cancel" : "cancel"}`], identity === "legacy" ? { inherit: true } : undefined);
       if (x.code !== 0 && httpStatus(x) === 409) {
         const msg = `${x.stderr} ${x.stdout}`;
         if (/completed|not in progress/i.test(msg)) return COMPLETED;
@@ -1596,7 +1755,7 @@ async function cancelRun(w: Writer, identity: string, exec: Exec, o: { repo: str
     },
     (x) => (x === COMPLETED ? { completed: true } : x === NOT_QUEUED ? { notQueued: true, writeKey: undefined } : {}),
     (x) => (x.code === 0 ? null : oneLine(x.stderr || x.stdout) || `exit code ${x.code}`),
-    { key: onceKey("cancel", o.runId), replay: (d) => (d.completed === true ? COMPLETED : ghReplay(d)) });
+    { key: o.force ? forceCancelKey(o.runId) : cancelKey(o.runId), replay: (d) => (d.completed === true ? COMPLETED : ghReplay(d)) });
   return { r, completed: r === COMPLETED, notQueued: r === NOT_QUEUED };
 }
 
@@ -1604,32 +1763,119 @@ async function cancelRun(w: Writer, identity: string, exec: Exec, o: { repo: str
  * Cancels the workflow runs still open at the tip of one of AutoCraft's own batches that ended (a superseded or closed car): its CI no
  * longer decides anything. Part of the close-own cleanup, so a close-own grant makes it too. A run waiting for a maintainer's approval
  * uses no runner and is left alone. A run that completed before its cancel or has not been queued yet is not a failure and is not in
- * `cancelled` (the retry loop in `src/merge/train/failure.ts` retries unqueued runs on a later pass; one-shot cleanups leave them alone).
+ * `cancelled` (the retry loop in `src/merge/train/failure.ts` retries unqueued runs on a later pass; the runs an ended car still has open
+ * are ended by the next passes, `src/merge/train/ci.ts` endRuns).
  */
 export async function ghCancelOwnRuns(w: Writer, g: Grant, exec: Exec, b: { id: number; repo: string; commit_sha: string }, details: Details = {}): Promise<{ cancelled: number[] } | { off: ExecResult }> {
   covers(g, b.repo, undefined, { closeOwn: true });
   // Only the tip of one of our own cars, as its batch row has it now: never the runs of another commit.
   const car = await getBatch(w.db, b.id);
   if (!car || car.repo !== b.repo || car.commit_sha !== b.commit_sha) throw new Error(`batch ${b.id} of ${b.repo} is not at ${b.commit_sha.slice(0, 8)}`);
-  const o = { repo: car.repo, head: car.commit_sha };
+  const open = await openRunsAt(w, g, exec, { repo: car.repo, head: car.commit_sha });
+  return "off" in open ? open : await ghCancelRuns(w, g, exec, { repo: car.repo, head: car.commit_sha }, open.runs, details);
+}
+
+/** The workflow runs still open at commit `head` (a car's tip). A read. */
+export async function openRunsAt(w: Writer, g: Grant, exec: Exec, o: { repo: string; head: string }): Promise<{ runs: number[] } | { off: ExecResult }> {
+  covers(g, o.repo, undefined, { closeOwn: true });
   if (!/^[0-9a-f]{40}$/.test(o.head)) throw new Error("not a commit id");
   exec = await laneExec(w, g, exec);
-  const identity = await idOf(w, g);
-  const r = await exec("gh", ["api", `repos/${slugOf(o.repo)}/actions/runs?head_sha=${o.head}&per_page=100`], identity === "legacy" ? { inherit: true } : undefined);
+  const r = await exec("gh", ["api", `repos/${slugOf(o.repo)}/actions/runs?head_sha=${o.head}&per_page=100`], await idOf(w, g) === "legacy" ? { inherit: true } : undefined);
   if (r.code !== 0) return { off: r };
   type Reply = { workflow_runs?: { id: number; head_sha?: string; status?: string | null }[] };
   let reply: Reply;
   try { reply = JSON.parse(r.stdout) as Reply; } catch { return { off: { code: 1, stdout: "", stderr: "GitHub's list of workflow runs did not parse" } }; }
-  const open = (reply.workflow_runs ?? []).filter((x) => x.head_sha === o.head && RUN_OPEN.has(x.status ?? ""));
+  return { runs: (reply.workflow_runs ?? []).filter((x) => x.head_sha === o.head && RUN_OPEN.has(x.status ?? "")).map((x) => x.id) };
+}
+
+/** Cancels `runs` at commit `head`, which the caller read there (openRunsAt) and knows as the tip of one of AutoCraft's own ended cars (ghCancelOwnRuns). */
+export async function ghCancelRuns(w: Writer, g: Grant, exec: Exec, o: { repo: string; head: string }, runs: readonly number[], details: Details = {}): Promise<{ cancelled: number[] } | { off: ExecResult }> {
+  covers(g, o.repo, undefined, { closeOwn: true });
+  exec = await laneExec(w, g, exec);
+  const identity = await idOf(w, g);
+  await beginInGroup(w, await Promise.all(runs.map((run) => plannedWrite.cancel(w, g, o, run, details))));
   const cancelled: number[] = [];
-  for (const run of open) {
-    const c = await cancelRun(w, identity, exec, { repo: o.repo, target: `${o.repo}:${o.head.slice(0, 8)}`, runId: run.id, head: o.head }, details);
+  for (const run of runs) {
+    const c = await cancelRun(w, identity, exec, { repo: o.repo, target: tipTarget(o.repo, o.head), runId: run, head: o.head }, details);
     if (c.completed || c.notQueued) continue;
     if (c.r.code !== 0) return { off: c.r };
-    cancelled.push(run.id);
+    cancelled.push(run);
   }
   return { cancelled };
 }
+
+/** Cancels and force-cancels sent for one run, the refused and unqueued ones included, after which it is left to end on its own. */
+const RUN_END_TRIES = 20;
+
+/**
+ * What a run still open at the tip of an ended car needs next: `cancel` (none reached GitHub, or GitHub refused it for the moment: a rate
+ * limit, a server error), `force` (one did, or was refused for good, and the run is still open), `wait`
+ * (the last one was sent after `since`), or `over`: nothing more is sent, as its force-cancel was accepted or refused for good, or its
+ * tries are used.
+ */
+export type RunEnding = "cancel" | "force" | "wait" | "over";
+
+/** The RunEnding of open run `run` at an ended car's tip, from the cancels any job sent there (`sent`, FirstReads `withRuns`). */
+export function runEnding(run: number, sent: readonly RunCancel[], since: number): RunEnding {
+  const tries = sent.filter((r) => r.details.run === run);
+  const forGood = (r: RunCancel): boolean => refusedForGood({ code: 1, stdout: "", stderr: String(r.details.error ?? "") });
+  const reached = tries.filter((r) => r.details.notQueued !== true && r.details.sent !== false
+    && (r.action === "ci-force-cancel" || r.details.state !== "failed" || forGood(r)));
+  if (tries.length >= RUN_END_TRIES || reached.some((r) => r.action === "ci-force-cancel" && (r.details.state === "done" || forGood(r)))) return "over";
+  return reached.some((r) => Date.parse(r.at) > since) ? "wait" : reached.length ? "force" : "cancel";
+}
+
+/**
+ * Force-cancels `runs` at commit `head`, those runEnding gave `force` at the tip of one of AutoCraft's own ended cars. `ended`: accepted, or
+ * completed before it; a run GitHub has not queued is left out. The first refusal or failure is recorded and returned (`off`), and the
+ * runs after it are not sent.
+ */
+export async function ghForceCancelRuns(w: Writer, g: Grant, exec: Exec, o: { repo: string; head: string }, runs: readonly number[], details: Details = {}): Promise<{ ended: number[]; off?: { run: number; r: ExecResult } }> {
+  covers(g, o.repo, undefined, { closeOwn: true });
+  exec = await laneExec(w, g, exec);
+  const identity = await idOf(w, g);
+  const ended: number[] = [];
+  for (const run of runs) {
+    const c = await cancelRun(w, identity, exec, { repo: o.repo, target: tipTarget(o.repo, o.head), runId: run, head: o.head, force: true }, details);
+    if (c.r.code !== 0) return { ended, off: { run, r: c.r } };
+    if (!c.notQueued) ended.push(run);
+  }
+  return { ended };
+}
+
+/**
+ * The writes of cars' starts and ends as beginGroup takes them, each the row its own write takes in the group (ghCancelRuns,
+ * ghEditBatchPr, pushOwnBranch, ghOpenPr, ghClosePr, ghDeleteOwnBranch), and those of a landing: its check (ghCheckRun) and its
+ * push (ghFastForward, or ghMergeLanding of the commit `merge`). A text not known yet is left out: the final row has it.
+ */
+export const plannedWrite = {
+  cancel: async (w: Writer, g: Grant, o: { repo: string; head: string }, run: number, details: Details = {}): Promise<PlannedWrite> =>
+    ({ action: "ci-cancel", target: tipTarget(o.repo, o.head), details: { ...details, run, head: o.head, identity: await idOf(w, g), writeKey: cancelKey(run) } }),
+  forceCancel: async (w: Writer, g: Grant, o: { repo: string; head: string }, run: number, details: Details = {}): Promise<PlannedWrite> =>
+    ({ action: "ci-force-cancel", target: tipTarget(o.repo, o.head), details: { ...details, run, head: o.head, identity: await idOf(w, g), writeKey: forceCancelKey(run) } }),
+  startTrainRun: async (w: Writer, g: Grant, o: { repo: string; branch: string; sha: string; workflow: string; nth: number }, details: Details = {}): Promise<PlannedWrite> => {
+    const { action, target, key } = trainRunWrite(o);
+    return { action, target, details: { ...details, workflow: o.workflow, head: o.sha, identity: await idOf(w, g), writeKey: key }, looks: true };
+  },
+  editBatchPr: async (w: Writer, g: Grant, o: { repo: string; number: number; title: string }, details: Details = {}): Promise<PlannedWrite> =>
+    ({ action: "batch-pr-edit", target: refOf(o.repo, o.number), details: { ...details, title: scrub(o.title), identity: await idOf(w, g) } }),
+  push: async (w: Writer, g: Grant, action: string, o: { repo: string; remote: string; branch: string; sha: string }, details: Details = {}): Promise<PlannedWrite> =>
+    ({ action, target: `${o.repo}:${o.branch}`, details: { ...details, branch: o.branch, remote: o.remote, commit: o.sha, identity: await idOf(w, g), writeKey: pushKey(o) } }),
+  openPr: async (w: Writer, g: Grant, action: string, o: { repo: string; target: string; base: string; head: string; once?: string }, details: Details = {}): Promise<PlannedWrite> =>
+    ({ action, target: o.target, details: { ...details, identity: await idOf(w, g), writeKey: openPrKey(o) } }),
+  closePr: async (w: Writer, g: Grant, o: { repo: string; number: number }, note: Note, text: string, details: Details = {}): Promise<PlannedWrite> =>
+    ({ action: "batch-pr-close", target: refOf(o.repo, o.number), details: { ...details, text: posted(note, text), identity: await idOf(w, g, "close"), writeKey: onceKey(posted(note, text)) } }),
+  comment: async (w: Writer, g: CommentGrant, action: string, o: { repo: string; number: number }, note: Note, text: string, details: Details = {}): Promise<PlannedWrite> =>
+    ({ action, target: refOf(o.repo, o.number), details: { ...details, text: posted(note, text), identity: await idOf(w, g), writeKey: onceKey(posted(note, text), ...answered(details)) }, looks: true }),
+  deleteBranch: async (w: Writer, g: Grant, action: string, o: { repo: string; remote: string; branch: string }, details: Details = {}): Promise<PlannedWrite> =>
+    ({ action, target: `${o.repo}:${o.branch}`, details: { ...details, branch: o.branch, remote: o.remote, identity: await idOf(w, g) } }),
+  checkRun: (g: Guarded<"merge"> | GuardedRepo, action: string, o: CheckRunWrite, details: Details = {}): PlannedWrite =>
+    ({ action, target: refOf(o.repo, o.number), details: { ...checkRunDetails(o, details), identity: identityFor(g) } }),
+  land: async (w: Writer, g: GuardedLand, o: { repo: string; branch: string; expected: string; tip: string; merge?: string }, details: Details = {}): Promise<PlannedWrite> => {
+    const p = landPush(g, o, details);
+    return { action: p.action, target: p.target, details: { ...p.details, branch: p.to.branch, remote: p.to.remote, commit: p.to.sha, identity: await idOf(w, g), writeKey: pushKey(p.to) } };
+  },
+};
 
 /**
  * Restarts CI at a PR's head commit that never reported a check (design 5.1): each first-attempt workflow run still open is
@@ -1692,6 +1938,11 @@ export type CheckRunWrite = {
 /** One annotation of a check run's output: a line of a file at the checked commit. */
 export type CheckAnnotation = { path: string; line: number; level: "failure" | "warning" | "notice"; message: string; title?: string };
 
+/** Whether the write updates a run (`checkRunId`) or creates one. */
+const updatesRun = (o: CheckRunWrite): boolean => !!o.checkRunId && /^\d+$/.test(o.checkRunId);
+const checkRunDetails = (o: CheckRunWrite, details: Details): Details =>
+  ({ ...details, head: o.head, status: o.status, ...(o.conclusion ? { conclusion: o.conclusion } : {}), text: o.summary, ...(updatesRun(o) ? { checkRun: o.checkRunId } : {}) });
+
 const checkRunIdOf = (r: ExecResult): string | null => {
   try { const id = (JSON.parse(r.stdout) as { id?: unknown }).id; return typeof id === "number" || typeof id === "string" ? String(id) : null; } catch { return null; }
 };
@@ -1704,7 +1955,7 @@ export async function ghCheckRun(w: Writer, g: Guarded<"merge"> | GuardedRepo, e
   // In progress is the one check write of a close-own grant: it takes back a success of AutoCraft's own.
   covers(g, o.repo, g.scope === "pr" ? o.number : undefined, o.status === "in_progress" ? { closeOwn: true } : {});
   if (!/^[0-9a-f]{40,64}$/.test(o.head)) throw new Error("a check run needs a full commit id");
-  const update = !!o.checkRunId && /^\d+$/.test(o.checkRunId);
+  const update = updatesRun(o);
   const body = {
     ...(update ? {} : { name: o.name, head_sha: o.head }), status: o.status, ...(o.status === "completed" ? { conclusion: o.conclusion ?? "neutral" } : {}),
     ...(o.detailsUrl ? { details_url: o.detailsUrl } : {}), external_id: refOf(o.repo, o.number),
@@ -1714,7 +1965,7 @@ export async function ghCheckRun(w: Writer, g: Guarded<"merge"> | GuardedRepo, e
   // The grant's identity for a write that is not a person's merge or close: the app, also while other writes use the box account,
   // since a ruleset requires the check from the app.
   const identity = identityFor(g);
-  const auditDetails = { ...details, head: o.head, status: o.status, ...(o.conclusion ? { conclusion: o.conclusion } : {}), text: o.summary, ...(update ? { checkRun: o.checkRunId } : {}) };
+  const auditDetails = checkRunDetails(o, details);
   const send = async (): Promise<ExecResult> => {
     let env: Record<string, string>;
     try { env = await appEnv(w, g); } catch (e) { return failedResult(e); }
@@ -1748,7 +1999,9 @@ export function pushOwnBranch(w: Writer, g: Grant | Guarded<"implement">, git: P
   const lease = g.scope === "pr" ? `--force-with-lease=refs/heads/${o.branch}:${g.head}` : "--force";
   return pushed(w, g, git, action, o.number === undefined ? `${o.repo}:${o.branch}` : refOf(o.repo, o.number), o, lease, details, { repo: o.repo, number: g.scope === "pr" ? g.number : null }).then(async (r) => {
     // Without this row the pipeline's own PR at this commit is not counted as its own (a person is asked), so a failed write only holds it.
-    if (r.code === 0) try { await addOwnCommits(w.db, [{ repo: o.repo, sha: o.sha, action }]); } catch (e) { console.error(`own commit not recorded: ${oneLine(String((e as Error).message ?? e))}`); }
+    const group = sending.getStore()?.group;
+    if (r.code === 0 && group) group.commits.push({ repo: o.repo, sha: o.sha, action });
+    else if (r.code === 0) try { await addOwnCommits(w.db, [{ repo: o.repo, sha: o.sha, action }]); } catch (e) { console.error(`own commit not recorded: ${oneLine(String((e as Error).message ?? e))}`); }
     return r;
   });
 }
@@ -1765,6 +2018,8 @@ export function pushCarryBranch(w: Writer, g: GuardedRepo, git: Pick<Git, "git">
   return pushed(w, g, git, "carry-push", refOf(o.repo, o.number), o, `--force-with-lease=refs/heads/${o.branch}:${o.expect ?? ""}`, details, { repo: o.repo, number: null });
 }
 
+const pushKey = (o: { remote: string; branch: string; sha: string }): string => onceKey(o.remote, o.branch, o.sha);
+
 async function pushed(w: Writer, g: Guarded | Grant, git: Pick<Git, "git">, action: string, target: string, o: { remote: string; branch: string; sha: string }, lease: string, details: Details, pr: { repo: string; number: number | null }): Promise<ExecResult> {
   // A contributor's fork is outside the installation: that push keeps the installation-wide token.
   git = await laneGit(w, g, git, o.remote.toLowerCase() === slugOf(g.repo).toLowerCase() ? undefined : { wide: true });
@@ -1779,7 +2034,7 @@ async function pushed(w: Writer, g: Guarded | Grant, git: Pick<Git, "git">, acti
     },
     undefined,
     (r) => (r.code === 0 ? null : oneLine(r.stderr) || `exit code ${r.code}`),
-    { key: onceKey(o.remote, o.branch, o.sha), replay: () => ({ code: 0, stdout: "", stderr: "" }) });
+    { key: pushKey(o), replay: () => ({ code: 0, stdout: "", stderr: "" }) });
   // Also for a push the job's earlier run made: that run may have stopped before recording it as done.
   // The push stands even when its bookkeeping cannot be written.
   if (r.code === 0 && own) try { await landOwnPush(w.db, own); } catch (e) { console.error(`push not recorded as done: ${oneLine(String((e as Error).message ?? e))}`); }
@@ -1787,6 +2042,14 @@ async function pushed(w: Writer, g: Guarded | Grant, git: Pick<Git, "git">, acti
 }
 
 const SHA_TEXT = /^[0-9a-f]{40,64}$/;
+
+/** The push of a landing: `tip` as a fast-forward, or the merge commit `merge` of `expected` and `tip`, onto the default branch while it is at `expected`. */
+function landPush(g: GuardedLand, o: { repo: string; branch: string; expected: string; tip: string; merge?: string }, details: Details) {
+  return {
+    action: o.merge ? "main-merge" : "main-fast-forward", target: `${o.repo}:${o.branch}`, to: { remote: slugOf(o.repo), branch: o.branch, sha: o.merge ?? o.tip },
+    lease: `--force-with-lease=refs/heads/${o.branch}:${o.expected}`, details: { ...details, expected: o.expected, ...(o.merge ? { tip: o.tip } : {}), prs: g.land.map((m) => m.number) },
+  };
+}
 
 /**
  * Moves the default branch `branch` of `repo` from `expected` to `tip` by fast-forward, from the bare cache: refused here unless
@@ -1804,8 +2067,8 @@ export async function ghFastForward(w: Writer, g: GuardedLand, git: Pick<Git, "g
   // Exit 1: not an ancestor; anything else: git could not tell (a commit missing from the cache).
   const anc = await git.git(["merge-base", "--is-ancestor", o.expected, o.tip]);
   if (anc.code !== 0) return refused(anc.code === 1 ? `${o.tip.slice(0, 8)} does not descend from ${o.expected.slice(0, 8)}: not a fast-forward` : `the ancestry of ${o.tip.slice(0, 8)} could not be read: ${oneLine(anc.stderr) || `exit code ${anc.code}`}`);
-  return pushed(w, g, git, "main-fast-forward", `${o.repo}:${o.branch}`, { remote: slugOf(o.repo), branch: o.branch, sha: o.tip },
-    `--force-with-lease=refs/heads/${o.branch}:${o.expected}`, { ...details, expected: o.expected, prs: g.land.map((m) => m.number) }, { repo: o.repo, number: null });
+  const p = landPush(g, { repo: o.repo, branch: o.branch, expected: o.expected, tip: o.tip }, details);
+  return pushed(w, g, git, p.action, p.target, p.to, p.lease, p.details, { repo: o.repo, number: null });
 }
 
 /**
@@ -1825,8 +2088,60 @@ export async function ghMergeLanding(w: Writer, g: GuardedLand, git: Pick<Git, "
   if (read.code !== 0) return refused(`the parents of ${o.merge.slice(0, 8)} could not be read: ${oneLine(read.stderr) || `exit code ${read.code}`}`);
   const parents = read.stdout.trim().split(/\s+/).slice(1);
   if (parents.length !== 2 || parents[0] !== o.expected || parents[1] !== o.tip) return refused(`${o.merge.slice(0, 8)} is not a merge of ${o.expected.slice(0, 8)} and ${o.tip.slice(0, 8)}`);
-  return pushed(w, g, git, "main-merge", `${o.repo}:${o.branch}`, { remote: slugOf(o.repo), branch: o.branch, sha: o.merge },
-    `--force-with-lease=refs/heads/${o.branch}:${o.expected}`, { ...details, expected: o.expected, tip: o.tip, prs: g.land.map((m) => m.number) }, { repo: o.repo, number: null });
+  const p = landPush(g, o, details);
+  return pushed(w, g, git, p.action, p.target, p.to, p.lease, p.details, { repo: o.repo, number: null });
+}
+
+/** Pushes a car's commit to the branch named after it. GitHub refuses the push when the branch exists at another commit; at this one it changes nothing. */
+export function pushTrainBranch(w: Writer, g: GuardedRepo, git: Pick<Git, "git">, o: { repo: string; branch: string; sha: string }, details: Details = {}): Promise<ExecResult> {
+  opensOwnPr(g, o.repo);
+  if (!TRAIN_BRANCH.test(o.branch) || !o.branch.endsWith(`/${o.sha}`)) throw new Error("not the branch of this car");
+  return pushed(w, g, git, "train-push", `${o.repo}:${o.branch}`, { ...o, remote: slugOf(o.repo) }, `--force-with-lease=refs/heads/${o.branch}:`, details, { repo: o.repo, number: null });
+}
+
+/**
+ * Merges a car's PR with a merge commit through GitHub, which refuses when the PR is not at `sha` or its own rules are not met. Only a
+ * land grant makes it, and the audit row names the PRs it lands.
+ */
+export async function ghMergeTrain(w: Writer, g: GuardedLand, exec: Exec, o: { repo: string; number: number; sha: string }, details: Details = {}): Promise<ExecResult> {
+  covers(g, o.repo);
+  if (!("land" in g) || g.need !== "merge") throw new Error("a merge onto the default branch needs a land grant");
+  if (!SHA_TEXT.test(o.sha)) throw new Error("not a commit id");
+  exec = await laneExec(w, g, exec);
+  return viaGh(w, idOf(w, g), exec, "train-merge", refOf(o.repo, o.number), { ...details, head: o.sha, prs: g.land.map((m) => m.number) },
+    ["api", "-X", "PUT", `repos/${slugOf(o.repo)}/pulls/${o.number}/merge`, "-f", "merge_method=merge", "-f", `sha=${o.sha}`]);
+}
+
+const WORKFLOW_FILE = /^\.github\/workflows\/([A-Za-z0-9_][A-Za-z0-9._-]*\.ya?ml)$/;
+/** A run shows in GitHub's list some seconds after it was asked for. */
+const RUN_SHOWS_MS = 2 * 60_000;
+const trainRunWrite = (o: { repo: string; branch: string; workflow: string; nth: number }) => ({ action: "train-run", target: `${o.repo}:${o.branch}`, key: onceKey("train-run", o.workflow, o.nth) });
+
+/**
+ * Starts a workflow on a car's own branch, where the caller found no run of it: made once per `nth`. Only on a branch named after its
+ * commit, so never on the default branch or anybody else's.
+ */
+export async function ghStartTrainRun(w: Writer, g: GuardedRepo, exec: Exec, o: { repo: string; branch: string; sha: string; workflow: string; nth: number }, details: Details = {}): Promise<ExecResult> {
+  opensOwnPr(g, o.repo);
+  if (!TRAIN_BRANCH.test(o.branch) || !o.branch.endsWith(`/${o.sha}`)) throw new Error("not the branch of this car");
+  const file = WORKFLOW_FILE.exec(o.workflow)?.[1];
+  if (!file) throw new Error("not a workflow file");
+  exec = await laneExec(w, g, exec);
+  const { action, target, key } = trainRunWrite(o);
+  return viaGh(w, idOf(w, g), exec, action, target, { ...details, workflow: o.workflow, head: o.sha }, ["api", "-X", "POST", `repos/${slugOf(o.repo)}/actions/workflows/${file}/dispatches`, "-f", `ref=${o.branch}`], undefined, {
+    key, lasting: true,
+    find: async (since) => {
+      if ((w.now ?? Date.now)() - Date.parse(since) < RUN_SHOWS_MS) throw new Error("its run may not show yet");
+      return null;
+    },
+  });
+}
+
+/** Opens or closes a car's own PR: closing and opening it again starts the workflows that never started. */
+export async function ghTrainPrState(w: Writer, g: GuardedRepo, exec: Exec, o: { repo: string; number: number; state: "open" | "closed" }, details: Details = {}): Promise<ExecResult> {
+  opensOwnPr(g, o.repo);
+  exec = await laneExec(w, g, exec);
+  return viaGh(w, idOf(w, g), exec, "train-pr-state", refOf(o.repo, o.number), { ...details, state: o.state }, ["api", "-X", "PATCH", `repos/${slugOf(o.repo)}/pulls/${o.number}`, "-f", `state=${o.state}`]);
 }
 
 /** The HTTP status in gh's error text, or null. */

@@ -71,7 +71,7 @@ test("with the merge train switched off nothing lands and the cars stay; switche
   const car = await oldCar(w);
   const { deps, closed } = fakes();
   assert.equal(await setRepoSwitch(w.db, "app", "train", false, "ola"), true);
-  assert.deepEqual(await runQueue(w.db, "app", JOB, { train: deps, log: () => {} }), { events: [], batches: [] });
+  assert.deepEqual(await runQueue(w.db, "app", JOB, { train: deps, log: () => {} }), { events: [], batches: [], off: true });
   assert.equal((await getBatch(w.db, car))?.state, "open");
   const live = async () => ({ state: "OPEN" as const, head: "sha1", draft: false, mergeable: "MERGEABLE" });
   const g = await guardLand(w.db, "app", [{ number: 1, head: "sha1" }], live);

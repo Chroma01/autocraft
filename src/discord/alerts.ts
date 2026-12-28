@@ -280,7 +280,7 @@ export class Alerts {
         this.#permRead.set(k, now);
         if (p === null) { this.#kept.add(k); log(`discord: permission of ${login} on ${repo} could not be read`); continue; }
         this.#kept.delete(k);
-        const checkedAt = new Date(now).toISOString();
+        const checkedAt = new Date((this.#d.now ?? Date.now)()).toISOString();
         saved.push({ login, repo, permission: p, checkedAt });
         perms.set(k, { source: { level: levelOfGithub(p), checkedAt }, lowered: row.lowered });
       }

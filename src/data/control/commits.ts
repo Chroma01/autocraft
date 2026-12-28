@@ -3,6 +3,12 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 
+/** The statement of addOwnCommits for a few rows. */
+export const ownCommitRows = (db: Db, rows: readonly { repo: string; sha: string; action: string }[]) => {
+  const at = new Date().toISOString();
+  return queryDb(db).k.insertInto("main.own_commits").values(rows.map((r) => ({ ...r, at }))).onConflict((oc) => oc.doNothing());
+};
+
 /** Batched insert on conflict do nothing, called after a successful push. */
 export async function addOwnCommits(db: Db, rows: { repo: string; sha: string; action: string; at?: string }[]): Promise<void> {
   if (!rows.length) return;

@@ -115,6 +115,10 @@ export function parsePlan(v: unknown): TaskStep[] {
       if (typeof o.cpuFromRequest !== "boolean") throw new BuildError(400, `${where}.cpuFromRequest must be a boolean`);
       if (o.cpuFromRequest) step.cpuFromRequest = true;
     }
+    if (o.cpuBurst !== undefined) {
+      if (typeof o.cpuBurst !== "boolean") throw new BuildError(400, `${where}.cpuBurst must be a boolean`);
+      if (o.cpuBurst) step.cpuBurst = true;
+    }
     if (o.parallel !== undefined) {
       if (typeof o.parallel !== "string" || !PARALLEL_RE.test(o.parallel)) throw new BuildError(400, `${where}.parallel must be a short key (a-z, 0-9, -)`);
       step.parallel = o.parallel;

@@ -46,7 +46,7 @@ export async function report(state: SimState, o: { maxStepMs: number }): Promise
   const repos = [...new Set(keys.map((k) => k.repo))];
   const rows = repos.length ? await q.all(q.k.selectFrom("main.item_state").selectAll().where("repo", "in", repos)) : [];
   const byId = new Map(rows.map((r) => [itemId({ repo: r.repo, number: r.number }) as ItemId, r]));
-  const live = repos.length ? await q.all(q.k.selectFrom("main.tasks").select(["repo", "number", "pushes", "state", "id", "requested_by"]).where("repo", "in", repos).where("state", "in", ["queued", "running"])) : [];
+  const live = repos.length ? await q.all(q.k.selectFrom("main.tasks").select(["repo", "number", "kind", "pushes", "state", "id", "requested_by"]).where("repo", "in", repos).where("state", "in", ["queued", "running"])) : [];
   const runs = live.length ? await q.all(q.k.selectFrom("main.task_runs").select(["task_id"]).where("ended_at", "is", null).where("task_id", "in", live.map((t) => t.id))) : [];
   const running = new Set(runs.map((r) => r.task_id));
   // A proposal is an offer beside the workflow: I4 and I5 count only the questions that hold the item.
@@ -62,7 +62,9 @@ export async function report(state: SimState, o: { maxStepMs: number }): Promise
   const pushingBy = count(live, (t) => t.pushes === 1);
   // A pushing task a person asked for runs beside the item's open question: the item works or waits with it (I4).
   const askedBy = count(live, (t) => t.pushes === 1 && t.requested_by !== null && t.requested_by !== AUTO_RULE);
-  const claimedBy = count(live, (t) => running.has(t.id));
+  // A claimed chat runs beside the merge of a PR in the merge queue, so it makes no queued item working (I2).
+  const queued = new Set(rows.filter((r) => (r.merge_head ?? r.merge_paused) !== null).map((r) => itemId({ repo: r.repo, number: r.number })));
+  const claimedBy = count(live, (t) => running.has(t.id) && !(t.kind === "do" && t.pushes === 0 && queued.has(itemId(t))));
   const openBy = count(open);
   const lastLine = new Map<ItemId, string>();
   for (const l of lines) lastLine.set(itemId(l), l.line);

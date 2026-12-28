@@ -12,17 +12,17 @@
 import { refOf, type Item } from "../classify/parse.ts";
 import { takersFirst } from "../agents/call.ts";
 import { jevAvailable, jevRateLimitedUntil, jevRateLimitLine } from "../agents/jev.ts";
-import { haikuBatches, runHaiku, runJev, type JevExtraAnswers } from "../classify/run.ts";
-import { prioritizeAnswered } from "../priority/index.ts";
+import { haikuVerdicts, itemsRun, runJev, type JevExtraAnswers, type JevRun } from "../classify/run.ts";
+import { impactGroup, impactWrites, resumedImpacts, type Due } from "../priority/index.ts";
 import type { ClassifyExtras } from "../prompts/index.ts";
-import { PRIORITY } from "../agents/steps.ts";
-import { keepJevAnswers } from "../agents/step.ts";
+import type { JevImpact } from "../agents/steps.ts";
+import { askWave } from "../agents/wave.ts";
 import { fillClassHashes } from "../itemhash.ts";
 import { byOfJob, CLI_BY, type By } from "../github/guard.ts";
 import { itemsOf, loadTriage, priorityDue, triageDue, type TriageDue, type Triaged } from "../triage/select.ts";
 import { countItems } from "../data/mirror/index.ts";
-import { keepEarlierUsage } from "../data/inference/index.ts";
-import { classifyRun, countVerdicts, markHaikuAlone, setClassifyRun } from "../data/triage/index.ts";
+import type { RowWrites } from "../data/inference/index.ts";
+import { classifyRun, markHaikuAlone, rescoreReach, setClassifyRun } from "../data/triage/index.ts";
 import { loadStartedRefs } from "../data/control/index.ts";
 import type { StepContext } from "./steps.ts";
 import type { Db } from "../db/index.ts";
@@ -31,15 +31,11 @@ export { inputHash } from "../itemhash.ts";
 
 // Jev's top probability from which its label stands without a second opinion.
 export const SURE = 0.9;
-const JEV_CHUNK = 40, HAIKU_PER_CALL = 25;
-
-
-/**
- * runJev and runHaiku write one token_usage row per agent name (`jev-<ref>`, and
- * `priority-jev-<ref>` for the question a classify request carries for that step; `haiku-NN`) with INSERT OR REPLACE. Rows from earlier passes with those
- * names are renamed first so their cost stays on record: for Haiku here, for Jev in runJev's own transaction.
- */
-const keepUsage = async (db: Db, run: string, agents: string[]): Promise<void> => void await keepEarlierUsage(db, run, agents);
+/** Items whose Jev answers are stored in one write; the time slice and a rate-limit wait are looked at between chunks. */
+const JEV_CHUNK = 100;
+const HAIKU_PER_CALL = 25;
+/** Items Haiku is asked about in one wave; the time slice and a cancel are looked at between waves. A classify-new job with the default limit makes one. */
+const WAVE_ITEMS = 500;
 
 /**
  * The job's counts: items sent to a model, and items answered, saved as its handled count. Each pass reports its own running
@@ -96,8 +92,10 @@ async function sleepUntil(untilMs: number, cancelled: () => Promise<boolean>, sh
  * Jev on `todo`, a chunk at a time. Before each chunk it reads the rate-limit wait (src/agents/jev.ts): one that ends within the
  * job's time slice (or a run without a slice) is slept through, so no chunk is sent until it ends; one that runs past the slice ends
  * the pass. Items a chunk left because Jev rate-limited it go back to the front of the queue; they never go to Haiku.
+ * `also`: the rows of the answers a chunk's requests carried for other steps, stored with its verdicts: the Haiku stage can wait long for
+ * a Task Runner, and a restart meanwhile would lose them.
  */
-export async function jevPass(ctx: StepContext, run: string, todo: Item[], hashes: Map<string, string>, t: Tally, more: () => Promise<boolean>, extras?: ReadonlyMap<string, ClassifyExtras>): Promise<JevPassResult> {
+export async function jevPass(ctx: StepContext, run: string, todo: Item[], hashes: Map<string, string>, t: Tally, more: () => Promise<boolean>, extras?: ReadonlyMap<string, ClassifyExtras>, also?: (chunk: Item[], r: JevRun) => RowWrites): Promise<JevPassResult> {
   const { db } = ctx;
   const out: JevPassResult = { done: new Set(), impact: new Map(), area: new Map() };
   const queue = [...todo];
@@ -118,14 +116,12 @@ export async function jevPass(ctx: StepContext, run: string, todo: Item[], hashe
     }
     if (!await more()) break;
     const chunk = queue.splice(0, JEV_CHUNK);
-    const r = await runJev(db, run, chunk, undefined, hashes, extras, { keepEarlier: true });
+    const r = await runJev(db, run, chunk, undefined, hashes, extras, { keepEarlier: true, ...(also && { also: (x: JevRun) => also(chunk, x) }) });
     queue.unshift(...r.limited);
     t.sent(chunk.length - r.limited.length);
     for (const ref of r.saved) out.done.add(ref);
     for (const [ref, a] of r.impact) out.impact.set(ref, a);
     for (const [ref, a] of r.area) out.area.set(ref, a);
-    // Kept now: the job's Haiku pass can wait long for a Task Runner, and a restart meanwhile would lose them.
-    await keepJevAnswers(db, PRIORITY, chunk, r.impact, undefined);
     t.answered("jev", out.done.size);
     await ctx.progress(`Jev: ${todo.length - queue.length} of ${todo.length} items`);
     if (r.statuses.size) ctx.log(`Jev responses that were not OK in this chunk: ${[...r.statuses].map(([status, n]) => `${n} with status ${status}`).join(", ")}`);
@@ -180,36 +176,6 @@ async function haikuItems(db: Db, run: string, limit: number, plans: ClassifyPla
   return await itemsOf(db, todo.map((p) => p.facts));
 }
 
-async function haikuPass(ctx: StepContext, run: string, todo: Item[], t: Tally, name: string, more: () => Promise<boolean>): Promise<number> {
-  const { db } = ctx;
-  const t0 = new Date().toISOString();
-  const answered = () => countVerdicts(db, { run, classifier: "haiku", since: t0 });
-  let n = 0;
-  // A chunk holds four batches of calls.
-  for (let i = 0, size = 0; i < todo.length && !await ctx.cancelled() && await more(); i += size) {
-    size = HAIKU_PER_CALL * 4;
-    const chunk = todo.slice(i, i + size);
-    await keepUsage(db, run, Array.from({ length: (await haikuBatches(db, chunk, HAIKU_PER_CALL)).length }, (_, n) => `haiku-${String(n).padStart(2, "0")}`));
-    // The first call of the pass runs alone and writes the prompt cache; the rest read it. Items no Task Runner may take are not sent.
-    t.sent(await runHaiku(db, run, chunk, HAIKU_PER_CALL, undefined, { cold: i === 0 }));
-    t.answered(name, n = await answered());
-    await ctx.progress(`Haiku: ${Math.min(i + size, todo.length)} of ${todo.length} items`);
-  }
-  return n;
-}
-
-/**
- * Haiku classifies the items alone. Its verdict carries the item's input hash, which keeps the item from being due for Jev
- * until it changes, and replaces a Jev verdict of the item's earlier text. Returns the number of items Haiku answered.
- */
-async function haikuOnlyPass(ctx: StepContext, run: string, items: Item[], hashes: Map<string, string>, t: Tally, more: () => Promise<boolean>): Promise<number> {
-  const { db } = ctx;
-  const t0 = new Date().toISOString();
-  await haikuPass(ctx, run, items, t, "haiku-alone", more);
-  // A Jev row of the item's earlier text goes; one without a hash (older rows) is kept, it is current until the item changes.
-  return (await markHaikuAlone(db, run, t0, new Map(items.map((x) => [refOf(x), hashes.get(refOf(x))!])))).length;
-}
-
 /**
  * Open items due for Jev in `run`, with each due item's input hash. "all" takes only items without a verdict.
  * The hashes are stored on the item row (src/itemhash.ts), so no body is read for items that are up to date.
@@ -222,6 +188,43 @@ export async function jevItems(db: Db, _run: string, mode: "new" | "all", plans:
     hashes.set(refOf(x), classHash!);
   }
   return { open, due, hashes };
+}
+
+/**
+ * Haiku's part of a job, in one wave per WAVE_ITEMS items (src/agents/wave.ts): the second opinion on the items Jev is unsure of (`unsure`), the verdict on those Haiku
+ * classifies alone while Jev is unavailable (`alone`), and the impact of the items of `impact` whose answer in `jev` is unsure. No verdict is asked for
+ * once the time slice is used. What the wave leaves stays due for the next job. Returns the items of each list Haiku classified.
+ */
+async function haikuStage(ctx: StepContext, run: string, a: { alone: Item[]; unsure: Item[]; impact: Due[]; jev: ReadonlyMap<string, JevImpact>; hashes: ReadonlyMap<string, string>; rated: Set<string> }, t: Tally, more: () => Promise<boolean>): Promise<{ haiku: number; haikuAlone: number }> {
+  const { db } = ctx, t0 = new Date().toISOString();
+  const asked = [...a.alone, ...a.unsure], answered = new Set<string>();
+  let impacts = 0;
+  for (let i = 0; i < Math.max(asked.length, a.impact.length); i += WAVE_ITEMS) {
+    const on = !await ctx.cancelled() && (i >= asked.length || await more());
+    if (i && !on) break;
+    const verdicts = await haikuVerdicts(db, run, on ? asked.slice(i, i + WAVE_ITEMS) : [], HAIKU_PER_CALL);
+    const impact = await impactGroup(db, a.impact.slice(i, i + WAVE_ITEMS), a.jev, a.rated);
+    if (!verdicts.group.inputs.length && !impact.group.inputs.length) continue;
+    await ctx.progress(`Haiku: asking about items ${i + 1} to ${Math.min(i + WAVE_ITEMS, asked.length)} of ${asked.length}`);
+    const [v, p] = await askWave(db, [verdicts.group, impact.group], { cancelled: ctx.cancelled, log: ctx.log });
+    t.sent(itemsRun(verdicts.group, v!));
+    impact.close(p!);
+    impacts += impact.out.haiku.size;
+    for (const ref of verdicts.answered) answered.add(ref);
+  }
+  // An alone verdict carries the item's input hash, which keeps the item from being due for Jev until it changes, and replaces a Jev verdict of the
+  // item's earlier text. A Jev row without a hash (older rows) is kept: it is current until the item changes.
+  const alone = a.alone.filter((x) => answered.has(refOf(x)));
+  const haikuAlone = alone.length ? (await markHaikuAlone(db, run, t0, new Map(alone.map((x) => [refOf(x), a.hashes.get(refOf(x))!])))).length : 0;
+  const haiku = answered.size - alone.length;
+  t.answered("haiku-alone", haikuAlone);
+  t.answered("haiku", haiku);
+  if (a.rated.size) {
+    ctx.log(`Priority from the classify requests: ${a.rated.size} items saved (${impacts} by Haiku where Jev was unsure)`);
+    // New rows get their reach now, as a prioritize pass gives its own.
+    await rescoreReach(db);
+  }
+  return { haiku, haikuAlone };
 }
 
 type PassResult = { jev: number; due: number; haiku: number; haikuDue: number; haikuAlone: number; aloneDue: number; left: number; asked: number; limitedUntil?: number };
@@ -237,22 +240,20 @@ async function pass(ctx: StepContext, run: string, mode: "new" | "all"): Promise
   ctx.log(`run ${run}: ${open} open items, ${due.length} due for Jev, taking ${todo.length}`);
   const t = tally(ctx), more = sliceGuard(ctx);
   const ask = classifyExtras(plans, todo);
-  const jevRes = await jevPass(ctx, run, todo, hashes, t, more, ask.extras), jevDone = jevRes.done;
+  const rated = new Set<string>(), hashed = (xs: Item[]): Due[] => xs.filter((x) => ask.priority.has(refOf(x))).map((x) => ({ ...x, hash: ask.priority.get(refOf(x))! }));
+  const jevRes = await jevPass(ctx, run, todo, hashes, t, more, ask.extras, (chunk, r) => impactWrites(ctx.db, hashed(chunk), r.impact, rated)), jevDone = jevRes.done;
   // Items Jev did not answer because it is unavailable go to Haiku, which settles them. Items Jev rate-limited do not: Jev is up.
   const alone = await ctx.cancelled() || await jevAvailable(ctx.db) ? [] : todo.filter((x) => !jevDone.has(refOf(x)));
-  const haikuAlone = alone.length ? await haikuOnlyPass(ctx, run, alone, hashes, t, more) : 0;
-  if (alone.length) ctx.log(`Jev unavailable: Haiku classified ${haikuAlone} of ${alone.length} items`);
   const aloneRefs = new Set(alone.map(refOf));
   const unsure = await ctx.cancelled() ? [] : (await haikuItems(ctx.db, run, limit, plans, jevDone)).filter((x) => !aloneRefs.has(refOf(x)));
-  ctx.log(`Haiku: ${unsure.length} items where Jev is unsure of the type (under ${SURE * 100} %) or of a flag`);
-  const haiku = await haikuPass(ctx, run, unsure, t, "haiku", more);
+  ctx.log(`Haiku: ${alone.length ? `${alone.length} items alone while Jev is unavailable, ` : ""}${unsure.length} items where Jev is unsure of the type (under ${SURE * 100} %) or of a flag`);
+  // Past the slice (with items left) the impact answers Jev is unsure of stay kept for the prioritize step.
+  const late = due.length - jevDone.size - alone.length > 0 && await ctx.timeUp();
+  // Calls an earlier run of the job paid for are taken in whatever the time.
+  const earlier = ctx.job.resumes > 0 ? await resumedImpacts(ctx.db, ctx.job.id, new Map(plans.items.filter((p) => !jevRes.impact.has(`${p.facts.repo}#${p.facts.number}`)).map((p) => [`${p.facts.repo}#${p.facts.number}`, p.facts]))) : { items: [], impact: new Map<string, JevImpact>() };
+  const { haiku, haikuAlone } = await haikuStage(ctx, run, { alone, unsure, impact: [...earlier.items, ...(late ? [] : hashed(todo))], jev: new Map([...jevRes.impact, ...earlier.impact]), hashes, rated }, t, more);
+  if (alone.length) ctx.log(`Jev unavailable: Haiku classified ${haikuAlone} of ${alone.length} items`);
   const jev = jevDone.size, left = due.length - jev - haikuAlone;
-  // Past the slice (with items left) only the answers Jev is sure of are stored from the classify requests: an unsure one would
-  // need Haiku, so it is left to the prioritize step.
-  const late = left > 0 && await ctx.timeUp();
-  const impact = late ? new Map([...jevRes.impact].filter(([, v]) => PRIORITY.sure(v))) : jevRes.impact;
-  const prio = await ctx.cancelled() || !impact.size ? null : await prioritizeAnswered(ctx.db, todo.filter((x) => impact.has(refOf(x))).map((x) => ({ ...x, hash: ask.priority.get(refOf(x))! })), impact, { cancelled: ctx.cancelled, log: ctx.log });
-  if (prio) ctx.log(`Priority from the classify requests: ${prio.saved} of ${prio.due} items saved (${prio.haiku} by Haiku where Jev was unsure)`);
   return { jev, due: due.length, haiku, haikuDue: unsure.length, haikuAlone, aloneDue: alone.length, left, asked: t.asked(), ...(jevRes.limitedUntil !== undefined && { limitedUntil: jevRes.limitedUntil }) };
 }
 

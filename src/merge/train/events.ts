@@ -1,7 +1,7 @@
 // What the merge train tells the item core. The reducer applies each event to its item (`merge-event`); nothing else in the train
 // writes item state. The batch-era events `held`, `behind-car` and `failed-alone` are gone: there is no direct merge to hold, a
 // stacked car does not wait behind the one below, and a culprit is `ejected`.
-import type { FailingTest, ItemKey } from "../../item/contract.ts";
+import type { FailingTest, ItemKey, LandedVersion } from "../../item/contract.ts";
 import type { EjectSource, QueueWait } from "./types.ts";
 
 /** The runner job a merge pass runs in: its id and resume count (jobs.resumes) at the pass. */
@@ -33,8 +33,13 @@ export type MergeEvent =
   | { kind: "refused"; item: ItemKey; head: string; reason: string; canClear: boolean; retryAt?: string; main?: string; batch?: number; repin?: true }
   | { kind: "merge-started"; item: ItemKey; head: string; call: MergeCall }
   | { kind: "joined-car"; item: ItemKey; head: string; car: number; place: CarPlace & { in: "car" } }
-  /** Left car `car` without landing: the car was superseded, invalidated or split, or the PR left the queue. Back to the queue. */
-  | { kind: "left-car"; item: ItemKey; car: number; reason: string }
+  /**
+   * Left car `car` without being merged: the car was superseded, invalidated or split, or the PR left the queue. Back to the queue.
+   * `landed`: the car landed with the PR at `head`, on the default branch since its commit `sha`, and the PR has newer commits, which
+   * did not land: it stays open. `base`: the default branch's commit the landing's cars were built on; `ride`: how that version rode
+   * (ItemRow.mergeRiding), as the pass read it; or, from a train that keeps no rides, who approved that version and the PR's head now.
+   */
+  | { kind: "left-car"; item: ItemKey; car: number; reason: string; landed?: LandedVersion }
   /** Named as a culprit of car `car`'s failure and taken out: the PR goes to its CI fix with its approval kept. */
   | { kind: "ejected"; item: ItemKey; head: string; car: number; source: EjectSource; reason: string; failing: FailingTest[] }
   /**
@@ -60,5 +65,6 @@ export type MergeEvent =
 export type CarChange = "formed" | "ci-started" | "landed" | "dissolved";
 
 /** One pass: what happened to each item, and each car that moved; `left` when the job's time ran out before it told every place. */
-/** `wakeAt`: when the close rule's wait the pass told ends (the quiet time, the hold limit, the pace): the repo's next pass is due by then. */
-export type TrainPassResult = { events: MergeEvent[]; cars: { repo: string; car: number; change: CarChange }[]; left?: true; wakeAt?: string };
+/** `wakeAt`: when the close rule's wait the pass told ends (the quiet time, the hold limit, the pace): the repo's next pass is due by then.
+ * `idle`: what the pass left waiting ends only by a change the quiet check sees (src/merge/train/quiet.ts) or at `wakeAt`. */
+export type TrainPassResult = { events: MergeEvent[]; cars: { repo: string; car: number; change: CarChange }[]; left?: true; wakeAt?: string; idle?: true };

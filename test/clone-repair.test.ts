@@ -9,6 +9,7 @@ import { after, test } from "node:test";
 import type { KubeApi } from "../src/build/kube-api.ts";
 import { CloneIncompleteError, cloneIncompleteText, isCloneIncompleteText, missingObjects, repairClone, SourceArchiveError, type RepairFetch } from "../src/build/clone-repair.ts";
 import { withArchive } from "../src/build/workspace-launch.ts";
+import { getWorkspace } from "../src/build/workspaces.ts";
 import { insertSession } from "../src/data/task/index.ts";
 import { exec, Git } from "../src/github/git.ts";
 import { loadOwners, resetOwners } from "../src/owners.ts";
@@ -26,6 +27,8 @@ process.env.TMPDIR = temp;
 after(() => rmSync(dir, { recursive: true, force: true }));
 
 const REPO = "app";
+/** The clone holds the commit in every archive here, so the database is not read. */
+const NO_DB = null as never;
 const NOW = "2026-12-07T10:00:00.000Z";
 const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" } }).trim();
 const src = join(dir, "src");
@@ -114,7 +117,7 @@ test("an archive that fails on a lost object is repaired and sent again; one the
 
   freshClone();
   const ok = sender();
-  assert.equal(await withArchive(REPO, SHA, 1024 ** 3, ok.send, { fetch: fixtureFetch }), 2, "sent twice");
+  assert.equal(await withArchive(NO_DB, REPO, SHA, 1024 ** 3, ok.send, { fetch: fixtureFetch }), 2, "sent twice");
   const [first, second] = ok.sent;
   assert.ok(first!.failed instanceof SourceArchiveError && first!.failed.message.includes(BLOB), String(first!.failed));
   assert.equal(second!.failed, null);
@@ -123,7 +126,7 @@ test("an archive that fails on a lost object is repaired and sent again; one the
   // Another caller's repair made the clone whole before this one's: the archive is sent again, not failed.
   freshClone();
   let sends = 0;
-  const other = await withArchive(REPO, SHA, 1024 ** 3, async (src: Tar) => {
+  const other = await withArchive(NO_DB, REPO, SHA, 1024 ** 3, async (src: Tar) => {
     if (!sends++) {
       lose(BLOB);
       await repairClone(clonedGit(), REPO, SHA, { fetch: fixtureFetch });
@@ -136,7 +139,7 @@ test("an archive that fails on a lost object is repaired and sent again; one the
 
   freshClone();
   const no = sender();
-  const refused = await withArchive(REPO, SHA, 1024 ** 3, no.send, { fetch: emptyFetch }).then(() => null, (e: unknown) => e);
+  const refused = await withArchive(NO_DB, REPO, SHA, 1024 ** 3, no.send, { fetch: emptyFetch }).then(() => null, (e: unknown) => e);
   assert.ok(refused instanceof CloneIncompleteError && refused.missing.includes(BLOB), String(refused));
   assert.equal(no.sent.length, 1, "nothing is sent again");
 
@@ -174,10 +177,11 @@ test("a session's workspace for a commit the clone cannot complete is never made
 
     // The measure passes (as when the clone was damaged after it), and the seed of the made workspace fails on the clone.
     const other = await insertSession(s.db, { item: { repo: REPO, number: 8 }, form: "push", workspaceId: null, head: null, lastCallId: null, startedAt: NOW });
-    const failSeed = async (id: string) => {
-      await s.db.run(s.db.k.updateTable("workspaces").set({ state: "failed", error: `Seeding failed: ${cloneIncompleteText(REPO, SHA, [BLOB, TREE])}` }).where("id", "=", Number(id)));
+    const failSeed = async (id: number) => {
+      await s.db.run(s.db.k.updateTable("workspaces").set({ state: "failed", error: `Seeding failed: ${cloneIncompleteText(REPO, SHA, [BLOB, TREE])}` }).where("id", "=", id));
+      return { row: (await getWorkspace(s.db, id)) ?? null, seedFetch: null };
     };
-    const lost = await workspaceFor(s.db, other, seed, { ...env, sourceBytes: async () => 0 }, { requested: failSeed }).then(() => null, (e: unknown) => e);
+    const lost = await workspaceFor(s.db, other, seed, { ...env, sourceBytes: async () => 0 }, { look: failSeed }).then(() => null, (e: unknown) => e);
     assert.ok(lost instanceof CloneIncompleteError, String(lost));
     assert.equal((await s.workspaces()).length, 1, "no other workspace was made");
   } finally {

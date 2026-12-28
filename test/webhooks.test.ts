@@ -407,6 +407,24 @@ test("a push to the default branch of a repo with a merge queue makes its merge 
   assert.ok(due !== null && due >= before && due <= new Date().toISOString(), `the lane is due now: ${due}`);
 });
 
+test("a check suite that ended wakes the merge lane only when it can move a car: its own tip, or what a failed car is compared with", async () => {
+  const db = await scratch();
+  const far = "2999-01-01T00:00:00.000Z";
+  await db.run(db.k.insertInto("merge_lanes").values({ repo: "a", due_at: far }));
+  await db.prepare("INSERT INTO merge_batches (id, repo, branch, state, base_sha, commit_sha, created_at, updated_at) VALUES (1, 'a', 'car-1', 'open', 'base', 'tip', 'x', 'x')").run();
+  await db.prepare("INSERT INTO merge_batch_prs (batch_id, number, head_oid, position) VALUES (1, 5, 'member', 1)").run();
+  const wakes = async (sha: string, branch = "feature", action = "completed"): Promise<boolean> => {
+    await db.prepare("UPDATE merge_lanes SET due_at = ?").run(far);
+    await deliver(db, "check_suite", { action, repository: { full_name: "home-org/a", name: "a", default_branch: "main" }, check_suite: { head_sha: sha, head_branch: branch, pull_requests: [] } });
+    return (await loadMergeLanes(db))[0]!.dueAt !== far;
+  };
+  assert.equal(await wakes("tip", "car-1"), true, "the car's own CI");
+  assert.equal(await wakes("tip", "car-1", "requested"), false, "a suite that starts");
+  assert.deepEqual([await wakes("other"), await wakes("member"), await wakes("m", "main")], [false, false, false], "a running car waits for its own tip alone");
+  await db.prepare("UPDATE merge_batches SET first_failed_at = 'x'").run();
+  assert.deepEqual([await wakes("other"), await wakes("member"), await wakes("m", "main")], [false, true, true], "a failed car is compared with its members' heads and the default branch");
+});
+
 test("a delivery is matched to the tracked repo by its GitHub id, or its exact owner and name, never by the name alone", async () => {
   const db = await scratch();
   await putRepos(db, { name: "a", github_id: 101 });

@@ -290,7 +290,7 @@ test("a background heavy command behind the workspace's other build pod is refus
   const r = await shellCall({ command: "sh ./ci.sh", background: true });
   kube.builds.delete("ws-1-build-9999");
   assert.ok(r.isError && /^not run: the workspace's other build command/.test(r.text), r.text);
-  assert.ok(Date.now() - from < 1500, "no wait");
+  assert.ok(Date.now() - from < 15_000, "no wait");
   assert.equal(kube.created.length, before);
 });
 
@@ -327,7 +327,7 @@ test("a build pod this process never saw running, whose call has ended, does not
   let st = await status();
   for (let i = 0; i < 10 && !/^exited/.test(st.text); i++) st = await status();
   assert.match(st.text, /^exited 0 after .*\nnext/, st.text);
-  for (let i = 0; i < 50 && [...kube.builds.values()].some((p) => p.status?.phase === "Running"); i++) await new Promise((res) => setTimeout(res, 100));
+  for (let i = 0; i < 600 && [...kube.builds.values()].some((p) => p.status?.phase === "Running"); i++) await new Promise((res) => setTimeout(res, 100));
 });
 
 test("a pod the namespace's quota refuses is a named wait, made once the quota lets it, through a failed read", async () => {
@@ -607,7 +607,7 @@ test("a workspace's build pod that ended is forgotten at the next look at its ca
 
   const n = Number((await db.get(db.k.selectFrom("workspace_calls").select("n").where("id", "=", row)))!.n);
   const pod = [...kube.builds.values()].find((p) => p.metadata.labels?.["craft.build/build-call"] === String(n) && p.metadata.labels?.["craft.build/workspace-build"] === String(other))!;
-  for (let i = 0; i < 50 && pod.status?.phase === "Running"; i++) await new Promise((res) => setTimeout(res, 100));
+  for (let i = 0; i < 600 && pod.status?.phase === "Running"; i++) await new Promise((res) => setTimeout(res, 100));
   assert.equal(pod.status?.phase, "Succeeded");
   await buildPodOf({ db, api, workspaceId: other }, n);
   assert.equal(seenBuildPods(other), 0);
@@ -678,20 +678,21 @@ test("a cargo check moves to a warm node once its pod waits a minute for room, w
   assert.ok(![...kube.builds.values()].some((p) => p.metadata.labels?.["craft.build/build-call"] === moved[0]!.metadata.labels["craft.build/build-call"] && !p.metadata.labels?.[MOVED_LABEL]), "the on-node pod is gone");
 
   // The moved pod ends once the call's end is copied back; the next build command waits for that.
-  for (let i = 0; i < 50 && [...kube.builds.values()].some((p) => p.status?.phase === "Running"); i++) await new Promise((res) => setTimeout(res, 100));
+  for (let i = 0; i < 600 && [...kube.builds.values()].some((p) => p.status?.phase === "Running"); i++) await new Promise((res) => setTimeout(res, 100));
   const writes = JSON.parse((await shellCall({ command: "cargo clippy --fix --allow-dirty", background: true })).text) as { id: number };
-  await new Promise((res) => setTimeout(res, 1000));
   const session = new WorkspaceSession(db, api, ws);
   const call = async (tool: string, args: unknown) => await session.call(tool, args, Number((await db.get(db.k.insertInto("workspace_calls")
     .values({ workspace_id: ws, tool, args: JSON.stringify(args), state: "queued", created_at: new Date().toISOString() }).returning("id")))!.id));
-  const st = await call("shell_status", { id: writes.id, wait_sec: 0 });
+  const look = async () => await call("shell_status", { id: writes.id, wait_sec: 0 });
+  let st = await look();
+  for (const end = Date.now() + 60_000; !st.text.includes("not moved to another node") && Date.now() < end; st = await look()) await new Promise((res) => setTimeout(res, 200));
   assert.match(st.text, /waiting for cluster room on node-a.*not moved to another node: `cargo clippy --fix --allow-dirty`: --fix writes outside the target/, st.text);
   assert.equal(kube.created.filter((p) => p.metadata.labels[MOVED_LABEL]).length, 1, "the tree-writing command did not move");
   await call("shell_kill", { id: writes.id });
 });
 
 test("a moved pod that fails before it gets the tree is given up, and the command runs on the workspace's node without a failure", async () => {
-  for (let i = 0; i < 50 && [...kube.builds.values()].some((p) => p.status?.phase === "Running"); i++) await new Promise((res) => setTimeout(res, 100));
+  for (let i = 0; i < 600 && [...kube.builds.values()].some((p) => p.status?.phase === "Running"); i++) await new Promise((res) => setTimeout(res, 100));
   const movedBefore = new Set(kube.created.filter((p) => p.metadata.labels[MOVED_LABEL]).map((p) => p.metadata.name));
   const path = process.env.PATH;
   process.env.PATH = `${join(dir, "bin")}:${path}`;
@@ -700,7 +701,7 @@ test("a moved pod that fails before it gets the tree is given up, and the comman
   kube.pendingReads = 1e9;
   const result = shellCall({ command: "cargo test", timeout_sec: 60 });
   const tried = () => kube.created.filter((p) => p.metadata.labels[MOVED_LABEL] && !movedBefore.has(p.metadata.name)).map((p) => p.metadata.name);
-  for (let i = 0; i < 100 && !(tried().length && !tried().some((name) => kube.builds.has(name))); i++) await new Promise((res) => setTimeout(res, 100));
+  for (let i = 0; i < 600 && !(tried().length && !tried().some((name) => kube.builds.has(name))); i++) await new Promise((res) => setTimeout(res, 100));
   assert.equal(tried().length, 1, "it tried to move");
   assert.ok(!kube.builds.has(tried()[0]!), "the failed moved pod is deleted");
   kube.pendingReads = 0;

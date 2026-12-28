@@ -18,6 +18,7 @@ import { scheduleCore } from "./core-schedule.ts";
 import { applyProposals, AUTOPILOT_USER, failureDelayMs, isEnabled, KEY_ENABLED, loadPlanDue, planDue, type Detected } from "./autopilot.ts";
 import { pruneRuns } from "../agents/runs.ts";
 import { pruneJevUnsure } from "../agents/step.ts";
+import { pruneUnpushed } from "../build/clone-commit.ts";
 import { pruneTasks, reapLost } from "../build/tasks.ts";
 import { wakeWaiters } from "../data/build/index.ts";
 import { loadStaleTasks, pruneCiRuns } from "../data/build/index.ts";
@@ -697,6 +698,11 @@ export class Runner {
       } catch (e) {
         this.o.log(`prune web errors: ${(e as Error).message}`);
       }
+      try {
+        await pruneUnpushed(this.db, t);
+      } catch (e) {
+        this.o.log(`prune unpushed commits: ${(e as Error).message}`);
+      }
     }
   }
 
@@ -815,7 +821,7 @@ export class Runner {
         if (draining || (q.requested_by === AUTOPILOT_USER && !on)) continue;
         // Woken right after it parked: its earlier process has not been reaped, or its end not recorded, yet.
         if (this.host.mine(q.id)) continue;
-        const job = { task: q.step === "task", resumed: q.resumes > 0, serving: leased.has(q.id) };
+        const job = { task: q.step === "task", resumed: q.resumes > 0, serving: leased.has(q.id), ...(q.step === "merge" ? { mergeBeside: running.filter((j) => j.step === "task" || j.step === "merge").length } : {}) };
         // A running task job holds a process (pod waits and builds included unless it parks): the other-work share stays free for
         // readings, commands and the core's other short jobs.
         const verdict = admit(adm, procs(), job);

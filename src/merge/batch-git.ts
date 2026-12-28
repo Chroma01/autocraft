@@ -3,6 +3,23 @@
 import { failReason, Git, GitKilledError } from "../github/git.ts";
 
 export class BatchGit extends Git {
+  private ready: Promise<void> | null = null;
+
+  /**
+   * Git.git, on a clone that is made first where this process has none, or half of one: each process may have clones of its own, so any command can be
+   * the first on one. A pass that runs no git makes no clone, and one that finds its clone starts no process for it.
+   */
+  override async git(...a: Parameters<Git["git"]>): ReturnType<Git["git"]> {
+    this.ready ??= this.configured().then((whole) => (whole ? undefined : this.init()));
+    try {
+      await this.ready;
+    } catch (e) {
+      this.ready = null;
+      throw e;
+    }
+    return super.git(...a);
+  }
+
   /** Fetches the default branch and returns its head commit. */
   async fetchMain(org: string, repo: string, branch: string): Promise<string> {
     await this.init();
@@ -61,6 +78,14 @@ export class BatchGit extends Git {
   /** Whether commit `sha` is in the cache. */
   async hasCommit(sha: string): Promise<boolean> {
     return (await this.git(["cat-file", "-e", `${sha}^{commit}`])).code === 0;
+  }
+
+  /** The commits of `shas` that are not in the cache, read with one git process. Throws when git cannot tell. */
+  async missing(shas: readonly string[]): Promise<string[]> {
+    const all = [...new Set(shas)];
+    if (!all.length) return [];
+    const lines = (await this.must(["cat-file", "--batch-check"], { input: all.map((s) => `${s}^{commit}\n`).join("") })).split("\n");
+    return all.filter((_, i) => / missing$/.test(lines[i] ?? ""));
   }
 
   /**

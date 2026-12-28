@@ -21,6 +21,8 @@ export interface Tx {
   mode: "read" | "write";
   state: "opening" | "open" | "closed";
   lockTimeoutMs?: number;
+  /** The answer limit of its batch (WriteOptions.answerMs). */
+  answerMs?: number;
   /** The named lock the transaction takes in place of the writer lock (WriteOptions.lock). */
   lock?: string;
   /** The transaction takes no writer lock (WriteOptions.rows). */
@@ -1029,13 +1031,14 @@ export class Handle implements QueryDb {
     const key = m && textSite(compiled.sql);
     count(m, key, 1, 0);
     const onRows = o.onRows;
-    this.#engine.defer(compiled, tx, key === undefined ? o : { onRows: (rows) => { count(m, key, 0, rows.length); onRows?.(rows); } });
+    const { defer } = this.#engine;
+    await this.#controlWrite([compiled.sql], async () => defer(compiled, tx, key === undefined ? o : { onRows: (rows) => { count(m, key, 0, rows.length); onRows?.(rows); } }));
   }
 
   requireWriter(why: string, keys?: readonly string[]): void {
     const tx = this.#als.getStore();
-    // A round's write (WriteOptions.joinWrites) holds its items' row locks only: what needs more fails it, and its items take
-    // their own steps (src/item/batch.ts).
+    // A round's write (WriteOptions.joinWrites) holds its items' row locks only: what needs more fails it, and the item goes
+    // to a joint write (src/item/batch.ts).
     if (tx?.mode === "write" && tx.state === "open" && tx.joinWrites) throw new Error(`db: a write that holds only row locks reached ${why}`);
     if (tx?.mode !== "write" || tx.state !== "open" || !tx.shared || (keys && domainsCover(tx.locks!, keys))) return;
     tx.restart ??= why;
@@ -1300,7 +1303,7 @@ export class Handle implements QueryDb {
     if (locks) domainLocks(locks);
     const site = siteError();
     for (let attempt = 1; ; attempt++) {
-      const tx: Tx = { mode: "write", state: "opening", lockTimeoutMs: opts.lockTimeoutMs, lock: opts.lock, rows: opts.rows && !opts.lock, ...(locks ? { locks } : {}), ...(opts.global ? { global: true } : {}) };
+      const tx: Tx = { mode: "write", state: "opening", lockTimeoutMs: opts.lockTimeoutMs, answerMs: opts.answerMs, lock: opts.lock, rows: opts.rows && !opts.lock, ...(locks ? { locks } : {}), ...(opts.global ? { global: true } : {}) };
       try {
         const out = await whileBusy(this, () => this.#als.run(tx, () => this.#underSite(key, () => send(compiled, tx, { commit: true }))));
         this.#noteLock(tx, site, tx.lockWaitMs ?? 0, tx.holdMs ?? 0);

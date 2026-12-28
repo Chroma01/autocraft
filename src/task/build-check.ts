@@ -9,10 +9,10 @@ import { NO_ROOM, type CannotBlock, type GateInput, type GateProblem, type Infra
 import type { TreeReader } from "./protected.ts";
 import { BuildError } from "../build/envs.ts";
 import { refusalText, scopeRefusal } from "../build/choose.ts";
-import { createTask, createTaskOnce, MAX_PATCH_BYTES, sourceRefusalOf, warmKeyOf, type SourceRefusal } from "../build/tasks.ts";
+import { createTask, createTaskOnce, MAX_PATCH_BYTES, REUSE_ENDED_MS, sourceRefusalOf, warmKeyOf, type SourceRefusal } from "../build/tasks.ts";
 import { SOURCE_SUMMARY_MAX } from "../worker/tarball.ts";
 import { parsePackagesMissing, type PackagesMissing } from "../build/pods.ts";
-import { BUILD_CHECK_STEP, cancelTasks, loadScopeInputs, markTaskRead, type NewTask, loadLogTails, loadOpenTasks, loadStepTasks, loadTasks, TERMINAL, type TaskRecord } from "../data/build/index.ts";
+import { BUILD_CHECK_STEP, cancelTasks, LINT_BASE_STEP, loadScopeInputs, loadStepTasksIn, markTaskRead, type NewTask, loadLogTails, loadOpenTasks, loadStepTasks, loadTasks, TERMINAL, type TaskRecord } from "../data/build/index.ts";
 import { onTaskEnded } from "../data/build/index.ts";
 import { tasksOf } from "../data/task/index.ts";
 import { PARK_LEASED_RECHECK_MS, PARK_LOOK_MS, parkBackoffMs, parkPoint, parkWith, wakeKey } from "../runner/park.ts";
@@ -22,13 +22,17 @@ import { loadLatestMainHeads } from "../data/mirror/index.ts";
 import { InfraError } from "../effects/infra.ts";
 import { slugOf } from "../owners.ts";
 import { gh } from "./review/diff.ts";
-import { artifactText, capText, changedRsFiles, FETCH_STEP, lintPlan, lintTimeoutOf, LOCKED_REFUSAL, patchRefusedOf, readLint, STEP_TAIL_BYTES, type LintRead } from "./lint/index.ts";
+import { artifactText, baseLintPlan, capText, changedRsFiles, FETCH_STEP, lintPlan, lintTimeoutOf, LOCKED_REFUSAL, newFindings, patchRefusedOf, readBaseLint, readLint, STEP_TAIL_BYTES, type BaseLint, type LintRead } from "./lint/index.ts";
 import { buildManifestOf, buildTestPlanOf, DEFAULT_TOOLCHAIN, isNodeToolchain, isRustToolchain, repoToolchain, type ToolchainChoice } from "../build/toolchain-choice.ts";
 import {
   licenceKey, LOCK_SOURCE_EXIT, NODE_LICENCES_ARTIFACT, NODE_LICENCES_ERR_ARTIFACT, NODE_LINT_SCRIPTS, nodeLicencePlan, nodeLintCode, nodeLintLog, nodeLintPlan, nodePlan,
   SOURCE_REFUSED, type NpmLicenceTarget,
 } from "../worker/node.ts";
 import { itemId, type ItemKey } from "../item/contract.ts";
+import { exec, fixupDir } from "../github/git.ts";
+import { BatchGit } from "../merge/batch-git.ts";
+import { locksOf, lockTask, pinnedTree, readLockTask } from "../merge/train/repin.ts";
+import { manifestsAtFault } from "../train/pins.ts";
 
 /**
  * A gate build task that ran no step because the build layer refused its source for good (sourceRefusalOf): the commit the change
@@ -235,20 +239,46 @@ export async function gateTaskOnce(db: Db, t: NewTask, passed: (id: number) => P
  * A patch over the build layer's limit throws ChangeTooLarge before any task is queued: the callers turn it into a problem of the change.
  */
 async function queue(db: Db, input: GateInput, step: string, plan: BuildPlan, tree: TreeReader, toolchain: string, passed: (id: number) => Promise<boolean>, o: { base?: boolean } = {}): Promise<number> {
-  const main = (await loadLatestMainHeads(db, [input.repo])).get(input.repo)?.head_sha ?? await remoteHead(tree, input.repo);
+  const main = await environmentHead(db, input.repo, tree);
   // `base`: the pod's base as it is, without the change (what the change is compared with).
   const patch = o.base ? "" : await patchOf(tree, input);
   const bytes = Buffer.byteLength(patch);
   if (bytes > MAX_PATCH_BYTES) throw new ChangeTooLarge(tooLargeDetail(input, bytes));
-  try {
-    return await gateTaskOnce(db, {
-      step, repo: input.repo, number: input.task.item.number, headSha: podBaseOf(input), baseSha: main, requires: { os: "linux", toolchains: [toolchain] },
-      warm: { key: warmKeyOf(input.repo), role: "use" }, plan, ...(patch && { patch }),
-    }, passed);
-  } catch (e) {
-    if (e instanceof BuildError && e.status === 429) throw new InfraError("lint", `${NO_ROOM} ${e.message}`, { cause: e });
-    throw e;
-  }
+  return await gateTaskOnce(db, {
+    step, repo: input.repo, number: input.task.item.number, headSha: podBaseOf(input), baseSha: main, requires: { os: "linux", toolchains: [toolchain] },
+    warm: { key: warmKeyOf(input.repo), role: "use" }, plan, ...(patch && { patch }),
+  }, passed).catch(noRoom);
+}
+
+/** The commit whose CI gate defines a build task's environment: the default branch's latest head. */
+const environmentHead = async (db: Db, repo: string, tree: TreeReader): Promise<string> =>
+  (await loadLatestMainHeads(db, [repo])).get(repo)?.head_sha ?? await remoteHead(tree, repo);
+
+function noRoom(e: unknown): never {
+  if (e instanceof BuildError && e.status === 429) throw new InfraError("lint", `${NO_ROOM} ${e.message}`, { cause: e });
+  throw e;
+}
+
+/**
+ * The input with, for its commit, the tree a merge train car makes of it: the pins of `carPins` set, and the lockfile a build task makes for
+ * them, as for the car itself (src/train/pins.ts). Problems when cargo can make none for these manifests; any other failure is its layer's.
+ */
+export async function asInCar(db: Db, input: GateInput): Promise<GateInput | GateProblem[]> {
+  const targets = input.carPins;
+  if (!targets?.length) return input;
+  const git = new BatchGit(exec, fixupDir(), input.repo);
+  const { toolchain } = await repoToolchain(db, input.repo);
+  const task = await lockTask({ repo: input.repo, git, root: podBaseOf(input), toolchain }, input.commit, { targets });
+  if ("why" in task) return [{ step: "lint", code: "too-large", detail: `The change is too large to make its lockfile: ${task.why}.` }];
+  const read = (id: number) => readLockTask(db, id, locksOf({ targets }), (line) => console.log(line));
+  const id = await gateTaskOnce(db, { ...task, number: input.task.item.number }, async (old) => (await read(old)).state === "passed").catch(noRoom);
+  await awaitBuildTask(db, id);
+  const said = await read(id);
+  if (said.state === "passed") return { ...input, commit: await pinnedTree(git, input.commit, targets, [...said.locks].map(([path, content]) => ({ path, content }))) };
+  const t = (await loadTasks(db, [id])).get(id);
+  if (said.state === "running" || !t?.results.length) throw notRunOf(input, `lockfile task ${id}`, t);
+  if (!manifestsAtFault(said.why)) throw new InfraError("lint", `lockfile task ${id}: ${said.why}`);
+  return [{ step: "lint", code: "clippy", detail: `The merge train sets ${targets.map((one) => `${one.slug} to ${one.commit}`).join(", ")}, and cargo can make no lockfile for the manifests with that: ${said.why}`.slice(0, 2000) }];
 }
 
 type BuildPlan = NonNullable<ReturnType<typeof lintPlan>>;
@@ -453,6 +483,9 @@ async function remoteHead(tree: TreeReader, repo: string): Promise<string> {
 /** The paths a formatter diff (git format) changes. */
 const formatPaths = (diff: string): string[] => [...new Set([...diff.matchAll(/^\+\+\+ b\/(\S+)/gm)].map((m) => m[1]!))];
 
+/** Whether step 4 compiles the change in a Rust repo: the session changed a `.rs` file. */
+export const lintsRust = (input: GateInput): boolean => input.diff.some((f) => changedRsFiles(f.patch).length > 0);
+
 /**
  * Step 4: rustfmt on the changed `.rs` files and clippy on the patched tree, on a fresh build pod. A file rustfmt would change is
  * a `fmt` problem; a clippy diagnostic on a line the session changed, a build the change broke or a step it made fail is a
@@ -464,12 +497,17 @@ const formatPaths = (diff: string): string[] => [...new Set([...diff.matchAll(/^
  * `stale-lock` instead of a network retry. A change the pod refused or cannot apply to its base ends it with GateCannot rule
  * `patch-unbuildable`: the same patch fails the same way on every try. A Node repo
  * runs its check and lint scripts instead (nodeLintOnPod). A change too large for a build task is a `too-large` problem.
+ *
+ * `butBase`: what the pod's base fails by itself (baseLint) is no problem of the change. That is for a conflict resolution kept for
+ * a merge train car: the car's commit holds other queued pull requests, one of which may be broken, and the session may not touch
+ * it. Where the base does not compile, failures of the resolution can hide behind it, so what is left may be accepted wrongly. It
+ * still reaches the default branch only with its car, once the car's own CI is green.
  */
-export async function lintOnPod(db: Db, input: GateInput, tree: TreeReader): Promise<GateProblem[]> {
-  return await lint(db, input, tree).catch(tooLargeProblem);
+export async function lintOnPod(db: Db, input: GateInput, tree: TreeReader, o: { butBase?: boolean } = {}): Promise<GateProblem[]> {
+  return await lint(db, input, tree, o.butBase ?? false).catch(tooLargeProblem);
 }
 
-async function lint(db: Db, input: GateInput, tree: TreeReader): Promise<GateProblem[]> {
+async function lint(db: Db, input: GateInput, tree: TreeReader, butBase: boolean): Promise<GateProblem[]> {
   const tc = await repoToolchain(db, input.repo);
   if (isNodeToolchain(tc.toolchain)) return await nodeLintOnPod(db, input, tree, tc);
   const own = input.diff.map((f) => f.patch).join("");
@@ -495,12 +533,70 @@ async function lint(db: Db, input: GateInput, tree: TreeReader): Promise<GatePro
     // A merge's pod base is the default-branch head the run fetched: the cause records it, not the default head at the run's end.
     throw new GateCannot({ rule: "stale-lock", detail: `Cargo.lock at ${podBaseOf(input).slice(0, 8)} is missing or does not match its manifests under --locked, and the change does not touch it, so cargo refused the dependency fetch of lint task ${id}: ${r.reason}`.slice(0, 1000), ...(input.parents?.[0] && { defaultHead: input.parents[0] }) });
   if (r.kind === "infra-failed") throw lintNotRun(input, id, r);
+  const unformatted = r.formatDiff ? formatPaths(r.formatDiff) : [];
+  const base = butBase && (unformatted.length || r.findings.length) ? await baseLint(db, input, tree, rustToolchainOf(tc)) : null;
   const out: GateProblem[] = [];
-  for (const path of r.formatDiff ? formatPaths(r.formatDiff) : [])
-    out.push({ step: "lint", code: "fmt", path, detail: `rustfmt changes ${path}: run cargo fmt on it` });
-  for (const f of r.findings)
+  for (const path of unformatted)
+    if (!base?.unformatted.has(path)) out.push({ step: "lint", code: "fmt", path, detail: `rustfmt changes ${path}: run cargo fmt on it` });
+  for (const f of base ? newFindings(r.findings, base.findings) : r.findings)
     out.push({ step: "lint", code: "clippy", path: f.file, line: f.line, detail: (f.rendered || f.message).slice(0, 2000) });
+  const known = base ? failuresOf(base) : [];
+  if (out.length && known.length) out[0]!.detail += `\n\nThe commit this is resolved onto fails these by itself. They do not count, so leave them as they are:\n${known.join("\n")}`;
   return out;
+}
+
+/** Lints of one base that ended without a result before no other is queued for now. */
+const BASE_LINT_TRIES = 2;
+/** The same for those that were cancelled, as when the job that queued one ended: another job's wait asks again. */
+const BASE_LINT_CANCELS = 5;
+
+/** The lints of a commit by itself that are open or ended of late, newest first. */
+const baseLintsAt = async (db: Db, repo: string, base: string) =>
+  (await loadStepTasksIn(db, repo, LINT_BASE_STEP, base, new Date(Date.now() - REUSE_ENDED_MS).toISOString())).filter((t) => t.head === base);
+
+/**
+ * What the pod's base fails by itself, from one build task per base: every resolution made onto it waits for that task or reads
+ * its result, whatever item it is of and wherever the default branch is now. When that cannot be known it is an infra failure: what
+ * the resolution is not to blame for must not cost it a try.
+ */
+async function baseLint(db: Db, input: GateInput, tree: TreeReader, toolchain: string): Promise<BaseLint> {
+  const { repo } = input, base = podBaseOf(input);
+  for (let asked = 0; asked < BASE_LINT_CANCELS; asked++) {
+    const there = await baseLintsAt(db, repo, base);
+    const done = there.find((t) => t.state === "done"), open = there.find((t) => !TERMINAL.includes(t.state));
+    if (done) {
+      const read = await readBaseLint(db, done.id);
+      if (read) return read;
+      throw new InfraError("lint", `the lint of ${base.slice(0, 8)} by itself (task ${done.id}) left no output that can be read`);
+    }
+    if (there.filter((t) => t.state === "failed" || t.state === "lost").length >= BASE_LINT_TRIES)
+      throw new InfraError("lint", `the lint of ${base.slice(0, 8)} by itself did not run ${BASE_LINT_TRIES} times`);
+    // An open one is asked for as it was queued, which makes it this job's too: it is not cancelled with the job that queued it.
+    const { id } = await createTaskOnce(db, {
+      step: LINT_BASE_STEP, repo, headSha: base, baseSha: (open && (await loadTasks(db, [open.id])).get(open.id)?.baseSha) ?? await environmentHead(db, repo, tree),
+      requires: { os: "linux", toolchains: [toolchain] }, warm: { key: warmKeyOf(repo), role: "use" }, plan: baseLintPlan(),
+    }, async () => true).catch(noRoom);
+    await awaitBuildTask(db, id);
+  }
+  throw new InfraError("lint", `the lint of ${base.slice(0, 8)} was cancelled ${BASE_LINT_CANCELS} times`);
+}
+
+/** The most failures of a base a session is told of. */
+const KNOWN_MAX = 30;
+
+function failuresOf(base: BaseLint): string[] {
+  const all = [...new Set([
+    ...base.findings.map((f) => `- ${f.file ? `${f.file}:${f.line}: ` : ""}${f.message.replace(/\s+/g, " ").slice(0, 200)}${f.code ? ` (${f.code})` : ""}`),
+    ...[...base.unformatted].map((path) => `- ${path}: not formatted`),
+  ])];
+  return all.length > KNOWN_MAX ? [...all.slice(0, KNOWN_MAX), `- and ${all.length - KNOWN_MAX} more`] : all;
+}
+
+/** What commit `base` fails by itself, a line each, when its lint (baseLint) has run by now; else none. */
+export async function knownFailures(db: Db, repo: string, base: string): Promise<string[]> {
+  const done = (await baseLintsAt(db, repo, base)).find((t) => t.state === "done");
+  const read = done ? await readBaseLint(db, done.id) : null;
+  return read ? failuresOf(read) : [];
 }
 
 /**
@@ -638,14 +734,14 @@ export async function licencesOnPod(db: Db, input: GateInput, crates: string[], 
 }
 
 /**
- * A licence task's failure when it ran no step or is gone: the lint layer's, with the task's summary when its toolchain image lacks
+ * The failure of a licence or lockfile task (`what`) that ran no step or is gone: the lint layer's, with the task's summary when its toolchain image lacks
  * packages (PackagesMissingError). A patch the pod refused ends the gate with GateCannot `patch-unbuildable` instead.
  */
-function licenceNotRun(input: GateInput, id: number, t: TaskRecord | undefined): Error {
+function notRunOf(input: GateInput, what: string, t: TaskRecord | undefined): Error {
   const packages = t && !t.results.length ? parsePackagesMissing(t.summary) : null;
   const why = t ? `${t.state} before it ran${packages ? `: ${t.summary!.slice(0, SOURCE_SUMMARY_MAX)}` : ""}` : "is gone";
-  if (t && !t.results.length && patchRefusedOf(t.summary)) return patchUnbuildable(input, `licence task ${id}`, `${why}: ${t.summary!.slice(0, 200)}`);
-  return notRun("lint", `licence task ${id} ${why}`, t && sourceRefusalOf(t), packages);
+  if (t && !t.results.length && patchRefusedOf(t.summary)) return patchUnbuildable(input, what, `${why}: ${t.summary!.slice(0, 200)}`);
+  return notRun("lint", `${what} ${why}`, t && sourceRefusalOf(t), packages);
 }
 
 async function licences(db: Db, input: GateInput, crates: string[], tree: TreeReader, allowed: (spdx: string) => boolean): Promise<Map<string, string | null> | LicenceFailure> {
@@ -653,7 +749,7 @@ async function licences(db: Db, input: GateInput, crates: string[], tree: TreeRe
   const id = await queue(db, input, LICENCES_STEP, plan, tree, rustToolchainOf(await repoToolchain(db, input.repo)), async (id) => parsed(await artifactText(db, id, METADATA_ARTIFACT)) !== null);
   await awaitBuildTask(db, id);
   const t = (await loadTasks(db, [id])).get(id);
-  if (!t || t.results.length === 0 || t.state === "cancelled" || t.state === "lost") throw licenceNotRun(input, id, t);
+  if (!t || t.results.length === 0 || t.state === "cancelled" || t.state === "lost") throw notRunOf(input, `licence task ${id}`, t);
   const text = t.state === "done" ? await artifactText(db, id, METADATA_ARTIFACT) : null;
   if (text === null) {
     const err = (await artifactText(db, id, METADATA_ERR_ARTIFACT)) ?? t.summary ?? "";
@@ -696,7 +792,7 @@ async function npmLicences(db: Db, input: GateInput, packages: NpmLicenceTarget[
   });
   await awaitBuildTask(db, id);
   const t = (await loadTasks(db, [id])).get(id);
-  if (!t || t.results.length === 0 || t.state === "cancelled" || t.state === "lost") throw licenceNotRun(input, id, t);
+  if (!t || t.results.length === 0 || t.state === "cancelled" || t.state === "lost") throw notRunOf(input, `licence task ${id}`, t);
   const fetch = t.results.find((r) => r.step === FETCH_STEP && r.exitCode !== 0);
   if (fetch) {
     const tail = await stepTail(db, id, FETCH_STEP);

@@ -1,11 +1,12 @@
 // The sync lanes of the periodic process (src/sync/lanes.ts): re-reads and new items go before a bulk poll's next page, the poll
 // does not wait for a re-read queue that is on time, the re-read lane keeps reading where the bulk lane's reserve stops it, a due
-// repo is reconciled in the bulk lane, and a stop ends every loop.
+// repo is reconciled in the bulk lane, a stop ends every loop, and a stuck lane ends the process's lanes.
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { backupDir, BULK_RESERVE, runLanes, type LaneOptions } from "../src/sync/lanes.ts";
+import { backupDir, LaneStuck, runLanes, type LaneOptions } from "../src/sync/lanes.ts";
+import { BULK_RESERVE } from "../src/sync/lane-names.ts";
 import { ONE_QUERY, SYNC_RESERVE } from "../src/mirror.ts";
 import { setHomeOwner } from "../src/repos.ts";
 import { loadSyncRuns, queueSyncRequests, saveSyncState } from "../src/data/mirror/index.ts";
@@ -224,6 +225,56 @@ test("a stop ends every lane's loop, though each rests for a minute between roun
   } finally {
     ac.abort();
     await done.catch(() => {});
+    await db.close();
+  }
+});
+
+test("a lane stuck in a chore ends the lanes with what it waits on, and one that only waits for the rate limit's reset does not", { timeout: 30_000 }, async () => {
+  const db = await world(iso(Date.now()));
+  const clients = github([]);
+  const run = (chores: { sleepingUntil?: number }) => {
+    const ac = new AbortController();
+    const done = runLanes(db, {
+      signal: ac.signal, lanes: ["chores"], clients: { chores: { ...clients.bulk, ...chores } }, backup: false, log: () => {},
+      chores: () => [{ name: "hangs", run: () => new Promise<void>((r) => ac.signal.addEventListener("abort", () => r())) }],
+      every: { watch: 50, stuck: 1_000 },
+    });
+    return { done, stop: () => ac.abort() };
+  };
+  const waiting = run({ sleepingUntil: Date.now() + 60_000 });
+  const early = await Promise.race([waiting.done.then(() => "ended", (e: unknown) => String(e)), new Promise((r) => setTimeout(() => r("running"), 2_000))]);
+  waiting.stop();
+  await waiting.done;
+  assert.equal(early, "running");
+  const stuck = run({});
+  try {
+    await assert.rejects(stuck.done, (e) => e instanceof LaneStuck && /chores loop .*the chore hangs/.test(e.message));
+  } finally {
+    stuck.stop();
+    await db.close();
+  }
+});
+
+test("a chore that runs beside the others does not hold them, and is not started again while it runs", { timeout: 30_000 }, async () => {
+  const db = await world(iso(Date.now()));
+  const ac = new AbortController();
+  const long = gate();
+  let compactions = 0, others = 0;
+  const done = runLanes(db, {
+    signal: ac.signal, lanes: ["chores"], clients: { chores: github([]).bulk }, backup: false, log: () => {},
+    chores: () => [
+      { name: "long", besideMs: 60_000, run: async () => { compactions++; await long.wait; } },
+      { name: "other", run: async () => { others++; } },
+    ],
+    every: { chores: 10, beside: 20 },
+  });
+  try {
+    await until("three rounds of the other chore", () => others >= 3);
+    assert.equal(compactions, 1);
+  } finally {
+    long.open();
+    ac.abort();
+    await done;
     await db.close();
   }
 });

@@ -5,22 +5,38 @@
 import { branchOf } from "../../github/fork.ts";
 import { guardRepo } from "../../github/guard.ts";
 import { ghRerunMainFailed, type Writer } from "../../github/write.ts";
-import { failureKey } from "../../data/merge/index.ts";
+import { failureKey, loadCarChecks, loadEndedCarAt } from "../../data/merge/index.ts";
 import { loadItemRows } from "../../data/item/index.ts";
 import { ciReportBoundMs, type FailingTest } from "../../item/contract.ts";
-import { checkFamily, checkLabel, mainFailingAt, newAgainst } from "../../mainci/no-new.ts";
+import { checkFamily, checkLabel, isMainHead, mainFailingAt, newAgainst } from "../../mainci/no-new.ts";
 import { rateLimited } from "../../github/unsent.ts";
 import { slugOf } from "../../owners.ts";
 import { FINAL_RERUN_REFUSAL } from "./ci.ts";
-import type { Car, CarCiReading, PassCtx, Train } from "./types.ts";
+import { carVerdicts } from "./riding.ts";
+import type { Car, CarCheck, CarCiReading, PassCtx, Train } from "./types.ts";
 
 /** A car's baseline: the commit it is compared with and that commit's failing set (`unread` while a log is not read). */
 export type Baseline = { sha: string; failing: FailingTest[] | "unread" };
 
 /**
- * The car below's tip and its failing set, or, for the bottom car, the default branch head it is built on and that head's. With
- * `readings`, a car below that read green fails nothing, and one whose CI has not failed yet is `unread`: its failing set is not
- * known until its run fails or ends.
+ * The ended car whose tip `car` is built on, when the default branch has no head at that commit, or null. A landing by merge commit
+ * leaves the car above on the landed car's tip, and a rebuild of that car keeps the base; the branch's own reading, where it has
+ * one (a fast-forward landing), comes first.
+ */
+export async function carAtBase(ctx: Pick<PassCtx, "db" | "repo">, car: Pick<Car, "base">): Promise<Car | null> {
+  return await isMainHead(ctx.db, ctx.repo, car.base) ? null : await loadEndedCarAt(ctx.db, ctx.repo, car.base);
+}
+
+/** Whether every stored check of a car that counts ended and passed, at least one of them by running. Pure. */
+export function checksPassed(checks: readonly CarCheck[]): boolean {
+  const count = checks.filter((c) => c.role !== "optional");
+  return count.every((c) => c.status === "completed" && PASSED.has(c.conclusion ?? "")) && count.some((c) => c.conclusion === "success");
+}
+
+/**
+ * The car below's tip and its failing set, or, for the bottom car, the default branch head it is built on and that head's, else
+ * those of the ended car at that commit (carAtBase): nothing when its stored checks passed. With `readings`, a car below that read
+ * green fails nothing, and one whose CI has not failed yet is `unread`: its failing set is not known until its run fails or ends.
  */
 export async function carBaseline(ctx: PassCtx, train: Train, car: Car, readings?: ReadonlyMap<number, CarCiReading>): Promise<Baseline> {
   const below = car.below === null ? null : train.cars.find((c) => c.id === car.below && c.tip === car.base) ?? null;
@@ -30,13 +46,19 @@ export async function carBaseline(ctx: PassCtx, train: Train, car: Car, readings
     if (readings && r?.state !== "failed") return { sha: below.tip, failing: "unread" };
     return { sha: below.tip, failing: await ctx.ci.failing(below) };
   }
+  const ended = await carAtBase(ctx, car);
+  if (ended) return { sha: ended.tip, failing: checksPassed((await loadCarChecks(ctx.db, [ended.id])).get(ended.id) ?? []) ? [] : await ctx.ci.failing(ended) };
   return { sha: car.base, failing: await mainFailingAt(ctx.db, ctx.repo, car.base, ctx.now.getTime()) };
 }
 
-/** The tip's failures that are not in the baseline. Pure. */
-export function newFailures(tip: readonly FailingTest[], baseline: readonly FailingTest[]): FailingTest[] {
-  return newAgainst(tip, baseline);
+/** The tip's failures that are not in the baseline, and those of `targets` (targetsOf) whether they are or not. Pure. */
+export function newFailures(tip: readonly FailingTest[], baseline: readonly FailingTest[], targets: readonly FailingTest[] = []): FailingTest[] {
+  return newAgainst(tip, baseline, targets);
 }
+
+/** What the red-main PRs of `car` are to repair (Waiting.redMain), queued or riding there after a push (PassCtx.riding): new when the car still fails it, though the default branch fails it too. */
+export const targetsOf = (ctx: Pick<PassCtx, "queue" | "riding">, car: Pick<Car, "members">): FailingTest[] =>
+  car.members.flatMap((m) => [...ctx.queue, ...(ctx.riding?.values() ?? [])].find((w) => w.item.number === m.number && w.head === m.head)?.redMain ?? []);
 
 const keyOf = (f: FailingTest): string => failureKey(f).join("\0");
 
@@ -181,9 +203,9 @@ export async function handleRedMain(ctx: PassCtx, train: Train, car: Car, failin
   // GitHub refuses to rerun a skipped run (a workflow whose jobs all were skipped).
   const again = runs.filter((x) => x.conclusion !== "skipped");
   if (!again.length || ctx.dryRun) { ctx.log(`  ${repo}: ${ctx.dryRun ? "dry run: would run" : "no run to repeat on"} the default branch at ${sha.slice(0, 7)}`); return "none"; }
-  // The rerun serves the red car's PRs: the grant holds while each is in the merge queue at its car head, as the car's own CI writes.
+  // The rerun serves the red car's PRs: the grant holds while each is in the merge queue at its car head or rides there, as the car's own CI writes.
   const rows = await loadItemRows(ctx.db, car.members.map((m) => ({ repo, number: m.number })));
-  const members = car.members.map((m) => ({ ok: rows.get(`${repo}#${m.number}`)?.mergeQueued?.head === m.head }));
+  const members = carVerdicts(rows, car) ?? [{ ok: false }];
   const g = await guardRepo(ctx.db, repo, "merge", "pipeline", undefined, { members });
   if ("refused" in g) { ctx.log(`  ${g.refused}`); return "none"; }
   const w: Writer = { db: ctx.db, login: "merge", ...ctx.deps.writer };

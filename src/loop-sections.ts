@@ -112,3 +112,14 @@ const immediate = globalThis.setImmediate.bind(globalThis);
 
 /** Lets the event loop turn: between chunks of a long synchronous loop. */
 export const nextTurn = (): Promise<void> => new Promise((r) => immediate(r));
+
+/** Between the parts of a long work: lets the event loop turn when it has not for `ms`. */
+export type Pace = () => Promise<void>;
+export function pacer(ms = 40): Pace {
+  let from = performance.now();
+  return async () => {
+    if (performance.now() - from < ms) return;
+    await nextTurn();
+    from = performance.now();
+  };
+}

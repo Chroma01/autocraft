@@ -227,15 +227,19 @@ export const mayRecover = (r: Pick<HeldRow, "held_by" | "held_until">, now: stri
  * Takes back running jobs whose process is gone: each resumes as `kind` (resumeJob), or ends cancelled (a cancel was asked) or
  * failed (it may not resume): with its own error (a deadline stop's), else RUNNER_CRASH_LIMIT for a crash resume refused at
  * MAX_RESUMES crash resumes, which counts as the step's failure, else RUNNER_STOPPED. Their own calls, replies, model calls and work leases end as recoverJobs describes; with `scoped` that
- * happens here, job by job, else the caller sweeps them with those of every other job it takes. With `scoped` each job is taken only
- * while it keeps the lease it was read under (LeaseGuard; `expired` says which leases were read run out and must still be): a job
- * another process took back and claimed again since the read is left alone, with its calls, runs and work leases. What is left of
+ * happens here, job by job, else the caller sweeps them with those of every other job it takes. `expired` says which leases were read
+ * run out: such a job is taken only while it keeps that lease (LeaseGuard) and it is still run out, and with `scoped` every job only
+ * while it keeps the lease it was read under: a job whose holder renewed its lease, or that another process took back and claimed
+ * again since the read, is left alone, with its calls, runs and work leases. What is left of
  * the process of each job taken is stopped once its row is written: a resumed job's as soon as the requeue commits (before the
  * writes for the jobs that end, so a failure of those leaves no process behind). Returns the ids taken.
  */
 async function takeBack(db: Db, rows: HeldRow[], kind: ResumeKind, o: TakeBack & { why: string; who: string; scoped: boolean; expired?: (r: HeldRow) => boolean }): Promise<Set<number>> {
   if (!rows.length) return new Set();
-  const lease = (r: HeldRow): LeaseGuard | undefined => (o.scoped ? { held_by: r.held_by, hold_epoch: r.hold_epoch, expired: o.expired?.(r) ?? false } : undefined);
+  const lease = (r: HeldRow): LeaseGuard | undefined => {
+    const expired = o.expired?.(r) ?? false;
+    return o.scoped || expired ? { held_by: r.held_by, hold_epoch: r.hold_epoch, expired } : undefined;
+  };
   const cancelled = new Set(rows.filter((r) => r.cancel_requested_at !== null).map((r) => r.id));
   const resumed = await resumeJobs(db, rows.filter((r) => !cancelled.has(r.id)).map((r) => ({ id: r.id, kind, lease: lease(r) })), o.why);
   // The requeue is committed and a worker may claim the job again: stop the old process now, so a failure of the writes below leaves none behind.
@@ -282,11 +286,11 @@ export async function recoverJobs(db: Db, o: TakeBack & { skip: (id: number) => 
   const rows = await loadRunning(db);
   const now = await serverNowIso(db);
   const mine = rows.filter((r) => !o.skip(r.id) && mayRecover(r, now));
-  const kept = rows.filter((r) => !mine.includes(r)).map((r) => r.id);
   const kind = await stopBegun(db, Date.now()) ? "graceful" as const : "crash" as const;
   // A job taken only because its lease ran out is taken only while that lease is still run out.
   const expired = (r: HeldRow) => r.held_by !== null && r.held_until !== null && r.held_until < now && !mayTakeOver(r.held_by);
   const taken = await takeBack(db, mine, kind, { ...o, why: kind === "graceful" ? "the runner stopped for a restart" : "the runner restarted", who: "an earlier runner", scoped: !!o.scoped, expired });
+  const kept = rows.filter((r) => !taken.has(r.id)).map((r) => r.id);
   // Model calls of a runner that is gone no longer hold an account slot.
   const orphans = await failRunning(db, "The runner stopped during this call.", o.scoped ? { noJob: true } : { exceptJobs: kept });
   if (orphans) o.log(`${orphans} agent runs left running by an earlier runner, marked failed`);

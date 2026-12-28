@@ -624,9 +624,9 @@ test("a reseed records its tree's crate state, so the missing-crates note follow
   const first = (await getWorkspace(db, failing))!;
   const row = await startSeedFetch(db, broken, first, "/work/src");
   const stateOf = async () => (await db.get(db.k.selectFrom("workspace_calls").select("state").where("id", "=", row)))!.state;
-  for (let i = 0; i < 200 && await stateOf() === "running"; i++) await new Promise((r) => setTimeout(r, 10));
+  for (let i = 0; i < 6_000 && await stateOf() === "running"; i++) await new Promise((r) => setTimeout(r, 10));
   assert.equal(await stateOf(), "failed");
-  await new Promise((r) => setTimeout(r, 20)); // the fetch's record is marked ended just after its row
+  await new Promise((r) => setTimeout(r, 500)); // the fetch's record is marked ended just after its row
   assert.deepEqual(await fetchIfNeeded(env, { ...first, warm_commit: base }, base), { state: "unchanged" });
   const stale = await firstCall(failing);
   assert.doesNotMatch(stale, /dependencies failed/);

@@ -73,11 +73,6 @@ export const actsAsPerson = (kind: WriteKind): boolean => kind === "merge" || ki
 /** The identity a write of `kind` under grant `g` is made as. */
 export const identityFor = (g: Guarded | Grant | GuardedFiling, kind: WriteKind = "other"): Identity => (actsAsPerson(kind) ? g.as : "app");
 
-/** What an audit row records: `legacy` while writes use the box account, else the identity the write is made as. */
-export async function auditIdentity(db: Db, g: Guarded | Grant | GuardedFiling, kind: WriteKind = "other"): Promise<"legacy" | Identity> {
-  return await githubIdentity(db) === "box" ? "legacy" : identityFor(g, kind);
-}
-
 /** Whether the app can act on `owner/repo`: covered, not covered (with the reason), or not confirmable now (GitHub 5xx, rate limit, network). */
 export type Coverage = { kind: "covered" } | { kind: "uncovered"; why: string } | { kind: "unconfirmed"; why: string };
 
@@ -223,8 +218,13 @@ export const plainLogin = (login: string): string => login.toLowerCase().replace
 
 /** Whether a login is ours on the repo (ownLogins), in any form GitHub or the mirror writes it. */
 export async function ownLoginTest(db: Db, repo: string): Promise<(login: string | null) => boolean> {
-  const own = new Set([...await ownLogins(db, repo)].map(plainLogin));
-  return (login) => login !== null && own.has(plainLogin(login));
+  return ownLoginOf(await ownLogins(db, repo));
+}
+
+/** ownLoginTest over the logins `own` (ownLogins). */
+export function ownLoginOf(own: ReadonlySet<string>): (login: string | null) => boolean {
+  const plain = new Set([...own].map(plainLogin));
+  return (login) => login !== null && plain.has(plainLogin(login));
 }
 
 /** Every login that is ours on any repo (for views that span repos). */

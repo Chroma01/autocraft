@@ -105,9 +105,11 @@ export async function releaseFaults(db: Db, version: string, at: string): Promis
 
 /** Whether code `version` released AutoCraft's own faults before, and is recorded as running when it runs at `at` (releaseFaults has nothing to write). */
 export async function released(db: Db, version: string, at: string = new Date().toISOString()): Promise<boolean> {
-  const h = await loadCoreHealth(db);
-  return h.releasedFor.includes(version) && !switches(h, version, at);
+  return releasedIn(await loadCoreHealth(db), version, at);
 }
+
+/** released() by the core health `h`. */
+export const releasedIn = (h: CoreHealth, version: string, at: string): boolean => h.releasedFor.includes(version) && !switches(h, version, at);
 
 /** A layer's stored health: what its check found last; a layer never checked is healthy. */
 export async function storedLayerHealthy(db: Db, layer: InfraLayer): Promise<boolean> {

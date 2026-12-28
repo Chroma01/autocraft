@@ -1,7 +1,7 @@
 // The job host: runs claimed jobs and supervises them until they end. Each job runs in a worker process of its pool beside
 // other jobs (src/runner/pool.ts), in a process of its own (`autocraft-server runner exec <id>`, its own process group), or in
 // this process beside its other jobs (a job worker's, src/jobworker/main.ts: src/runner/job-run.ts), with output to a per-job
-// log file. The host renews the jobs' leases, stops a job past its deadline, without progress or whose cancel was requested,
+// log file. The host keeps the jobs' leases, which the process's pulse renews (src/data/jobs/pulse.ts), stops a job past its deadline, without progress or whose cancel was requested,
 // copies the jobs' logs and records each end (endJob). Claiming a job is the caller's (src/runner/runner.ts, src/jobworker/main.ts).
 import { JobLogs, type JobLogCopy } from "./job-log.ts";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -18,7 +18,7 @@ import { JOB_LEASE_ENV, leaseEnvValue, type JobLease } from "./job-scope.ts";
 import { JOB_DEADLINE_ENV, stepDeadlineMin, stepNoProgressMin, type DeadlineLimits } from "./deadlines.ts";
 import { REMOTE_WAIT_CAP_MS } from "../remote/calls.ts";
 import { CALLER_STALE_MS } from "../remote/room.ts";
-import { JOB_HOLD_MS, loadRunningStates, markDeadlineStops, renewJobHolds, takenFrom, type QueuedJob, type RunningState } from "../data/jobs/index.ts";
+import { keepLeases, loadRunningStates, markDeadlineStops, renewLeases, takenFrom, type JobHold, type JobRow, type QueuedJob, type RunningState, type Unrenewed } from "../data/jobs/index.ts";
 import { exclusive } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
 import { forwardListens, forwardsListens, LISTEN_VIA_ENV } from "../db/ipc-listener.ts";
@@ -62,7 +62,7 @@ export type JobMode = "pool" | "spawn" | "inproc";
  */
 type JobProc = { pid: number | undefined; mode: JobMode; term(): void; kill(): void; abandon(): Promise<void> | void };
 
-type Running = { proc: JobProc; /** The claim number of the job's lease (src/data/jobs/leases.ts). */ epoch: number; /** Its lease went to another process: it is stopped, and its end is not recorded. */ lost: boolean; /** Its process has ended: its end and log are being recorded; its lease is still renewed, but an answer for it is ignored. */ ended: boolean; termAt: number | null; exited: Promise<void>; startedAt: number; deadlineMin: number; logPath: string; logCopy: JobLogCopy; /** When the job was told to finish its current item and stop. */ flaggedAt: number | null; noProgressMin: number; /** Why it was told to stop. */ stopMsg: string | null; /** Time in which a user-local call of the job waited for a helper, summed over the checks that saw one waiting. */ remoteWaitMs: number; remoteSeen: { at: number; queued: boolean } | null };
+type Running = { proc: JobProc; /** The claim number of the job's lease (src/data/jobs/leases.ts). */ epoch: number; /** When its claim was sent (performance.now), where the caller knows. */ heldAt: number | undefined; /** Its lease went to another process: it is stopped, and its end is not recorded. */ lost: boolean; /** Its process has ended: its end and log are being recorded; its lease is still renewed, but an answer for it is ignored. */ ended: boolean; termAt: number | null; exited: Promise<void>; startedAt: number; deadlineMin: number; logPath: string; logCopy: JobLogCopy; /** When the job was told to finish its current item and stop. */ flaggedAt: number | null; noProgressMin: number; /** Why it was told to stop. */ stopMsg: string | null; /** Time in which a user-local call of the job waited for a helper, summed over the checks that saw one waiting. */ remoteWaitMs: number; remoteSeen: { at: number; queued: boolean } | null };
 
 /** The error of a job the runner stopped for running past its step's limit. */
 export const deadlineError = (min: number): string => `stopped: ran past ${min} min`;
@@ -95,9 +95,8 @@ export class JobHost {
   readonly unrecorded = new Map<number, { e: PoolEnd; epoch: number }>();
   /** This process as the holder of its jobs' leases (src/build/holder.ts). */
   readonly holder: string;
-  /** Renews the leases of the running jobs every third of JOB_HOLD_MS, from the first start until the stop. */
-  private holdTimer: NodeJS.Timeout | null = null;
-  private renewing = false;
+  /** Takes the leases of the running jobs out of the process's pulse, which renews them from the first start until the stop. */
+  private letGo: (() => void) | null = null;
   /** The worker pool, once a job ran in it. */
   private pool: WorkerPool | null = null;
   /** The host stops: every running job is stopped, and its end is recorded as a stop's (it resumes). Set before the stop's first await. */
@@ -137,31 +136,24 @@ export class JobHost {
     try { process.kill(r.pid, "SIGKILL"); } catch { /* gone with its group */ }
   }
 
-  /**
-   * Renews the leases of the running jobs (src/data/jobs/leases.ts); a job whose process has ended (its end and log are being
-   * recorded) is renewed too, until its end is recorded, but an answer for it is ignored. A job another process has taken (takenFrom) is stopped as a
-   * cancelled one is (checkRunning), and its end is left to that process; a job that parked itself is not.
-   */
+  /** Renews the leases of the running jobs now, ahead of the pulse that does it in time. A failure is logged. */
   async renew(): Promise<void> {
-    const holds = [...this.running].filter(([, r]) => !r.lost).map(([id, r]) => ({ id, epoch: r.epoch }));
-    if (this.renewing || !holds.length) return;
-    const sent = new Map(holds.map((h) => [h.id, h.epoch]));
-    this.renewing = true;
-    try {
-      for (const row of await renewJobHolds(this.db, this.holder, holds)) {
-        const r = this.running.get(row.id);
-        // The answer is for the claim number sent: a newer run of the job (parked, resumed, claimed again meanwhile) is not lost by it,
-        // and a process that ended meanwhile is not stopped.
-        if (!r || r.lost || r.ended || r.epoch !== sent.get(row.id) || !takenFrom(this.holder, { id: row.id, epoch: r.epoch }, row)) continue;
-        r.lost = true;
-        const ended = row.state === "done" || row.state === "failed" || row.state === "cancelled";
-        this.o.log(`job ${row.id}: ${ended ? `its row is ${row.state} without this process (another process, or a cancel of the parked job)` : "its lease is held by another process now"}; stopping it`);
-      }
-    } catch (e) {
-      this.o.log(`runner: job leases not renewed: ${(e as Error)?.message ?? String(e)}`);
-    } finally {
-      this.renewing = false;
-    }
+    if (this.running.size) await renewLeases(this.db).catch(() => { /* logged by `failed` (start) */ });
+  }
+
+  /**
+   * The row of a running job is no longer held under the lease `hold`. A job another process has taken (takenFrom) is stopped as a
+   * cancelled one is (checkRunning), and its end is left to that process; a job that parked itself is not. A job whose process has
+   * ended (its end and log are being recorded) is renewed too, until its end is recorded, but an answer for it is ignored.
+   */
+  private unrenewed(hold: JobHold, row: Unrenewed): void {
+    const r = this.running.get(hold.id);
+    // The answer is for the claim number sent: a newer run of the job (parked, resumed, claimed again meanwhile) is not lost by it,
+    // and a process that ended meanwhile is not stopped.
+    if (!r || r.lost || r.ended || r.epoch !== hold.epoch || !takenFrom(this.holder, hold, row)) return;
+    r.lost = true;
+    const ended = row.state === "done" || row.state === "failed" || row.state === "cancelled";
+    this.o.log(`job ${hold.id}: ${ended ? `its row is ${row.state} without this process (another process, or a cancel of the parked job)` : "its lease is held by another process now"}; stopping it`);
   }
 
   /** The cancels and deadlines alone, while the runner stops. */
@@ -243,12 +235,18 @@ export class JobHost {
   /**
    * The process of a job this process claimed (claimJob, with `logPath` and the claim number `epoch`); null when the pool has no
    * worker for it. `logCopy` copies its log from `logPath`; `deadlineMin`: its deadline (see `deadline`); `limits`: the settings
-   * the job's deadlines follow, as the tick read them; `mode`: where it runs (JobMode).
+   * the job's deadlines follow, as the tick read them; `mode`: where it runs (JobMode). `claim`: the job's row as the claim left it, which an in-process
+   * job starts from, and when the claim was sent.
    */
-  async start(q: Pick<QueuedJob, "id">, stepName: string, epoch: number, logPath: string, logCopy: JobLogCopy, deadlineMin: number, limits: DeadlineLimits, mode: JobMode): Promise<{ pid: number | null } | null> {
+  async start(q: Pick<QueuedJob, "id">, stepName: string, epoch: number, logPath: string, logCopy: JobLogCopy, deadlineMin: number, limits: DeadlineLimits, mode: JobMode, claim: { row?: JobRow; heldAt?: number } = {}): Promise<{ pid: number | null } | null> {
     const id = q.id;
     const pool = mode === "pool" ? this.workerPool() : null;
-    this.holdTimer ??= setInterval(() => void this.renew(), JOB_HOLD_MS / 3).unref();
+    this.letGo ??= keepLeases(this.db, {
+      holder: this.holder,
+      holds: () => [...this.running].filter(([, r]) => !r.lost).map(([job, r]) => ({ id: job, epoch: r.epoch, ...(r.heldAt !== undefined && { at: r.heldAt }) })),
+      unrenewed: (hold, row) => this.unrenewed(hold, row),
+      failed: (e) => this.o.log(`runner: job leases not renewed: ${(e as Error)?.message ?? String(e)}`),
+    });
     let ended = (_e: PoolEnd): void => {};
     /** Drops the job without recording its end (an abandoned in-process job). */
     let drop = (): void => {};
@@ -289,8 +287,8 @@ export class JobHost {
       // so a step that never yields still reaches `onStuck` after `settleMs`.
       let once = false;
       const end = (e: PoolEnd): void => { if (!once) { once = true; ended(e); } };
-      const run = section("inproc-start", () => runScopedJob({ db: this.db, id, lease: { holder: this.holder, epoch }, logPath, deadlineMin, step: stepName, ...(this.o.settleMs !== undefined && { settleMs: this.o.settleMs }), onStuck: (j) => this.o.onStuck?.(j) }));
-      void run.done.then((code) => end({ code, signal: null, spawnError: null, graceful: false }));
+      const run = section("inproc-start", () => runScopedJob({ db: this.db, id, lease: { holder: this.holder, epoch }, logPath, deadlineMin, step: stepName, ...(claim.row && { row: claim.row }), ...(this.o.settleMs !== undefined && { settleMs: this.o.settleMs }), onStuck: (j) => this.o.onStuck?.(j) }));
+      void run.done.then((code) => end({ code, signal: null, spawnError: null, graceful: false, recorded: run.recorded() }));
       proc = {
         pid: undefined, mode,
         term: () => void run.job.stop(),
@@ -312,7 +310,7 @@ export class JobHost {
         abandon: () => { if (child.pid) killGroup(child.pid, "SIGKILL"); },
       };
     }
-    this.running.set(id, { proc, epoch, lost: false, ended: false, termAt: null, exited, startedAt: Date.now(), deadlineMin, logPath, logCopy, flaggedAt: null, noProgressMin: this.noProgressMin(stepName, limits), stopMsg: null, remoteWaitMs: 0, remoteSeen: null });
+    this.running.set(id, { proc, epoch, heldAt: claim.heldAt, lost: false, ended: false, termAt: null, exited, startedAt: Date.now(), deadlineMin, logPath, logCopy, flaggedAt: null, noProgressMin: this.noProgressMin(stepName, limits), stopMsg: null, remoteWaitMs: 0, remoteSeen: null });
     this.o.log(`job ${id}: started (${proc.mode === "pool" ? "worker pool, " : ""}${proc.mode === "inproc" ? "in this process" : `pid ${proc.pid}`})`);
     return { pid: proc.pid ?? null };
   }
@@ -350,10 +348,11 @@ export class JobHost {
   }
 
   /**
-   * Records the end; a pooled job whose worker went away under it (`graceful`) resumes as after a runner stop. Nothing is recorded
+   * Records the end, unless the job's own last write did; a pooled job whose worker went away under it (`graceful`) resumes as after a runner stop. Nothing is recorded
    * once another process holds the job's lease (`epoch`: the claim number this process ran it under).
    */
   private async finish(id: number, e: PoolEnd, epoch: number): Promise<void> {
+    if (e.recorded) return this.o.log(`job ${id}: done`);
     const r = await endJob(this.db, id, e.code, e.signal, e.spawnError, this.stopping || e.graceful, { holder: this.holder, epoch });
     if (r) this.o.log(`job ${id}: ${r.state === "queued" ? "queued to resume" : r.state === "waiting" ? "parked" : r.state}${r.state === "failed" && r.error ? `: ${r.error}` : ""}`);
   }
@@ -388,8 +387,8 @@ export class JobHost {
 
   /** No more lease renewals: the jobs have ended, or their leases are left to run out (abandon). */
   private stopRenewing(): void {
-    if (this.holdTimer) clearInterval(this.holdTimer);
-    this.holdTimer = null;
+    this.letGo?.();
+    this.letGo = null;
   }
 
   /** Resolves when every running job has ended. */

@@ -86,9 +86,9 @@ test("a row whose wait an event moves between the page's read and its round, whe
   // Item 7 waits on a stale layer when the page reads it; an event puts it back on the workspace before its round runs.
   await w.db.prepare("UPDATE item_state SET wait_ref = 'pod' WHERE repo = 'app' AND number = 7").run();
   const report = await sweep(w.db, T1, {
-    recheckRound: async (db, items, at, stop) => {
+    recheckRound: async (db, items, at, o) => {
       await w.db.prepare("UPDATE item_state SET wait_ref = 'workspace', version = version + 1 WHERE repo = 'app' AND number = 7").run();
-      return await SWEEP_DEPS.recheckRound(db, items, at, stop);
+      return await SWEEP_DEPS.recheckRound(db, items, at, o);
     },
   });
   assert.deepEqual(report.corrected, [], "no missed event is reported");

@@ -9,7 +9,7 @@
 // classifications ask again, which covers a runner opting in, a classification settling and a permission read that failed.
 import type { Db } from "../db/index.ts";
 import { freshConfig, loadTrackedRepos, repoGates, SETTINGS } from "../data/control/index.ts";
-import { reviewedPrs } from "../data/item/index.ts";
+import { loadSensitive, reviewedPrs, type SensitiveRow } from "../data/item/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { loadTrustedUsers } from "../data/access/index.ts";
 import { classifyRun, loadSettled } from "../data/triage/index.ts";
@@ -20,8 +20,8 @@ import type { SensitiveRead } from "../core/sensitive-read.ts";
 import { tierKey, tiersOf } from "../whitelist.ts";
 import { itemId, type ItemEvent, type ItemKey } from "./contract.ts";
 import { emit } from "./events.ts";
-import { loadFactsMany } from "./facts.ts";
-import { idleOf, idlePrs, meetRule, readSensitive, type IdleCache, type IdlePr } from "./auto-rule.ts";
+import { keepSensitive, loadFactsMany } from "./facts.ts";
+import { idleOf, idlePrs, meetRule, readSensitive, sensitiveReasonsOf, type IdleCache, type IdlePr } from "./auto-rule.ts";
 
 /** What the automatic review decided for the PRs due now: those it takes up, and those it skips for their author. */
 export type AutoReviewPlan = { take: { item: ItemKey; head: string }[]; skip: ItemKey[] };
@@ -42,7 +42,8 @@ export async function autoReviewPlan(db: Db, o: Options = {}): Promise<AutoRevie
   if (!(await freshConfig(db, [SETTINGS.pipelineEnabled.name])).pipelineEnabled) return plan;
   const repos = o.repos ?? (o.items ? [...new Set(o.items.map((i) => i.repo))] : undefined);
   const tracked = await loadTrackedRepos(db, repos);
-  const nowMs = Date.parse(o.now ?? new Date().toISOString());
+  const now = o.now ?? new Date().toISOString(), nowMs = Date.parse(now);
+  const fresh: SensitiveRow[] = [];
   for (const t of [...tracked.values()].sort((a, b) => (a.name < b.name ? -1 : 1))) {
     const gates = repoGates(t);
     // Only PRs ready after a recorded switch-on time: a repo whose Review has none reviews nothing on its own.
@@ -59,8 +60,9 @@ export async function autoReviewPlan(db: Db, o: Options = {}): Promise<AutoRevie
     const authors = await eligibleAuthors(db, t.name, people, nowMs, o.permission === undefined ? ghPermission : o.permission);
     const eligible = people.filter((p) => authors.get(itemId(p.item)) === true);
     plan.skip.push(...people.filter((p) => authors.get(itemId(p.item)) === false).map((p) => p.item));
-    plan.take.push(...(gates.merge ? await notTheRules(db, t.name, eligible, o.sensitive ?? readSensitive) : eligible).map((p) => ({ item: p.item, head: p.head })));
+    plan.take.push(...(gates.merge ? await notTheRules(db, t.name, eligible, o.sensitive ?? readSensitive, now, fresh) : eligible).map((p) => ({ item: p.item, head: p.head })));
   }
+  await keepSensitive(db, fresh);
   return plan;
 }
 
@@ -94,24 +96,19 @@ async function eligibleAuthors(db: Db, repo: string, prs: readonly IdlePr[], now
 /**
  * The PRs of a repo whose Merge switch is on that the automatic merge rule leaves to the automatic review: those it does not take, and
  * those whose head has content a person looks at first, which it never takes. One whose classification is still to come, or whose
- * head's check cannot be read, waits.
+ * head's check cannot be read, waits. What it reads from GitHub it adds to `fresh`.
  */
-async function notTheRules(db: Db, repo: string, prs: readonly IdlePr[], read: SensitiveRead): Promise<IdlePr[]> {
+async function notTheRules(db: Db, repo: string, prs: readonly IdlePr[], read: SensitiveRead, now: string, fresh: SensitiveRow[]): Promise<IdlePr[]> {
   if (!prs.length) return [];
-  const run = await classifyRun(db);
+  const [run, stored] = await db.together(() => Promise.all([classifyRun(db), loadSensitive(db, prs.map((p) => p.item))]));
   const settled = run ? await loadSettled(db, prs.map((p) => p.item), run) : new Map();
   const known = prs.filter((p) => {
     const s = settled.get(itemId(p.item));
     return !run || (!!s && s.status !== "waiting" && s.status !== "unclassified");
   });
   const rule = new Set((await meetRule(db, repo, known, run)).map((p) => itemId(p.item)));
-  const out: IdlePr[] = [];
-  for (const p of known) {
-    if (!rule.has(itemId(p.item))) { out.push(p); continue; }
-    const reasons = await read(p.item.repo, p.item.number, p.head);
-    if (Array.isArray(reasons) && reasons.length > 0) out.push(p);
-  }
-  return out;
+  const reasons = await sensitiveReasonsOf(known.filter((p) => rule.has(itemId(p.item))), stored, read, now, fresh);
+  return known.filter((p) => !rule.has(itemId(p.item)) || !!reasons.get(itemId(p.item))?.length);
 }
 
 /**

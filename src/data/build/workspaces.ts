@@ -1,13 +1,16 @@
 // Workspaces (`workspaces`) (package build-b).
 // reads: runners.remote_calls
+import type { SelectQueryBuilder } from "kysely";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { isRepoKey } from "../../owners.ts";
 import { queryDb } from "../../db/query-db.ts";
-import { wakeJobs, wakeKey } from "../jobs/index.ts";
+import { deferWakeJobs, wakeJobs, wakeKey } from "../jobs/index.ts";
 import { patchRows } from "./row-patch.ts";
-import { loadSizings } from "./sizes.ts";
-import type { BoundCall, CallActivity, WarmNote, WorkspacePass, WorkspaceMove, WorkspaceRequest, WorkspaceRow, WorkspaceSource, WorkspaceStateName } from "./types.ts";
+import { repoStateOf, repoStateQuery, type StoredToolchain } from "./build-state.ts";
+import { envsColumns, envsOf } from "./envs.ts";
+import { hasWarmTarget, loadSizings } from "./sizes.ts";
+import type { BoundCall, CallActivity, EnvRecord, WarmNote, WorkspacePass, WorkspaceMove, WorkspaceRequest, WorkspaceRow, WorkspaceSource, WorkspaceStateName } from "./types.ts";
 import { LIVE_STATES, POD_STATES } from "./types.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 
@@ -119,21 +122,40 @@ export async function workspaceInUse(db: Db, id: number, nowMs: number): Promise
   return bound.some((c) => c.state === "leased");
 }
 
+const deadlineOf = (r: Pick<WorkspaceRequest, "limits">): number => r.limits?.deadlineSec ?? DEFAULT_WORKSPACE_DEADLINE_SEC;
+
+/** Refuses a request whose repo, base or deadline is invalid. */
+function checkRequest(r: WorkspaceRequest): void {
+  if (!isRepoKey(r.repo)) throw new WorkspaceError(400, "repo must be a repository name");
+  if (!SHA.test(r.baseSha)) throw new WorkspaceError(400, "the base must be a full 40-character commit sha");
+  const d = deadlineOf(r);
+  if (!Number.isInteger(d) || d < 300 || d > 24 * 3600) throw new WorkspaceError(400, "deadlineSec must be 300 to 86400");
+}
+
+/** Refuses environment `id` when it is not a Kubernetes one or is a warm writer (it holds the warm store's write credential, which a workspace must never see). */
+function checkEnv(id: string, env: { kind: string; settings: unknown } | undefined): void {
+  if (env?.kind !== "kubernetes") throw new WorkspaceError(400, `${id} is not a kubernetes environment`);
+  if ((env.settings as { warmWriter?: unknown } | null)?.warmWriter === true) throw new WorkspaceError(400, `${id} is a warm writer environment and takes no workspaces`);
+}
+
+/** The row of request `r`; `warm`: its repository has a warm target, so one with a CI checkout path works there. */
+const requestedRow = (r: WorkspaceRequest, warm: boolean, now: string) => ({
+  repo: r.repo, base_sha: r.baseSha, app: r.app ?? null, env_id: r.envId, state: "requested", state_at: now, limits: JSON.stringify({ deadlineSec: deadlineOf(r) }),
+  owner: r.owner, created_at: now, updated_at: now, layout: r.ciCheckout && warm ? WORKSPACE_LAYOUT_CI : 1, toolchain: r.toolchain,
+});
+
+/** A workspace row to insert in state `requested`. */
+export type NewWorkspace = ReturnType<typeof requestedRow>;
+
 /**
  * Records `requested` workspaces; the launcher creates each volume and pod when the environment has a free slot. Refuses the whole set
- * when a row is invalid, its environment is not a Kubernetes one, or it is a warm writer (it holds the warm store's write credential,
- * which a workspace must never see). A repository with a warm target works at the CI paths. Returns the ids in order.
+ * when a row is invalid or its environment takes no workspaces (checkEnv). A repository with a warm target works at the CI paths.
+ * Returns the ids in order.
  */
 export async function requestWorkspaces(db: Db, rows: WorkspaceRequest[], now: string): Promise<number[]> {
   if (!rows.length) return [];
   const q = queryDb(db), { k } = q;
-  const deadline = (r: WorkspaceRequest): number => r.limits?.deadlineSec ?? DEFAULT_WORKSPACE_DEADLINE_SEC;
-  for (const r of rows) {
-    if (!isRepoKey(r.repo)) throw new WorkspaceError(400, "repo must be a repository name");
-    if (!SHA.test(r.baseSha)) throw new WorkspaceError(400, "the base must be a full 40-character commit sha");
-    const d = deadline(r);
-    if (!Number.isInteger(d) || d < 300 || d > 24 * 3600) throw new WorkspaceError(400, "deadlineSec must be 300 to 86400");
-  }
+  for (const r of rows) checkRequest(r);
   const envIds = [...new Set(rows.map((r) => r.envId))], ciRepos = [...new Set(rows.filter((r) => r.ciCheckout).map((r) => r.repo))];
   const [envs, sizings] = await Promise.all([
     q.all(k.selectFrom("main.build_envs").select(["id", "kind", "settings"]).where(kx.inList(db, "id", envIds))),
@@ -142,15 +164,11 @@ export async function requestWorkspaces(db: Db, rows: WorkspaceRequest[], now: s
   const envOf = new Map(envs.map((e) => [e.id, e]));
   for (const id of envIds) {
     const env = envOf.get(id);
-    if (env?.kind !== "kubernetes") throw new WorkspaceError(400, `${id} is not a kubernetes environment`);
-    let writer = false;
-    try { writer = (JSON.parse(env.settings ?? "null") as { warmWriter?: unknown } | null)?.warmWriter === true; } catch { /* no settings: not a writer */ }
-    if (writer) throw new WorkspaceError(400, `${id} is a warm writer environment and takes no workspaces`);
+    let settings: unknown = null;
+    try { settings = JSON.parse(env?.settings ?? "null"); } catch { /* no settings: not a writer */ }
+    checkEnv(id, env && { kind: env.kind, settings });
   }
-  const values = rows.map((r) => ({
-    repo: r.repo, base_sha: r.baseSha, app: r.app ?? null, env_id: r.envId, state: "requested", state_at: now, limits: JSON.stringify({ deadlineSec: deadline(r) }),
-    owner: r.owner, created_at: now, updated_at: now, layout: r.ciCheckout && sizings.get(r.repo)?.warmTarget !== "none" ? WORKSPACE_LAYOUT_CI : 1, toolchain: r.toolchain,
-  }));
+  const values = rows.map((r) => requestedRow(r, sizings.has(r.repo) && sizings.get(r.repo)!.warmTarget !== "none", now));
   const ids: number[] = [];
   await db.write(async () => {
     // A write may run again (src/db/write-mode.ts): nothing of a try that rolled back is kept.
@@ -158,6 +176,37 @@ export async function requestWorkspaces(db: Db, rows: WorkspaceRequest[], now: s
     for (const part of kx.batches(values)) ids.push(...(await q.all(k.insertInto("main.workspaces").values(part).returning("id"))).map((r) => Number(r.id)));
   });
   return ids;
+}
+
+/**
+ * The stored rows a workspace request for a repo decides from: the environments (without their tasks), the repo's toolchain read,
+ * and whether the repo has a warm target.
+ */
+export type WorkspaceBasis = { envs: EnvRecord[]; toolchain: StoredToolchain | null; warm: boolean };
+
+/** The queries of a WorkspaceBasis besides the environments, for a statement that reads them beside its own; repoBasisOf maps their rows. */
+export const repoBasisColumns = (db: Db, repo: string) => ({
+  repoState: repoStateQuery(db, repo),
+  repoSize: queryDb(db).k.selectFrom("main.build_sizes").select("warm_target").where("repo", "=", repo),
+});
+
+/** The repo's part of its WorkspaceBasis, from repoBasisColumns' rows. Pure. */
+export function repoBasisOf(r: Readonly<Record<keyof ReturnType<typeof repoBasisColumns>, readonly Record<string, unknown>[] | null>>, repo: string): Omit<WorkspaceBasis, "envs"> {
+  const { toolchain, warmBytes } = repoStateOf(r.repoState ?? [], repo);
+  return { toolchain, warm: hasWarmTarget(r.repoSize?.[0]?.warm_target as string | undefined, warmBytes) };
+}
+
+/** The WorkspaceBasis of `repo` as it is now. 1 statement. */
+export async function loadWorkspaceBasis(db: Db, repo: string): Promise<WorkspaceBasis> {
+  const r = await kx.readColumns(db, { envs: envsColumns(db).envs, ...repoBasisColumns(db, repo) }, "build.loadWorkspaceBasis");
+  return { envs: envsOf(r.envs ?? [], [], []), ...repoBasisOf(r, repo) };
+}
+
+/** The row requestWorkspaces inserts for `r`, decided from `basis` with no read; refuses what requestWorkspaces refuses. */
+export function workspaceRowOf(r: WorkspaceRequest, basis: WorkspaceBasis, now: string): NewWorkspace {
+  checkRequest(r);
+  checkEnv(r.envId, basis.envs.find((e) => e.id === r.envId));
+  return requestedRow(r, basis.warm, now);
 }
 
 /**
@@ -172,6 +221,46 @@ export async function moveWorkspaces(db: Db, moves: WorkspaceMove[], now: string
     id: m.id, from: m.from,
     set: { ...m.set, state: m.to, state_at: now, updated_at: now, ...(m.to === "ended" || m.to === "failed" ? { ended_at: now } : {}) },
   })), NUMERIC, leaving.size ? async (moved) => await wakeJobs(db, [...moved].filter((id) => leaving.has(id)).map((id) => wakeKey.workspace(id))) : undefined);
+}
+
+/**
+ * Ends live workspaces whose rows the caller's write has locked, each at its own time: 1 statement, deferred in a pipelined write. The
+ * caller wakes the jobs parked on them (wakeKey.workspace), which moveWorkspaces does itself.
+ */
+export async function endHeldWorkspaces(db: Db, rows: readonly { id: number; at: string }[]): Promise<void> {
+  if (!rows.length) return;
+  const q = queryDb(db);
+  const update = (q.k.updateTable("main.workspaces") as any).from(kx.valuesTable(db, rows, { id: "bigint", at: "text" }, "v"))
+    .set((eb: kx.Eb) => ({ state: "ended", state_at: eb.ref("v.at"), updated_at: eb.ref("v.at"), ended_at: eb.ref("v.at") }))
+    .where((eb: kx.Eb) => eb.and([eb("workspaces.id", "=", eb.ref("v.id")), eb("workspaces.state", "in", LIVE_STATES)]));
+  if (q.defers()) await q.defer(update); else await q.run(update);
+}
+
+/**
+ * Ends the live ones of workspaces `ids`, whatever live state each is in, and wakes the jobs parked on their ready waits in the same
+ * transaction. `freed`: one of them held a slot, or was parked and counted as about to resume, so the items waiting for a slot are
+ * due a check (src/build/core-events.ts workspaceFreed). On Postgres one statement, then the wake.
+ */
+export async function endWorkspaces(db: Db, ids: readonly number[], now: string): Promise<{ ended: Set<number>; freed: boolean }> {
+  if (!ids.length) return { ended: new Set(), freed: false };
+  const q = queryDb(db);
+  const set = { state: "ended", state_at: now, updated_at: now, ended_at: now };
+  const live = q.k.selectFrom("main.workspaces").select(["id", "state"]).where(kx.inList(db, "id", ids, "bigint")).where("state", "in", LIVE_STATES).orderBy("id");
+  const rows = await retryRows(db, () => atomically(db, 3, async () => {
+    let was: { id: number; state: string }[];
+    if (db.dialect === "postgres") {
+      was = await q.all((q.k as any).with("was", () => live.forUpdate()).updateTable("main.workspaces").from("was").set(set)
+        .whereRef("workspaces.id", "=", "was.id").returning(["was.id", "was.state"]));
+    } else {
+      was = await q.all(live);
+      if (was.length) await q.run(q.k.updateTable("main.workspaces").set(set).where(kx.inList(db, "id", was.map((w) => w.id), "bigint")));
+    }
+    const keys = was.map((w) => wakeKey.workspace(Number(w.id)));
+    if (db.defers()) await deferWakeJobs(db, keys);
+    else await wakeJobs(db, keys);
+    return was;
+  }));
+  return { ended: new Set(rows.map((r) => Number(r.id))), freed: rows.some((r) => r.state === "parked" || (POD_STATES as readonly string[]).includes(r.state)) };
 }
 
 /** The states a workspace starts in: a ready wait goes on while it is in one. */
@@ -229,6 +318,20 @@ export async function liveBoundCalls(db: Db, rows: readonly Pick<WorkspaceRow, "
     l.push({ id, state: s, alone: primary.has(id), queuedSince: s === "queued" ? (c.queued_since === null ? since : Number(c.queued_since)) : null, leasedSince: s === "leased" ? (c.leased_at === null ? since : Number(c.leased_at)) : null });
   }
   return out;
+}
+
+/**
+ * The queued or leased calls bound to workspaces `ids` and to those of the id subquery `idsFrom`, as liveBoundCalls binds them: the
+ * call a workspace names as its session's is that workspace's, whatever workspace_id it carries. Each call once. 1 statement.
+ */
+export async function openCallsOfWorkspaces(db: Db, src: { ids: readonly number[]; idsFrom: SelectQueryBuilder<any, any, { id: number }> }): Promise<{ id: number; workspaceId: number }[]> {
+  const q = queryDb(db);
+  const named = q.k.selectFrom(kx.jsonEach(db, kx.json(src.ids), "e", "bigint")).select("e.value as id").union(src.idsFrom as any);
+  const w = q.k.with("w", () => q.k.selectFrom("main.workspaces").select(["id", "remote_call_id"]).where("id", "in", named as any));
+  const rows = await q.all(w.selectFrom("w").innerJoin("main.remote_calls as c", "c.workspace_id", "w.id").select((eb) => ["c.id", "w.id as ws", eb.lit(0).as("own")]).where("c.state", "in", LIVE_CALL)
+    .unionAll(q.k.selectFrom("w" as any).innerJoin("main.remote_calls as c", "c.id", "w.remote_call_id").select((eb: any) => ["c.id", "w.id as ws", eb.lit(1).as("own")]).where("c.state", "in", LIVE_CALL) as any)
+    .orderBy("own"));
+  return [...new Map(rows.map((r) => [Number(r.id), { id: Number(r.id), workspaceId: Number(r.ws) }])).values()];
 }
 
 const LIVE_CALL = ["queued", "leased"] as const;

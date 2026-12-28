@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { addResolution } from "../src/data/landing/index.ts";
 import { exec, Git } from "../src/github/git.ts";
 import type { RepairFetch } from "../src/build/clone-repair.ts";
+import { keepUnpushed } from "../src/build/clone-commit.ts";
 import { BatchGit } from "../src/merge/batch-git.ts";
 import { buildBurst, type BuildPr } from "../src/merge/train/build.ts";
 import { answerQuestion, insertQuestion } from "../src/data/item/index.ts";
@@ -219,6 +220,17 @@ both("a car whose PRs pin one upstream at different commits is repinned once, to
   assert.equal(await file(tip, "Cargo.toml"), manifest(u3, "serde = \"1\"\n"), "pinned once at the highest needed commit, #2's other change kept");
   assert.equal(await file(tip, "Cargo.lock"), lock(u3));
   for (const c of [a, b]) assert.ok(await isAncestor(c, tip), "contributors' commits stay in");
+
+  // The repin commit was kept before the record said done: a pass in a process with another clone takes it from the database
+  // instead of repeating the lockfile rebuild.
+  await keepUnpushed(db, git, "app", car.tip, { on: [] });
+  const other = new BatchGit(exec, mkdtempSync(join(SCRATCH, "train-other-")), "app");
+  await other.init();
+  assert.ok(!await other.hasCommit(tip));
+  const again = await advanceRepin({ ...env, git: other }, car.tip);
+  assert.deepEqual(again.kind === "done" && again.tip, tip);
+  assert.ok(await other.hasCommit(tip), "the other clone has the repin commit");
+  assert.equal(queued.length, 1, "no second lockfile rebuild");
 });
 
 both("a lockfile rebuild that fails the same way for new targets stops queueing rebuilds and asks; a yes or a repin that works counts again", async ({ db }) => {
@@ -392,7 +404,7 @@ both("a pin conflict in a member crate's manifest, with no lockfile, is repinned
   assert.match(await file((done as { tip: string }).tip, "crates/x/Cargo.toml"), new RegExp(`rev = "${u3}"`), "#2's pin is not lost to #1's");
 });
 
-both("a repin's lock command names the moved dependencies but not the crates a [patch] on the upstream replaces", async ({ db }) => {
+both("a repin's lock command names no package, and a lockfile kept from an older lock command is not used again", async ({ db }) => {
   const { git, commit } = await repo();
   const { up, ups: [u1, u2, u3] } = await upstream();
   const manifest = (rev: string) => `[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\nlibs = { git = "https://github.com/acme/libs", rev = "${rev}" }\n\n[patch.crates-io]\npdf = { git = "https://github.com/acme/libs", rev = "${rev}" }\n`;
@@ -410,9 +422,18 @@ both("a repin's lock command names the moved dependencies but not the crates a [
   const built = await buildBurst(git, { repo: "app", base: main, who: WHO, resolution: async () => null, repin: repinHook(env), layers: [[{ number: 1, head: a }, { number: 2, head: b }]] });
   assert.ok(built.cars[0]!.held, "the car waits for its repin");
   assert.equal(queued.length, 1);
-  // cargo refuses `-p pdf` once the patch's rev moved ("did not match any packages"); the update re-resolves it anyway.
-  assert.match(queued[0]!, /'-p' 'libs'/, "the moved dependency is updated");
-  assert.doesNotMatch(queued[0]!, /'pdf'/, "the patched crate is not named");
+  // `cargo update -p` would also choose again which locked version an untouched package uses, and it refuses a patched crate's name.
+  assert.doesNotMatch(queued[0]!, /'-p'/, "no package is named");
+
+  const again = async (rules: number | undefined) => {
+    const row = (await loadCarRepin(db, "app", built.cars[0]!.tip))!;
+    await addCarRepin(db, { repo: "app", from: row.from, plan: { ...row.plan, lockRules: rules }, taskId: 42, state: "pending", at: AT });
+    await buildBurst(git, { repo: "app", base: main, who: WHO, resolution: async () => null, repin: repinHook(env), layers: [[{ number: 1, head: a }, { number: 2, head: b }]] });
+    return queued.length;
+  };
+  const current = (await loadCarRepin(db, "app", built.cars[0]!.tip))!.plan.lockRules;
+  assert.equal(await again(current), 1, "the same car waits for the rebuild that runs");
+  assert.equal(await again(undefined), 2, "a rebuild by the older command is made again");
 });
 
 both("a conflicting `rev` outside the dependency tables is not taken from the car's side: the PR goes to conflict resolution", async ({ db }) => {

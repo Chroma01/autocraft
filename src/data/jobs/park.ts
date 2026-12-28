@@ -189,8 +189,8 @@ export async function notifyWakes(db: Db, keys: readonly string[]): Promise<void
 
 /**
  * wakeJobs as writes deferred in the open pipelined write (QueryDb.defer, Postgres): each a statement of its own, sent after the
- * statements queued before it; a dispatched job's NOTIFY goes from the statement itself (pg_notify, delivered at the commit as
- * Db.notify's is). The woken count is not known when it returns.
+ * statements queued before it; a dispatched job's NOTIFY and those of WAKE_CHANNEL go from the statement itself (pg_notify,
+ * delivered at the commit as Db.notify's is). The woken count is not known when it returns.
  */
 export async function deferWakeJobs(db: Db, keys: readonly string[]): Promise<void> {
   const list = [...new Set(keys)].filter((k) => KEY.test(k));
@@ -198,9 +198,10 @@ export async function deferWakeJobs(db: Db, keys: readonly string[]): Promise<vo
   const k = q.k as any;
   const at = new Date().toISOString();
   for (const part of kx.batches(list.map((key) => ({ key })))) {
+    const told = kx.pgNotifies(WAKE_CHANNEL, wakePayloads(part.map((p) => p.key)));
     await q.defer(k.with("w", () => k.updateTable("jobs").set(woken(at)).where("state", "=", "waiting")
       .where((eb: kx.AnyEb) => eb.or(part.map((p) => kx.like(db, "wake_key", eb.val(`%|${p.key}|%`))))).returning("dispatched_at"))
-      .selectNoFrom((eb: kx.AnyEb) => [eb.selectFrom("w").select(kx.pgNotify(JOBS_READY_CHANNEL).as("n")).where("w.dispatched_at", "is not", null).limit(1).as("notified")]));
+      .selectNoFrom((eb: kx.AnyEb) => [eb.selectFrom("w").select(kx.pgNotify(JOBS_READY_CHANNEL).as("n")).where("w.dispatched_at", "is not", null).limit(1).as("notified"), ...told]));
   }
 }
 

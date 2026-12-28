@@ -100,9 +100,9 @@ export async function emitMirrorChanges(db: Db, keys: ItemKey[], before: MirrorB
 
 /**
  * In a sync write, after saveItems: the item events of what it changed (`saved`), stored with the write, and the links it moves,
- * found again once it committed. `core`: coreView, read before the write.
+ * found again once it committed. `core`: coreView, read before the write. `inOrder`: a background page's (emitOn).
  */
-export async function emitSaved(db: Db, keys: ItemKey[], saved: SavedItems, core: CoreView): Promise<void> {
+export async function emitSaved(db: Db, keys: ItemKey[], saved: SavedItems, core: CoreView, o: { inOrder?: boolean } = {}): Promise<void> {
   const side = (pick: "before" | "after"): Seen => {
     const items = new Map<string, ItemSeen>([...saved[pick]].map(([ref, r]) => [ref, seenOf(r)]));
     const comments = new Map<string, CommentSeen[]>([...saved.comments].map(([ref, c]) => [ref, pick === "before" ? c.before.map((id) => ({ id, author: null, at: null })) : c.after.map((x) => ({ id: x.id, author: x.author, at: x.created_at }))]));
@@ -110,7 +110,7 @@ export async function emitSaved(db: Db, keys: ItemKey[], saved: SavedItems, core
     for (const [ref, g] of saved.gates) if (g[pick]) opinions.set(ref, opinionsOf(g[pick]!));
     return { items, comments, opinions };
   };
-  await hand(db, changes(keys, { ...side("before"), withComments: new Set(saved.comments.keys()) }, side("after"), core), (events) => emitOn(db, events));
+  await hand(db, changes(keys, { ...side("before"), withComments: new Set(saved.comments.keys()) }, side("after"), core), (events) => emitOn(db, events, o));
 }
 
 /**
@@ -240,10 +240,10 @@ const mergeableOf = (m: string | null): "mergeable" | "conflicting" | "unknown" 
  * CONFLICTING when another lands changes only that) and the time of the read, so a reading that repeats an earlier one after
  * another came between (red, a rerun pending, red again) is a new event.
  */
-export async function emitChecks(db: Db, rows: { repo: string; number: number; head_oid: string; overall: string; checks: string; mergeable?: string | null; merge_state?: string | null; read_at: string }[]): Promise<void> {
-  if (!rows.length || !(await freshConfig(db, [SETTINGS.coreV2.name])).coreV2) return;
+export async function emitChecks(db: Db, rows: { repo: string; number: number; head_oid: string; overall: string; checks: string; mergeable?: string | null; merge_state?: string | null; read_at: string }[], more: readonly ItemEvent[] = []): Promise<void> {
+  if (!(rows.length + more.length) || !(await freshConfig(db, [SETTINGS.coreV2.name])).coreV2) return;
   const at = new Date().toISOString();
-  await emit(db, ...rows.map((r): ItemEvent => ({ item: { repo: r.repo, number: r.number }, at, key: `checks:${r.head_oid}:${r.overall}:${hash(r.checks)}:${r.mergeable ?? ""}:${r.merge_state ?? ""}:${r.read_at}`, kind: "checks-changed", head: r.head_oid })));
+  await emit(db, ...rows.map((r): ItemEvent => ({ item: { repo: r.repo, number: r.number }, at, key: `checks:${r.head_oid}:${r.overall}:${hash(r.checks)}:${r.mergeable ?? ""}:${r.merge_state ?? ""}:${r.read_at}`, kind: "checks-changed", head: r.head_oid })), ...more);
 }
 
 function hash(s: string): string {

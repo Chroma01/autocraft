@@ -1,12 +1,15 @@
 // An in-process stand-in for Postgres LISTEN/NOTIFY on a SQLite test handle, whose own `listen` returns null (its processes poll):
 // the returned handle's `listen` and `notify` share one bus, so code that waits on notifications (the job wakes, the workspace
 // relay) runs its listening path in a SQLite test. A notify inside a write transaction is delivered after its commit, as Postgres
-// sends it; every subscription is listening at once. A Postgres handle, which has the real thing, is returned as it is.
+// sends it; every subscription is listening at once. Handles given the same `bus` hear each other, as two processes on one Postgres
+// database do. A Postgres handle, which has the real thing, is returned as it is.
 import type { Db, ListenOptions, Subscription } from "../../src/db/index.ts";
 
-export function withLocalNotify<T extends Db>(db: T): T {
+/** The subscribers by channel. */
+export type LocalBus = Map<string, Set<(payload: string | null) => void>>;
+
+export function withLocalNotify<T extends Db>(db: T, subs: LocalBus = new Map()): T {
   if (db.dialect === "postgres") return db;
-  const subs = new Map<string, Set<(payload: string | null) => void>>();
   const deliver = (channel: string, payload: string): void => {
     // After the current turn, as a notification arrives on its own connection.
     setImmediate(() => { for (const fn of [...(subs.get(channel) ?? [])]) fn(payload); });

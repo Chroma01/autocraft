@@ -31,7 +31,7 @@ async function serve(): Promise<void> {
   }
   const { url, close } = started;
   console.log(`dashboard listening on ${url}${config.devAuth ? " (development sign-in)" : ""}`);
-  // The `dashboard` and `mcp` paths' minutes and this process's reading (src/db/path-meter.ts), written once a minute and at the stop.
+  // The `dashboard`, `mcp` and `mcp-task` paths' minutes and this process's reading (src/db/path-meter.ts), written once a minute and at the stop.
   const paths = startPathFlush(db, "dashboard");
   const stop = () => void close().then(async () => {
     await paths.stop();

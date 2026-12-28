@@ -5,7 +5,7 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { retryRows } from "../../db/rows.ts";
 import { parallelRuns } from "../../build/pods.ts"; // value import of a pure function, only called inside loadCiStop
-import { loadLogTails } from "./artifacts.ts";
+import { loadStepTails, logTailKey } from "./artifacts.ts";
 import { byteLen } from "./rows.ts";
 import { loadTasks } from "./tasks-load.ts";
 
@@ -238,7 +238,7 @@ export async function loadTaskLog(db: Db, taskId: number, maxBytes: number): Pro
  *
  * `failed`: every failed step (a non-zero or missing exit, a timeout or out of memory) in plan order, each with the end of its own
  * log. The steps share `maxBytes`: once it is used up `cut` is set and no further step is read. Null when no ended run with a build
- * is known there. 2 statements (3 when no run carries `checkId`), and 2 per failed step read.
+ * is known there. 2 statements (3 when no run carries `checkId`), and 2 in one wave for the logs.
  */
 export async function loadCiStop(db: Db, o: { repo: string; head: string; checkId: string | null; maxBytes: number }): Promise<{ stoppedAt: string | null; stoppedRun?: string[]; failed: { step: string; text: string }[]; cut: boolean } | null> {
   const q = queryDb(db);
@@ -258,10 +258,10 @@ export async function loadCiStop(db: Db, o: { repo: string; head: string; checkI
   const stoppedAt = stoppedRun?.at(-1) ?? first?.step ?? task.plan.find((p) => !done.has(p.name))?.name ?? null;
   const failed: { step: string; text: string }[] = [];
   let left = o.maxBytes, cut = false;
+  const tails = await loadStepTails(db, bad.map((b) => ({ id, step: b.step })), { maxBytes: o.maxBytes });
   for (const b of bad) {
-    const text = (await loadLogTails(db, [{ id, step: b.step }], { maxBytes: left })).get(id)?.text ?? "";
-    failed.push({ step: b.step, text });
-    const size = Buffer.byteLength(text);
+    const whole = tails.get(logTailKey(id, b.step))?.text ?? "", size = Buffer.byteLength(whole);
+    failed.push({ step: b.step, text: size > left ? Buffer.from(whole).subarray(-left).toString("utf8") : whole });
     if (size >= left) { cut = true; break; }
     left -= size;
   }

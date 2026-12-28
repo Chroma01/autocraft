@@ -114,8 +114,10 @@ export interface PgOptions {
   statementTimeoutMs?: number;
   /** The app schema of a scoped handle (src/db/scoped.ts): its connections put the scoped views first on the search path. */
   scope?: string;
-  /** How long a transaction may sit idle before the server ends its session; 0 for no limit. Default 60 s. */
+  /** How long a transaction may sit idle before the server ends its session; 0 for no limit. Default 10 s. */
   idleInTransactionMs?: number;
+  /** How long the pool keeps an unused connection open; 0 until the handle closes. pg-pool's default is 10 s. */
+  idleConnectionMs?: number;
   /** Write statements outside a transaction run without the writer lock (ConnectOptions.rowWrites). */
   rowWrites?: boolean;
 }
@@ -529,6 +531,7 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
   const pool = new pg.Pool({
     connectionString: pgConnectionString(opts.scope ? scopedUrl(url, opts.scope) : url),
     max: POOL_MAX[opts.role],
+    ...(opts.idleConnectionMs !== undefined && { idleTimeoutMillis: opts.idleConnectionMs }),
     // A large limit on the wait for a free connection, several times the answer limit: a waiter behind several holders waits
     // for all of them, so a limit of one answer per waiter fails a queue of short holders. It stays a backstop for a holder
     // that does not end (a transaction held across a network call, a load that waits for the connection its caller holds).
@@ -1203,7 +1206,7 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
         // In a pipelined transaction the batch goes by itself, after what the pipe holds (drainPipe): as one gathered part its
         // several results would be read as one statement's.
         const exec = pipes.has(tx) ? rawRuns.get(conn) ?? conn.executeQuery.bind(conn) : conn.executeQuery.bind(conn);
-        const unbound = boundAnswer(text, answerFor(parts.length, tx));
+        const unbound = boundAnswer(text, tx.answerMs ?? answerFor(parts.length, tx));
         try {
           return (await exec(raw(text))).rows as unknown as Pg.QueryResult[];
         } catch (e) {

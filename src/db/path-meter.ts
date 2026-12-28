@@ -17,43 +17,50 @@ import { addStats, timeRoundTrip } from "../data/jobs/stats.ts";
 import type { StatRow } from "../data/jobs/types.ts";
 
 /**
- * A path: `targetMs`, the queue age its units should stay under (null: reported without a target; the `path-queue` health check
- * warns after 5 minutes over it and fails after 15); `budget`, the round trips per unit it should stay under (null: none; the
- * `path-trips` check warns when it runs over twice that for 10 minutes); `units`, what it counts as a unit.
+ * The most database round trips one job may cost, whatever the number of items it handles; 1 to 5 is typical.
+ * jobs.db_round_trips adds up the job's runs that returned; a run that was stopped or killed records none.
+ * A job over it is a bug to fix: it is never stopped for it, but its log says so, the `job-trips` health check fails, and
+ * test/budgets/job-trips.test.ts holds every job type to it. No path's budget per unit is above it either.
  */
-export type PathDef = { targetMs: number | null; budget: number | null; units: string };
+export const JOB_TRIPS_LIMIT = 20;
 
 /**
- * The paths. The budgets are first settings read from the code (what one unit costs when nothing goes wrong, with room); they
- * are to be set again from the first production readings.
+ * A path: `targetMs`, the queue age its units should stay under (null: reported without a target; the `path-queue` health check
+ * warns after 5 minutes over it and fails after 15); `budget`, the round trips per unit it should stay within (at most
+ * JOB_TRIPS_LIMIT; the `path-trips` check warns when it runs over that for 10 minutes); `units`, what it counts as a unit.
  */
+export type PathDef = { targetMs: number | null; budget: number; units: string };
+
+/** The paths. A budget below JOB_TRIPS_LIMIT is what one unit costs when nothing goes wrong, with room. */
 export const PATHS: Readonly<Record<string, PathDef>> = {
-  commands: { targetMs: 10_000, budget: 40, units: "commands settled (age from the comment)" },
-  "delivery-check": { targetMs: null, budget: null, units: "delivery checks" },
+  commands: { targetMs: 10_000, budget: JOB_TRIPS_LIMIT, units: "commands settled (age from the comment)" },
+  "delivery-check": { targetMs: null, budget: JOB_TRIPS_LIMIT, units: "delivery checks" },
   rereads: { targetMs: 60_000, budget: 10, units: "items read again (age from the request)" },
   "new-items": { targetMs: 60_000, budget: 10, units: "new items queued (age from GitHub's created_at)" },
   "poll-page": { targetMs: null, budget: 3, units: "items of a poll page" },
   // The sync lanes of the periodic process (src/sync/lanes.ts): their rounds, with the lane's queue age as the oldest.
-  "lane:reread": { targetMs: 60_000, budget: null, units: "items read again (queue age: the oldest request the drain takes first)" },
-  "lane:bulk": { targetMs: null, budget: null, units: "rounds: a poll pass, and a reconcile when one is due (queue age: since the previous round started)" },
-  "lane:chores": { targetMs: null, budget: null, units: "rounds of the chores (queue age: since the previous round started)" },
+  "lane:reread": { targetMs: 60_000, budget: JOB_TRIPS_LIMIT, units: "items read again (queue age: the oldest request the drain takes first)" },
+  "lane:bulk": { targetMs: null, budget: JOB_TRIPS_LIMIT, units: "rounds: a poll pass, and a reconcile when one is due (queue age: since the previous round started)" },
+  "lane:chores": { targetMs: null, budget: JOB_TRIPS_LIMIT, units: "rounds of the chores (queue age: since the previous round started)" },
   "reconcile-page": { targetMs: null, budget: 3, units: "items of a reconcile page" },
-  "core-inbox": { targetMs: 60_000, budget: 20, units: "inbox events applied (age from storing)" },
-  "core-item": { targetMs: 60_000, budget: 20, units: "items re-checked by time (age from when their wait came due)" },
+  "core-inbox": { targetMs: 60_000, budget: JOB_TRIPS_LIMIT, units: "inbox events applied (age from storing)" },
+  "core-item": { targetMs: 60_000, budget: JOB_TRIPS_LIMIT, units: "items re-checked by time (age from when their wait came due)" },
   "core-sweep": { targetMs: null, budget: 5, units: "items swept" },
-  "task-claim": { targetMs: 60_000, budget: 40, units: "tasks claimed (age from their job's request)" },
-  "task-finish": { targetMs: null, budget: 40, units: "task runs ended" },
-  effects: { targetMs: null, budget: 20, units: "effects sent (age from due)" },
-  dashboard: { targetMs: null, budget: 30, units: "requests" },
-  mcp: { targetMs: null, budget: 60, units: "requests" },
+  "task-claim": { targetMs: 60_000, budget: JOB_TRIPS_LIMIT, units: "tasks claimed (age from their job's request)" },
+  "task-finish": { targetMs: null, budget: JOB_TRIPS_LIMIT, units: "task runs ended" },
+  effects: { targetMs: null, budget: JOB_TRIPS_LIMIT, units: "effects sent (age from due)" },
+  dashboard: { targetMs: null, budget: JOB_TRIPS_LIMIT, units: "requests" },
+  mcp: { targetMs: null, budget: JOB_TRIPS_LIMIT, units: "requests" },
+  "mcp-task": { targetMs: null, budget: JOB_TRIPS_LIMIT, units: "requests of Task Runners and of the model calls they run" },
+  "tool-host": { targetMs: null, budget: JOB_TRIPS_LIMIT, units: "the workspace tool host's passes, wakes and tool calls" },
 };
 /** Round trips one repo's merge pass costs when no car moves: its reads, its place writes and its lane's release (test/budgets/merge-pass.test.ts). */
 export const MERGE_PASS_TRIPS = 10;
 /** Paths named with a suffix: a repo's merge pass, a planner lane. */
 export const PATH_PREFIXES: Readonly<Record<string, PathDef>> = {
   "merge:": { targetMs: null, budget: MERGE_PASS_TRIPS, units: "passes of the repo's merge lane (age from when the lane came due)" },
-  "planner:": { targetMs: null, budget: null, units: "candidates the lane found" },
-  "chore:": { targetMs: null, budget: null, units: "what the chore handled (heads, items, repos; a due chore that ran counts 1)" },
+  "planner:": { targetMs: null, budget: JOB_TRIPS_LIMIT, units: "candidates the lane found" },
+  "chore:": { targetMs: null, budget: JOB_TRIPS_LIMIT, units: "what the chore handled (heads, items, repos; a due chore that ran counts 1)" },
 };
 /** The paths of the sync chores, one per chore (`chore:main-ci`, `chore:activity`; src/mirror.ts syncChores). */
 export const CHORE_PREFIX = "chore:";

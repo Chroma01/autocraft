@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { causeHolds, next } from "../src/item/next.ts";
 import { ciSummary } from "../src/item/facts.ts";
+import { parseChecks } from "../src/github/pr-checks.ts";
 import type { CiFacts, ItemRow, Next, PrFacts, Question } from "../src/item/contract.ts";
 import { delayed } from "../src/item/line.ts";
 import { waitsDue } from "../src/data/item/index.ts";
@@ -102,6 +103,54 @@ test("an approved PR whose head's checks were never read waits on the CI read wi
   // Once read green at the head, the item leaves CI behind.
   const green = next(pr(at(250), summaryOf({ head: HEAD, overall: "success", checks: [{ name: "build", state: "success" }, { name: "Full validation", state: "skipped" as never }] })));
   assert.ok(!(green.type === "wait" && green.wait.kind === "ci") && green.type !== "ask", `green CI moves on: ${green.type}: ${green.why}`);
+});
+
+test("a PR whose workflow runs skipped every job goes to the merge train; one no workflow looked at, or whose runs go on, waits for CI", () => {
+  type Node = { __typename: string; name: string; status: string; conclusion: string | null; checkSuite?: { workflowRun: { databaseId: number } } };
+  const run = { workflowRun: { databaseId: 7 } };
+  const job = (name: string, conclusion: string | null = "SKIPPED"): Node => ({ __typename: "CheckRun", name, status: conclusion ? "COMPLETED" : "QUEUED", conclusion, checkSuite: run });
+  const bot: Node = { __typename: "CheckRun", name: "review bot", status: "COMPLETED", conclusion: "SKIPPED" };
+  // The checks as the sync reads them from GitHub, then the item step's decision past the report bound.
+  type Run = { status: string; conclusion: string | null; workflowRun: { databaseId: number } };
+  const read = (nodes: Node[], suite: string, more: Run[] = []) => parseChecks(REPO, { p7: {
+      number: 7, state: "OPEN", isDraft: false, headRefOid: HEAD, mergeable: "MERGEABLE", maintainerCanModify: true,
+      commits: { nodes: [{ commit: { oid: HEAD, checkSuites: { nodes: [{ status: suite, conclusion: null, ...run }, ...more] }, statusCheckRollup: { contexts: { nodes: nodes } } } }] },
+    } })[0]!;
+  const decided = (nodes: Node[], suite = "COMPLETED", more: Run[] = []): Next => {
+    const got = read(nodes, suite, more);
+    return next(pr(at(120), ciSummary({ head: HEAD, stored: { head: HEAD, overall: got.overall, checks: got.checks }, optional: ["SonarCloud Code Analysis"], noCi: false, carTests: true, approvedRunsPending: false })));
+  };
+  const waitsForCi = (n: Next): boolean => n.type === "wait" && n.wait.kind === "ci";
+  const batch = decided([job("gate"), job("lint"), bot]);
+  assert.ok(!waitsForCi(batch) && batch.type !== "ask", `the car tests it: ${batch.type}: ${batch.why}`);
+  assert.ok(waitsForCi(decided([bot])), "a review bot's skipped check is no workflow run");
+  // An app check on the optional list, ended or still running, is read as if it had not run.
+  for (const conclusion of ["SUCCESS", "FAILURE", null]) {
+    const app: Node = { __typename: "CheckRun", name: "SonarCloud Code Analysis", status: conclusion ? "COMPLETED" : "IN_PROGRESS", conclusion };
+    const n = decided([job("gate"), app]);
+    assert.ok(!waitsForCi(n) && n.type !== "ask", `an optional check that reads ${conclusion ?? "running"} holds nothing: ${n.type}: ${n.why}`);
+  }
+  assert.ok(waitsForCi(decided([job("gate"), job("lint", null)])), "a job still to run is waited for");
+  assert.ok(waitsForCi(decided([job("gate")], "QUEUED")), "a workflow run that has not reported its jobs yet is waited for");
+  // A run that failed before it made a job shows no check: only its suite says so.
+  assert.ok(waitsForCi(decided([job("gate")], "COMPLETED", [{ status: "COMPLETED", conclusion: "STARTUP_FAILURE", workflowRun: { databaseId: 8 } }])), "a workflow that failed to start is not skipped");
+  assert.ok(!waitsForCi(decided([job("gate")], "COMPLETED", [{ status: "COMPLETED", conclusion: "CANCELLED", workflowRun: { databaseId: 8 } }])), "a replaced run holds nothing");
+  // GitHub returns a page of the head's runs and checks: a full one may leave out the run or check that failed.
+  const skippedRuns = Array.from({ length: 100 }, (_, i): Run => ({ status: "COMPLETED", conclusion: "SKIPPED", workflowRun: { databaseId: 10 + i } }));
+  assert.ok(waitsForCi(decided([job("gate")], "COMPLETED", skippedRuns)), "a full page of runs may lack a failed one");
+  // The query asks for 20 runs, `read` adds the first one: 19 more fill the page, 18 do not.
+  assert.ok(waitsForCi(decided([job("gate")], "COMPLETED", skippedRuns.slice(0, 19))), "a page of exactly 20 runs may lack a failed one");
+  const short = decided([job("gate")], "COMPLETED", skippedRuns.slice(0, 18));
+  assert.ok(!waitsForCi(short) && short.type !== "ask", `19 runs are the whole reading: ${short.type}: ${short.why}`);
+  assert.ok(waitsForCi(decided([job("gate", "NEUTRAL")])), "a neutral check is not a job the workflow skipped");
+  assert.ok(waitsForCi(decided(Array.from({ length: 100 }, (_, i) => job(`job ${i}`)))), "a full page of checks may lack a failed one");
+  // Past the settle bound a stuck check is dropped and the stored overall no longer counts (facts.ts settledSum).
+  const settled = (suite: string): string => {
+    const got = read([job("gate"), { ...bot, status: "IN_PROGRESS", conclusion: null }], suite);
+    return ciSummary({ head: HEAD, stored: { head: HEAD, overall: "none", checks: got.checks.filter((c) => c.state !== "pending") }, optional: [], noCi: false, carTests: true, approvedRunsPending: false }).state;
+  };
+  assert.equal(settled("COMPLETED"), "green", "a stuck app check does not hold a head whose workflows ended");
+  assert.equal(settled("IN_PROGRESS"), "unreported", "a dropped check does not stand in for a workflow run that goes on");
 });
 
 test("a CI-read wait on an unread head comes due at the end of its report bound, and not before", async () => {

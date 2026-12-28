@@ -57,19 +57,22 @@ both("claimJob takes a queued dupes job while a dupes-compare job runs: the two 
   return { mutexSteps: rules.mutexSteps, claimed };
 });
 
-both("up to three merge jobs run at once, and one sweep", async (db) => {
-  const { STEPS, claimRulesOf } = await import("../../src/runner/steps.ts");
+both("merge jobs run beside each other, one per repo and up to their limit, and one sweep", async (db) => {
+  const { MERGE_JOBS_AT_ONCE, STEPS, claimRulesOf } = await import("../../src/runner/steps.ts");
   const { jobBlock, wantOf } = await import("../../src/runner/concurrency.ts");
   const steps = new Map(STEPS.map((s) => [s.name, s]));
-  const starts = async (step: string) => {
-    const [queued] = await seedJobs(db, [{ step, repo: null }]);
-    const free = (await jobBlock(db, steps, wantOf(step, {}), { states: ["running"], mutex: true })) === null;
-    const claimed = (await claimJob(db, { ...claimRulesOf({ step, repo: null, params: "{}" }, steps.get(step)!, steps, Infinity, "/tmp/x.log"), id: queued!, holder: "test:1" })) !== null;
+  const starts = async (step: string, repo: string | null = null) => {
+    const params: Record<string, string> = repo ? { repo } : {};
+    const [queued] = await seedJobs(db, [{ step, repo, params }]);
+    const free = (await jobBlock(db, steps, wantOf(step, params), { states: ["running"], mutex: true, cap: 1 })) === null;
+    const claimed = (await claimJob(db, { ...claimRulesOf({ step, repo, params: JSON.stringify(params) }, steps.get(step)!, steps, 1, "/tmp/x.log"), id: queued!, holder: "test:1" })) !== null;
     return { free, claimed };
   };
-  const results = { merge: [await starts("merge"), await starts("merge"), await starts("merge"), await starts("merge")], sweep: [await starts("sweep"), await starts("sweep")] };
   const yes = { free: true, claimed: true }, no = { free: false, claimed: false };
-  assert.deepEqual(results, { merge: [yes, yes, yes, no], sweep: [yes, no] });
+  const results = { same: [await starts("merge", "r0"), await starts("merge", "r0")], sweep: [await starts("sweep"), await starts("sweep")] };
+  assert.deepEqual(results, { same: [yes, no], sweep: [yes, no] });
+  for (let i = 1; i < MERGE_JOBS_AT_ONCE; i++) assert.deepEqual(await starts("merge", `r${i}`), yes, `repo ${i}`);
+  assert.deepEqual(await starts("merge", "one-more"), no);
   return results;
 });
 

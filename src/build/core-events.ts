@@ -64,11 +64,17 @@ export async function toolchainImageChanged(db: Db, toolchains: readonly string[
   }
 }
 
+/** The re-check of the items waiting for a workspace pod of one of the tracked `repos`, once a workspace left its slot; null for no repo. */
+export function capacityFreed(repos: Iterable<string>): RecheckEvent | null {
+  const keys = [...repos].map((repo): RecheckKey => ({ kind: "pod", ref: refs.pool("workspace", repo) }));
+  return keys.length ? { kind: "capacity-freed", at: new Date().toISOString(), keys } : null;
+}
+
 /** A workspace left its slot (parked, ended or failed): the items waiting for a workspace pod of a tracked repo are re-run. */
 export async function workspaceFreed(db: Db): Promise<void> {
   try {
-    const keys = [...(await loadTrackedRepos(db)).keys()].map((repo): RecheckKey => ({ kind: "pod", ref: refs.pool("workspace", repo) }));
-    if (keys.length) await emit(db, { kind: "capacity-freed", at: new Date().toISOString(), keys });
+    const event = capacityFreed((await loadTrackedRepos(db)).keys());
+    if (event) await emit(db, event);
   } catch (e) {
     note("workspace capacity re-check", e);
   }

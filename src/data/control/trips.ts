@@ -141,14 +141,17 @@ export async function resumeTrips(db: Db, keys: string[], by: string): Promise<{
 
 /**
  * Clears each active break whose expiry has passed (`cleared_by` the pipeline, one `stage-expire` audit row each) and wakes the
- * queue; returns them. The read side (tripsQuery) already stops such a break from pausing, so this only tidies the rows.
+ * queue; returns them. The read side (tripsQuery) already stops such a break from pausing, so this only tidies the rows. With none to
+ * clear, the usual case, it is one read.
  */
 export async function expireTrips(db: Db, now = new Date().toISOString()): Promise<{ key: string; reason: string }[]> {
   db.requireWriter("breaker trips");
   const q = queryDb(db);
+  const passed = (eb: kx.AnyEb) => eb.and([eb("active", "=", 1), eb("expires_at", "<=", now)]);
+  if (!(await q.get(q.k.selectFrom("main.stage_trips").select("stage").where(passed).limit(1)))) return [];
   const out = await db.write(async () => {
     const done = await q.all(q.k.updateTable("main.stage_trips").set({ active: 0, cleared_at: now, cleared_by: "pipeline" })
-      .where("active", "=", 1).where("expires_at", "<=", now).returning(["stage", "reason", "expires_at"]));
+      .where(passed).returning(["stage", "reason", "expires_at"]));
     await addAudit(db, done.map((r) => ({ login: "pipeline", action: "stage-expire", target: r.stage, details: { reason: r.reason, expiresAt: r.expires_at }, at: now })));
     return done.map((r) => ({ key: r.stage, reason: r.reason }));
   });

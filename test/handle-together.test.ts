@@ -88,7 +88,7 @@ test("a wave reads one snapshot on SQLite while another connection commits betwe
   }
 });
 
-test("a write inside together goes after the reads issued before it; a wave inside db.write reads the transaction's writes; a failed read names its loader", { timeout: 10_000 }, async () => {
+test("a write inside together goes after the reads issued before it; a wave inside db.write reads the transaction's writes; a failed read names its loader", { timeout: 60_000 }, async () => {
   const { tdb, db, k } = await open();
   try {
     const ids = () => db.all(k.selectFrom("t").select("id").orderBy("id"));

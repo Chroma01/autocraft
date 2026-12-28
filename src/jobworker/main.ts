@@ -21,12 +21,13 @@ import { monitorEventLoopDelay } from "node:perf_hooks";
 import { startWorkspaceHost, toolHostMode, type WorkspaceHost } from "../build/workspace-host.ts";
 import { freshConfig, SETTINGS } from "../data/control/index.ts";
 import {
-  beatJobWorker, claimReady, countQueuedRuns, JOBS_READY_CHANNEL, loadRunningStates, removeJobWorker, setPids,
+  beatJobWorker, claimReady, countQueuedRuns, JOBS_READY_CHANNEL, loadRunningStates, readyPage, removeJobWorker, setPids,
 } from "../data/jobs/index.ts";
 import type { Db } from "../db/index.ts";
 import { closeDb, dbTarget, openDb, setDbRole } from "../db/open.ts";
 import { startPathFlush } from "../db/path-meter.ts";
 import { envVar } from "../env.ts";
+import { startCompaction } from "../github/compact.ts";
 import { dbReady, PROBE_HEADERS, startHealthServer } from "../health.ts";
 import { referenceRebuildFailures } from "../reference-lint.ts";
 import { CALLER_STALE_MS } from "../remote/room.ts";
@@ -211,15 +212,18 @@ export class JobWorker {
     });
     await this.part("wake parked jobs", () => wakeDueJobs(db));
     await this.part("expired job leases", () => reclaimExpired(db, { skip: (id) => host.mine(id) || this.alsoMine(id), stop: (r) => host.stopLeft(r), log: this.log }));
-    const cfg = await freshConfig(db, [SETTINGS.jobHost.name, SETTINGS.pipelineEnabled.name, SETTINGS.stepParallel.name, SETTINGS.sessionCapMinutes.name]);
+    // The settings, and beside them the queue when it has room: a claim then costs its one write.
+    const room = this.mayClaim() && !signal?.aborted ? this.room - host.running.size : 0;
+    const [cfg, first] = await db.together(() => Promise.all([
+      freshConfig(db, [SETTINGS.jobHost.name, SETTINGS.pipelineEnabled.name, SETTINGS.stepParallel.name, SETTINGS.sessionCapMinutes.name]),
+      room > 0 ? readyPage(db, room) : null,
+    ]));
     this.jobHost = cfg.jobHost;
     // While the pipeline drains nothing new starts; automatic jobs wait while it is off (as the runner's start pass).
-    if (cfg.jobHost !== "workers" || cfg.pipelineDraining || !this.mayClaim() || signal?.aborted) return [];
-    const free = this.room - host.running.size;
-    if (free <= 0) return [];
+    if (cfg.jobHost !== "workers" || cfg.pipelineDraining || !this.mayClaim() || signal?.aborted || !first?.jobs.length) return [];
     const steps = await loadSteps();
     const claimed = await claimReady(db, {
-      holder: this.holder, limit: free,
+      holder: this.holder, limit: room, first,
       rules: (job) => {
         const step = steps.get(job.step);
         // An unknown step is the runner's to fail. A job woken right after it parked here, or in the other host of this process
@@ -237,7 +241,7 @@ export class JobWorker {
         const c = claimed[next]!;
         const step = steps.get(c.step)!;
         const logPath = host.logPath(c.id);
-        const started = await host.start(c, step.name, c.epoch, logPath, JobLogCopy.open(c.id, logPath, c.epoch, c.resumes > 0), host.deadline(step.name, c.limit ?? undefined, limits), limits, step.isolate ? "spawn" : "inproc");
+        const started = await host.start(c, step.name, c.epoch, logPath, JobLogCopy.open(c.id, logPath, c.epoch, c.resumes > 0), host.deadline(step.name, c.limit ?? undefined, limits), limits, step.isolate ? "spawn" : "inproc", { row: c.row, heldAt: c.heldAt });
         // A process of its own: one that takes over on this machine stops what it left by its pid.
         if (started?.pid) await setPids(db, [{ id: c.id, pid: started.pid }]).catch((e: unknown) => this.log(`job ${c.id}: pid not stored: ${(e as Error).message}`));
       }
@@ -393,6 +397,8 @@ export async function jobWorkerMain(): Promise<number> {
   console.log(`jobworker: started as ${worker.holder}, ${worker.room} jobs at once`);
   // The per-path minutes of its in-process jobs and of those its isolated job processes hand over (src/db/path-meter.ts).
   const paths = startPathFlush(db, "jobworker");
+  // The clones its jobs fetch into may be on this pod's own disk, which no other process compacts.
+  startCompaction(db, ac.signal, (l) => console.log(l));
   try {
     await worker.serve(ac.signal);
   } finally {

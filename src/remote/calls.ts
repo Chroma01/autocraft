@@ -2,6 +2,8 @@
 // heartbeats while it runs and submits the reply. The rows and their writers live in the runners module
 // (src/data/runners); this file holds the rules: the claim order, eligibility, the lease routes' checks and the caller's poll.
 import { refreshLeaseLevels } from "./permission.ts";
+import { claimLevels } from "./level.ts";
+import { DEFAULT_BAND } from "../rank/level.ts";
 import type { ItemRef } from "../../web/src/api/types.ts";
 import { allocation, callQueue, GivenBackError, ItemWithdrawnError, NoTakerError, RepoDisabledError, stepOf, throwIfHalted, unitCalled, WaitLimitError } from "../agents/call.ts";
 import { packPrompt } from "../agents/runs.ts";
@@ -157,12 +159,19 @@ export const enqueueDomain = (promptId: string): string => runners.jobCallsDomai
  * resumed job (src/runner/resuming.ts) it adopts an equal call of the job's earlier run instead: the reply a Task Runner
  * sends, or sent during the restart, lands there.
  */
+/** The first tracked repo whose AutoCraft Enabled switch is off among those a call names (its items' and the job's); null: none, so the call may start. */
+async function disabledRepo(db: Db, items: readonly { repo: string }[], jobRepo: string | null): Promise<string | null> {
+  const repos = new Set([...items.map((i) => i.repo), ...(jobRepo ? [jobRepo] : [])]);
+  if (!repos.size) return null;
+  const tracked = await snapshotTrackedRepos(db);
+  for (const r of repos) if (tracked.get(r)?.enabled === false) return r;
+  return null;
+}
+
 /** Starts no model call for a tracked repo whose AutoCraft Enabled switch is off: its items' repos and the job's. */
 async function refuseDisabled(db: Db, items: readonly { repo: string }[], jobRepo: string | null): Promise<void> {
-  const repos = new Set([...items.map((i) => i.repo), ...(jobRepo ? [jobRepo] : [])]);
-  if (!repos.size) return;
-  const tracked = await snapshotTrackedRepos(db);
-  for (const r of repos) if (tracked.get(r)?.enabled === false) throw new RepoDisabledError(r);
+  const off = await disabledRepo(db, items, jobRepo);
+  if (off !== null) throw new RepoDisabledError(off);
 }
 
 export async function enqueueCall(db: Db, c: NewCall, nowMs: number = Date.now()): Promise<number> {
@@ -173,6 +182,27 @@ export async function enqueueCall(db: Db, c: NewCall, nowMs: number = Date.now()
   const id = await runners.enqueueCall(db, { ...call, job: { jobId: s.jobId, step: s.step, stage: s.stage, cls: q.cls, repo: q.repo }, ...(repos && { repos }) }, nowMs);
   unitCalled();
   return id;
+}
+
+/** A call enqueueCalls queues: its claim level is read there. No discord.* call, whose required repos are read one call at a time. */
+export type WaveCall = Omit<NewCall, "level" | "dataRepos">;
+
+/**
+ * enqueueCall for calls that do not depend on each other: their claim levels and what the queue needs of them come from one read, and
+ * their rows go in with one write, whatever their number. A call for a repo whose AutoCraft Enabled switch is off is not queued: its
+ * entry is the RepoDisabledError. The entries are in the order given.
+ */
+export async function enqueueCalls(db: Db, calls: readonly WaveCall[], nowMs: number = Date.now()): Promise<(number | RepoDisabledError)[]> {
+  const off = await Promise.all(calls.map(async (c) => await disabledRepo(db, c.items, callQueue(c.promptId).repo)));
+  const open = calls.filter((_, i) => off[i] === null).map((c) => {
+    const s = stepOf(c.promptId), q = callQueue(c.promptId);
+    return { ...c, job: { jobId: s.jobId, step: s.step, stage: s.stage, cls: q.cls, repo: q.repo } };
+  });
+  if (!open.length) return off.map((r) => new RepoDisabledError(r!));
+  const [levels, reads] = await db.together(() => Promise.all([claimLevels(db, open.flatMap((c) => c.items.slice(0, 1))), runners.loadQueueReads(db, open)]));
+  const ids = await runners.enqueueCalls(db, open.map((c) => ({ ...c, level: levels.get(`${c.items[0]?.repo}#${c.items[0]?.number}`) ?? DEFAULT_BAND })), nowMs, reads);
+  let n = 0;
+  return off.map((r) => (r === null ? ids[n++]! : new RepoDisabledError(r)));
 }
 
 /**
@@ -1133,7 +1163,7 @@ export type CallStop = { limit: TurnStopLimit; lastText?: string };
 
 export type Outcome =
   /** `byModel`: tokens per model id as the helper reported them (subagents included), when it did. `costUsd`: the harness's cost of the whole call, when it reported one. */
-  | { state: "done"; text: string; usage: Usage; byModel: Record<string, { input: number; output: number; cacheRead: number; cacheWrite: number }> | null; costUsd: number | null; turns: number | null; sessionId: string | null; runId: number | null }
+  | { state: "done"; text: string; usage: Usage; byModel: Record<string, { input: number; output: number; cacheRead: number; cacheWrite: number }> | null; costUsd: number | null; turns: number | null; sessionId: string | null; runId: number | null; /** The model id its Task Runner reported, when it did. */ model?: string | null }
   /** `stop`: the run ended at a progress limit (Submit.limit) or, for an item session's turn, at a turn or login cut, with the model's last text. */
   | { state: "failed"; error: string; tokens: { input: number; output: number; cacheRead: number; cacheWrite: number } | null; runId: number | null; stop?: CallStop }
   /**
@@ -1509,6 +1539,25 @@ const parseJson = (v: string | null): unknown => {
   try { return JSON.parse(v) as unknown; } catch { return {}; }
 };
 
+/** How a call ended: its outcome, or that it was withdrawn because no Task Runner could take it or because of its item. */
+export type CallEnd = Outcome | { state: "no-taker"; error: string } | { state: "withdrawn"; error: string };
+
+/** The end of a call as its poll tells it, or null while it is queued or leased; a call without a row is gone. Pure. */
+export function callEnd(r: PollRow | null): CallEnd | null {
+  if (!r) return { state: "failed", error: "the call is gone", tokens: null, runId: null };
+  if (r.state === "done") {
+    const stored = parseJson(r.usage) as { byModel?: Record<string, { input: number; output: number; cacheRead: number; cacheWrite: number }>; costUsd?: number };
+    const costUsd = typeof stored.costUsd === "number" ? stored.costUsd : null;
+    return { state: "done", text: r.reply ?? "", usage: { ...storedTokens(stored), cost: costUsd }, byModel: stored.byModel ?? null, costUsd, turns: r.turns, sessionId: r.sessionId, runId: r.runId, model: r.reportedModel };
+  }
+  if (r.state !== "failed") return null;
+  if (r.error?.startsWith(NO_TAKER_PREFIX)) return { state: "no-taker", error: r.error };
+  if (r.error?.startsWith(runners.ITEM_WITHDRAWN_PREFIX)) return { state: "withdrawn", error: r.error };
+  if (r.error?.startsWith(runners.SESSION_FALLBACK_PREFIX)) return { state: "unclaimed", why: r.error.slice(runners.SESSION_FALLBACK_PREFIX.length) };
+  const stop = r.stop ? parseJson(r.stop) as CallStop : null;
+  return { state: "failed", error: r.error ?? "failed", tokens: r.usage ? storedTokens(parseJson(r.usage)) : null, runId: r.runId, ...(stop?.limit && { stop }) };
+}
+
 /**
  * One look at a call its caller does not wait on in place (the caller records the call's id and comes back on its own passes):
  * `waiting` while it is queued or leased, else its end as awaitCall gives it. Each look stamps the caller's `seen_at` first, so a call
@@ -1520,16 +1569,10 @@ export async function peekCall(db: Db, id: number, nowMs: number = Date.now()): 
   await runners.markCallersSeen(db, [id], nowMs);
   await runners.expireLeases(db, { now: nowMs, ids: [id] });
   const r = (await runners.loadCallPolls(db, [id], nowMs)).get(id)?.call ?? null;
-  if (!r) return { state: "failed", error: "the call is gone", tokens: null, runId: null };
-  if (r.state === "queued" || r.state === "leased") return { state: "waiting" };
-  await runners.takeReplies(db, [id], nowMs);
-  if (r.state === "done") {
-    const stored = parseJson(r.usage) as { byModel?: Record<string, { input: number; output: number; cacheRead: number; cacheWrite: number }>; costUsd?: number };
-    const costUsd = typeof stored.costUsd === "number" ? stored.costUsd : null;
-    return { state: "done", text: r.reply ?? "", usage: { ...storedTokens(stored), cost: costUsd }, byModel: stored.byModel ?? null, costUsd, turns: r.turns, sessionId: r.sessionId, runId: r.runId };
-  }
-  if (r.error?.startsWith(runners.SESSION_FALLBACK_PREFIX)) return { state: "unclaimed", why: r.error.slice(runners.SESSION_FALLBACK_PREFIX.length) };
-  return { state: "failed", error: r.error ?? "failed", tokens: r.usage ? storedTokens(parseJson(r.usage)) : null, runId: r.runId };
+  const end = callEnd(r);
+  if (!end) return { state: "waiting" };
+  if (r) await runners.takeReplies(db, [id], nowMs);
+  return end.state === "no-taker" || end.state === "withdrawn" ? { state: "failed", error: end.error, tokens: r?.usage ? storedTokens(parseJson(r.usage)) : null, runId: r?.runId ?? null } : end;
 }
 
 async function pollCall(db: Db, id: number, opts: AwaitOptions, ws: WorkspaceServer | null, poller: CallPoller): Promise<Outcome> {
@@ -1546,27 +1589,18 @@ async function pollCall(db: Db, id: number, opts: AwaitOptions, ws: WorkspaceSer
     const nowMs = Date.now();
     const r: PollRow | null = poll.call;
     if (queued) repos = queued.repos;
-    if (!r) return { state: "failed", error: "the call is gone", tokens: null, runId: null };
-    if (r.state === "done") {
-      const stored = parseJson(r.usage) as { byModel?: Record<string, { input: number; output: number; cacheRead: number; cacheWrite: number }>; costUsd?: number };
-      const costUsd = typeof stored.costUsd === "number" ? stored.costUsd : null;
-      // The poll cleared the raw reply (the agent run stores the scrubbed copy); a read reply can no longer be adopted.
-      return { state: "done", text: r.reply ?? "", usage: { ...storedTokens(stored), cost: costUsd }, byModel: stored.byModel ?? null, costUsd, turns: r.turns, sessionId: r.sessionId, runId: r.runId };
-    }
-    if (r.state === "failed" && r.error?.startsWith(NO_TAKER_PREFIX)) {
+    // The poll cleared a done call's raw reply (the agent run stores the scrubbed copy); a read reply can no longer be adopted.
+    const end = callEnd(r);
+    if (end?.state === "no-taker") {
       const named = repos ?? [...new Set((await runners.loadCalls(db, [id])).get(id)?.items.map((i) => i.repo) ?? [])];
-      skipItem(`${NO_TAKER_SKIP}${named.join(",")}`, log, r.error, named.join(", ") || `call ${id}`);
-      throw new NoTakerError(r.error);
+      skipItem(`${NO_TAKER_SKIP}${named.join(",")}`, log, end.error, named.join(", ") || `call ${id}`);
+      throw new NoTakerError(end.error);
     }
-    if (r.state === "failed" && r.error?.startsWith(runners.ITEM_WITHDRAWN_PREFIX)) {
-      log(`  call ${id} ${r.error}`);
-      throw new ItemWithdrawnError(r.error);
+    if (end?.state === "withdrawn") {
+      log(`  call ${id} ${end.error}`);
+      throw new ItemWithdrawnError(end.error);
     }
-    if (r.state === "failed" && r.error?.startsWith(runners.SESSION_FALLBACK_PREFIX)) return { state: "unclaimed", why: r.error.slice(runners.SESSION_FALLBACK_PREFIX.length) };
-    if (r.state === "failed") {
-      const stop = r.stop ? parseJson(r.stop) as CallStop : null;
-      return { state: "failed", error: r.error ?? "failed", tokens: r.usage ? storedTokens(parseJson(r.usage)) : null, runId: r.runId, ...(stop?.limit && { stop }) };
-    }
+    if (end || !r) return end as Outcome;
     if (r.state === "queued") {
       try {
         await throwIfHalted("waiting for a user-local helper");

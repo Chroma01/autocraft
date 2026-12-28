@@ -98,24 +98,52 @@ export async function insertEffects(db: Db, effects: Effect[], at: string): Prom
 /** Kinds that must not be sent while an older one of the item is backing off (a stale state line must not overwrite a newer one). */
 export const ORDERED_KINDS: readonly Effect["kind"][] = ["status-comment", "comment-edit", "merge-check"];
 
+/** Whether the daily cap counts `e`: a follow-up, other than a classed blocking post-merge finding, whose automatic fix never waits. */
+export const isCappedFollowUp = (e: Effect): boolean => e.kind === "open-issue" && !e.regression;
+
+/** The order follow-ups are filed in, from the payload column `payload`: a blocking finding and a high one 0, a low one 2, any other 1. */
+const followUpRank = (db: Db, eb: any, payload: string) => {
+  const severity = kx.jsonText(db, eb.ref(payload), "$.severity");
+  return eb.case()
+    .when(kx.jsonBool(db, eb.ref(payload), "$.blocking"), "=", 1).then(eb.lit(0))
+    .when(severity, "=", "high").then(eb.lit(0))
+    .when(severity, "=", "low").then(eb.lit(2))
+    .else(eb.lit(1)).end();
+};
+
 /**
  * Pending effects due at `now`, oldest first, that may be sent now: none while an older effect of its item is claimed by a
  * run (so an item's effects go out in order, one at a time), and an ordered kind (ORDERED_KINDS) not while an older one of
  * its kind on the item is waiting to be tried again, and none of an item in a repo whose AutoCraft Enabled switch is off: those stay
- * pending, due again the moment it is switched on. `kinds` keeps only the rows of the kinds `only` names, or leaves out those
- * of the kinds `not` names; the order check still looks at every kind. 1 statement.
+ * pending, due again the moment it is switched on.
+ *
+ * The follow-ups the daily cap counts (isCappedFollowUp) come after everything else, a higher severity first (followUpRank), then
+ * the one due longest: hundreds of them can wait for the cap, and those that may go must not wait behind those that may not. So a
+ * follow-up waits for a claimed effect of its item that is newer, too.
+ *
+ * `kinds` keeps only the rows of the kinds `only` names, or leaves out those of the kinds `not` names; the order check still looks
+ * at every kind. `had` leaves out rows by id, and with each that is still due its item's newer rows, which must not go out before
+ * it. 1 statement.
  */
-export async function dueEffects(db: Db, now: string, limit: number, kinds: { only?: readonly Effect["kind"][]; not?: readonly Effect["kind"][] } = {}): Promise<EffectRow[]> {
+export async function dueEffects(db: Db, now: string, limit: number, kinds: { only?: readonly Effect["kind"][]; not?: readonly Effect["kind"][]; had?: readonly number[] } = {}): Promise<EffectRow[]> {
   const q = queryDb(db);
+  // `then` for a follow-up the cap counts, `other` for any other row. CASE, not AND: only a follow-up's payload is read.
+  const capped = (eb: any, then: any, other: any) => eb.case().when("e.kind", "!=", "open-issue").then(other)
+    .when(kx.jsonBool(db, eb.ref("e.payload"), "$.regression"), "=", 1).then(other).else(then).end();
   const rows = await q.all(q.k.selectFrom("main.effects as e").select(["e.id", "e.payload", "e.state", "e.tries", "e.next_at", "e.created_at", "e.done_at", "e.error", "e.result"])
     .where("e.state", "=", "pending").where("e.next_at", "<=", now)
     .$if(kinds.only !== undefined, (b) => b.where(kx.inList(db, "e.kind", [...kinds.only!], "text")))
     .$if(!!kinds.not?.length, (b) => b.where(kx.inList(db, "e.kind", [...kinds.not!], "text", true)))
     .where((eb) => eb.not(eb.exists(eb.selectFrom("main.tracked_repos as t").select("t.name").whereRef("t.name", "=", "e.repo").where("t.enabled", "=", 0))))
     .where((eb) => eb.not(eb.exists(eb.selectFrom("main.effects as o").select("o.id")
-      .whereRef("o.repo", "=", "e.repo").whereRef("o.number", "=", "e.number").whereRef("o.id", "<", "e.id").where("o.state", "=", "pending")
+      .whereRef("o.repo", "=", "e.repo").whereRef("o.number", "=", "e.number").where("o.state", "=", "pending")
+      .where((ob) => ob.or([ob("o.id", "<", ob.ref("e.id")), ob.and([ob("o.id", ">", ob.ref("e.id")), ob("e.kind", "=", "open-issue"), ob("o.leased_until", ">", now)])]))
       .where((ob) => ob.or([ob("o.leased_until", ">", now), ob.and([ob("e.kind", "in", [...ORDERED_KINDS]), ob("o.kind", "=", ob.ref("e.kind")), ob("o.next_at", ">", now)])])))))
-    .orderBy("e.id").limit(limit));
+    .$if(!!kinds.had?.length, (b) => b.where((eb) => eb.not(eb.exists(eb.selectFrom("main.effects as h").select("h.id")
+      .whereRef("h.repo", "=", "e.repo").whereRef("h.number", "=", "e.number").whereRef("h.id", "<=", "e.id").where("h.state", "=", "pending")
+      .where("h.next_at", "<=", now).where(kx.inList(db, "h.id", [...kinds.had!], "bigint"))))))
+    .orderBy((eb: any) => capped(eb, eb.lit(1), eb.lit(0))).orderBy((eb: any) => capped(eb, followUpRank(db, eb, "e.payload"), eb.lit(0)))
+    .orderBy((eb: any) => capped(eb, eb.ref("e.next_at"), eb.val(""))).orderBy("e.id").limit(limit));
   return rows.map(rowOf);
 }
 
@@ -217,16 +245,11 @@ export async function followUpCounts(db: Db, o: { repo: string; since: string; i
   const rows = () => q.k.selectFrom("main.effects").select((eb) => eb.fn.countAll<number>().as("n")).where("kind", "=", "open-issue")
     .where((eb) => eb(eb.fn.coalesce(kx.jsonText(db, "payload", "$.repo"), eb.ref("repo")), "=", o.repo))
     .where((eb) => eb(eb.fn.coalesce(kx.jsonBool(db, "payload", "$.regression"), eb.lit(0)), "=", 0));
-  const severity = kx.jsonText(db, "payload", "$.severity");
   const [filed, ahead] = await db.together(() => Promise.all([
     q.get(rows().where("state", "=", "done").where("done_at", ">=", o.since).where(kx.jsonText(db, "result", "$.number"), "is not", null)
       .where(kx.jsonBool(db, "result", "$.commented"), "is", null)),
     q.get(rows().where("state", "=", "pending").where("id", "!=", o.id).where((eb) => {
-      const rank = eb.case()
-        .when(kx.jsonBool(db, "payload", "$.blocking"), "=", 1).then(eb.lit<number>(0))
-        .when(severity, "=", "high").then(eb.lit<number>(0))
-        .when(severity, "=", "low").then(eb.lit<number>(2))
-        .else(eb.lit<number>(1)).end();
+      const rank = followUpRank(db, eb, "payload");
       return eb.or([eb(rank, "<", o.rank), eb.and([eb(rank, "=", o.rank), eb("id", "<", o.id)])]);
     })),
   ]));

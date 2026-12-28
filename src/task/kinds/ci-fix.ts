@@ -33,6 +33,7 @@ import { commitDiff, workspaceDeps, type ReadChange, type WorkspaceDeps } from "
 import type { Git } from "../../github/git.ts";
 import { carFixExtras, itemTitle, resolutionReview, resolutionReviewInput, reviewedFirst, type ResolutionReviewer } from "../review/resolution.ts";
 import { gh } from "../review/diff.ts";
+import { keepUnpushed } from "../../build/clone-commit.ts";
 import { ciFixText } from "./prompt-text.ts";
 import { failedOf, pushingEnd } from "./report.ts";
 import { branchOf, defaultIdentity, harnessError, mergeDefault, mergeSource, mergeTitle, workflowsBetween, type BranchRead, type MergeSource } from "./update.ts";
@@ -110,7 +111,7 @@ export type CiFixDeps = {
   pinNoLog?: (db: Db, runId: number, checks: string[] | null) => Promise<void>;
 };
 
-/** The ref that keeps an item's ci-fix seed in AutoCraft's clone while the workspace is seeded from it. */
+/** The ref that keeps an item's ci-fix seed in AutoCraft's clone. The launcher, which may have another clone, gets it from the database (keepUnpushed). */
 export const ciFixSeedRef = (number: number): string => `refs/item-session/ci-fix/${number}`;
 
 /**
@@ -155,23 +156,25 @@ export async function mergedSeed(db: Db, task: Task, deps: Omit<CiFixDeps, "sess
   const s = { ...side, defaultHead: at };
   const m = await mergeDefault(s);
   let tree = m.state === "clean" ? m.tree : null;
-  // A head whose conflict AutoCraft resolved on its own side was tested in the batch merged with that resolution.
+  // A head whose conflict AutoCraft resolved on its own side was tested in the batch merged with that resolution. The resolution may
+  // stand on a car, whose other pull requests have not landed: only what it changes on that base is taken.
   if (m.state === "conflict") {
     const r0 = await resolutionAt(db, task.item, head);
     const resolved = r0?.commit;
     const remote = r0?.remote ? splitSlug(r0.remote) : null;
     if (resolved && ((await s.git.git(["cat-file", "-e", `${resolved}^{commit}`])).code === 0 || (remote?.owner && await s.git.fetchCommit(remote.owner, remote.name, resolved)))) {
-      const r = await s.git.mergeTreeOf(resolved, at);
+      const r = await s.git.mergeTreeOf(resolved, at, r0.base);
       if (r.clean) tree = r.tree;
     }
   }
   if (tree === null) return null;
   const who = await (deps.identity ?? defaultIdentity)(db, task.item.repo);
   // Dated at its later parent, so the same merge is the same commit at every try: a try a restart cut off makes again, in a
-  // clone that may never have held it, the seed its workspace holds (the commit was never pushed, so it cannot be fetched).
+  // clone that may never have held it, the seed its workspace holds (the commit was never pushed, so GitHub does not have it).
   const times = (await s.git.must(["log", "--no-walk=unsorted", "--format=%ct", s.head, at])).trim().split("\n").map(Number);
   const commit = await s.git.commitMerge(tree, [s.head, at], `${mergeTitle(s)}\n`, who, `${Math.max(...times)} +0000`);
   await s.git.must(["update-ref", ciFixSeedRef(task.item.number), commit]);
+  await keepUnpushed(db, s.git, task.item.repo, commit);
   // `followsDefault`: the merged commit is the default branch's tip (or the run's pin of it), not one the CI named, so the next try
   // after the default branch moves merges another commit.
   return { commit, branch: s.defaultBranch, sha: at, ...(batch !== undefined ? { batch } : {}), ...(!(holds && named) && { followsDefault: true as const }), git: s.git, head: s.head };

@@ -10,7 +10,8 @@ import { crashed, failedTargets, missedTests, summaryTests, testLocations } from
 import { optionalChecks } from "../optional-checks.ts";
 import { optionalMatcher } from "../core/optional-checks.ts";
 import { failureIds, failureKey, loadMainCiView, type MainCiView, loadPrHeadFailures, loadPrHeadFailuresMany, saveMainFailures, savePrHeadFailures, type CheckFailures, type CheckRun, type MainFailures, type MainHead, type PrHeadFailures } from "../data/merge/index.ts";
-import { SETTLED, type LatestMainHead } from "../data/mirror/index.ts";
+import { loadMainCiAt, SETTLED, type LatestMainHead } from "../data/mirror/index.ts";
+import { NONE_GRACE_MS, type MainCheck } from "./classify.ts";
 import { logSignals } from "../task/ci-triage.ts";
 import { slugOf } from "../owners.ts";
 import { CI_CHECK_NAME } from "../autoci/report.ts";
@@ -115,8 +116,11 @@ export function checkLabel(name: string): string {
   return /\(([^()]*)\)\s*$/.exec(name)?.[1]?.trim() ?? "";
 }
 
-/** Main's failures at its red head `sha`, read once and kept; `why` while a log cannot be read, `permanent` when GitHub no longer serves one. */
-async function mainFailures(db: Db, gh: Gh, repo: string, sha: string, optional: string[], at: string): Promise<{ keys: HeadFailures } | { why: string; permanent: boolean }> {
+/**
+ * Main's failures at its red head `sha`, read once and kept; `why` while a log cannot be read, `permanent` when GitHub no longer
+ * serves one. `lateUnread`: the kept ones lack a check that failed after they were read, whose log cannot be read yet.
+ */
+async function mainFailures(db: Db, gh: Gh, repo: string, sha: string, optional: string[], at: string): Promise<{ keys: HeadFailures; lateUnread?: true } | { why: string; permanent: boolean }> {
   const view = await MainView.load(db, repo);
   const stored = view.failures(sha);
   // A head turns red at its first failed gate check, while the rest still run: a check that failed after the read is read again.
@@ -125,7 +129,14 @@ async function mainFailures(db: Db, gh: Gh, repo: string, sha: string, optional:
   if (stored?.state === "read" && !late.length) return { keys: stored.keys };
   if (stored?.state === "gone") return { why: `main's failure log: ${stored.reason ?? "gone"}`, permanent: true };
   const reading = await readFailure(gh, repo, sha, optional, compareRead(db, repo, sha));
-  if (reading.kind === "unread" && stored?.state === "read") return { keys: stored.keys };
+  if (reading.kind === "unread" && stored?.state === "read") {
+    if (!reading.permanent) return { keys: stored.keys, lateUnread: true };
+    // A log GitHub no longer serves is not asked for again: its check stands by its name, as one that cannot be compared.
+    const readable = headFailures({ head: sha, checks: reading.failure.checks.filter((c) => c.steps.length) });
+    const keys = { ...stored.keys, ...Object.fromEntries(late.map((n) => [n, readable[n] ?? { ...NO_RUN, bad: oneLine(reading.why) }])) };
+    await saveMainFailures(db, { repo, headSha: sha, state: "read", keys, reason: null, readAt: at });
+    return { keys };
+  }
   if (reading.kind === "unread") {
     const why = oneLine(reading.why);
     await saveMainFailures(db, { repo, headSha: sha, state: reading.permanent ? "gone" : "unread", keys: {}, reason: why, readAt: at });
@@ -210,11 +221,12 @@ export const UNREAD_BOUND_MS = 24 * 3600_000;
 /**
  * Core v2 (design 4.3): reads the failing tests and locations of the default-branch head `sha` once and stores them (keyed by test id
  * or location, whatever check reported them). The emitter calls it when a head settles red; a log that cannot be read is stored
- * unread and read again when this runs again.
+ * unread and read again when this runs again. `unread` also while the log of a check that failed after the stored read cannot be
+ * read: what is stored stays as it is until then.
  */
 export async function recordMainFailures(db: Db, gh: Gh, repo: string, sha: string, now: Date = new Date()): Promise<"read" | "unread" | "gone"> {
   const r = await mainFailures(db, gh, repo, sha, await optionalChecks(db, repo), now.toISOString());
-  if ("keys" in r) return "read";
+  if ("keys" in r) return r.lateUnread ? "unread" : "read";
   return r.permanent ? "gone" : "unread";
 }
 
@@ -578,17 +590,67 @@ export async function excusedChecks(db: Db, repo: string, at: { head: string; ba
  * while a log is unread. A head whose run was superseded carries the failures of the newest head before it that CI tested.
  */
 export async function mainFailingAt(db: Db, repo: string, sha: string, now: number = Date.now()): Promise<FailingTest[] | "unread"> {
-  const set = setAt(await MainView.load(db, repo), sha, now);
+  return mainFailingIn(await MainView.load(db, repo), sha, now);
+}
+
+/** mainFailingAt in the repo's view as read. */
+export function mainFailingIn(view: MainView, sha: string, now: number = Date.now()): FailingTest[] | "unread" {
+  const set = setAt(view, sha, now);
   if (set === "unknown") return "unread";
   // Unread past the bound: the head counts as failing nothing, so every failure of a car on it is new.
   if (set === "late") return [];
   return [...set].map((id) => ({ id: bare(id) }));
 }
 
+/** Whether commit `sha` is a head of the default branch the CI poll has seen. */
+export async function isMainHead(db: Db, repo: string, sha: string): Promise<boolean> {
+  return (await MainView.load(db, repo)).row(sha) !== undefined;
+}
+
 /** Whether default-branch head `sha`'s failing set is read (mainFailingAt counts a set unread past its bound as empty). */
 export async function mainFailingKnown(db: Db, repo: string, sha: string, now: number = Date.now()): Promise<boolean> {
   const set = setAt(await MainView.load(db, repo), sha, now);
   return set !== "unknown" && set !== "late";
+}
+
+/**
+ * The newest default-branch head up to `sha` (back to `base`, that one left out) whose ended CI does not fail one of `failing`, while
+ * no newer head is known to fail it: the branch no longer has that failure. Null when no head shows that. A head says nothing about a
+ * failure it lacks while its CI runs, since it counts as failing nothing then and is red at its first failed check, nor before a check
+ * it failed in the failure's job is read; an older head that ended may. So a branch that moves faster than its CI still gives an
+ * answer. A head that never ran the job counts as not failing it, as everywhere, and so does one no check reported on once
+ * NONE_GRACE_MS passed. At most 1 round trip, only when one of those heads is red.
+ */
+export async function repairedAt(db: Db, repo: string, view: MainView, at: { sha: string; base: string }, failing: readonly FailingTest[], now: number = Date.now()): Promise<string | null> {
+  const heads: MainHead[] = [];
+  const newest = view.row(at.sha) ?? view.row(view.latest()?.head_sha ?? "");
+  for (let h = newest ?? null; h && h.head_sha !== at.base; h = view.testedBefore(h)) {
+    heads.push(h);
+    if (h.state === "green" || h.state === "optional") break;
+  }
+  const red = heads.filter((h) => h.state === "red").map((h) => ({ repo, sha: h.head_sha }));
+  const full = red.length ? await loadMainCiAt(db, red) : new Map<string, { checks: string }>();
+  const ended = (h: MainHead, open: readonly FailingTest[]): boolean => {
+    if (h.state === "none") return now - Date.parse(h.first_seen_at) >= NONE_GRACE_MS;
+    if (h.state !== "red") return h.state === "green" || h.state === "optional";
+    let checks: MainCheck[];
+    try { checks = JSON.parse(full.get(`${repo}@${h.head_sha}`)?.checks ?? "") as MainCheck[]; } catch { return false; }
+    if (checks.some((c) => c.state === "pending")) return false;
+    const stored = view.failures(h.head_sha);
+    if (stored?.state !== "read") return true;
+    const jobs = new Set(open.flatMap((f) => (f.check ? [checkFamily(f.check)] : [])));
+    return !checks.some((c) => c.state === "failure" && jobs.has(checkFamily(c.name)) && !(c.name in stored.keys));
+  };
+  let open: readonly FailingTest[] = failing;
+  for (const h of heads) {
+    const set = mainFailingIn(view, h.head_sha, now);
+    if (set === "unread") continue;
+    // What this head fails is still on the branch, whatever an older head shows.
+    open = newAgainst(open, set);
+    if (!open.length) return null;
+    if (ended(h, open)) return h.head_sha;
+  }
+  return null;
 }
 
 /** The failing tests and locations of a car tip (or PR head) as already read and stored, or `unread` when no read is stored. */

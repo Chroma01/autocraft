@@ -6,9 +6,9 @@ import { ciAt } from "./ci-state.ts";
 import { optionalChecks } from "../optional-checks.ts";
 import { loadChecks } from "../data/mirror/index.ts";
 import { loadRunApprovals, markRereads, notWaitingKey, recordRuns as saveRuns, RUNS_DENIED, runsSig, saveRunResults } from "../data/merge/index.ts";
-import type { RunApproval, RunsInput, Suite, WaitingRun } from "../data/merge/types.ts";
+import type { RunApproval, RunResult, RunsInput, Suite, WaitingRun } from "../data/merge/types.ts";
 import type { Db } from "../db/index.ts";
-import { guardBatchRuns, type Live } from "../github/guard.ts";
+import { guardBatchRuns, type LandMember, type Live } from "../github/guard.ts";
 import { ghApproveRun, NOT_WAITING, type Writer } from "../github/write.ts";
 import type { Exec } from "../github/git.ts";
 import { slugOf } from "../owners.ts";
@@ -80,11 +80,13 @@ export function overallsFrom(prs: readonly { repo: string; number: number; head:
  * Both go into `approved`, which a checks sync empties once `approved_at` is older than its TTL; one answered 'not waiting' for also
  * carries its notWaitingKey mark in the head's `failed` map, which stays until the head moves. When only runs so held still show
  * `action_required` it returns STALE_RUNS_NOTE, which leaves them to a person.
+ * `given`: the head's row as the caller read it, and where the result goes: a caller with several batches reads and stores them together.
  * The batch pass calls it each time it finds runs waiting at the tip. Returns what it did, for the pass's log.
  */
-export async function approveBatchRuns(db: Db, d: { w: Writer; exec: Exec; live: Live }, batch: { repo: string; number: number; head: string }, members: { number: number; head: string }[]): Promise<string> {
+export async function approveBatchRuns(db: Db, d: { w: Writer; exec: Exec; live: Live }, batch: { repo: string; number: number; head: string }, members: readonly LandMember[], given?: { stored: RunApproval | undefined; save: (r: RunResult) => void }): Promise<string> {
   const key = headOf(batch.repo, batch.number, batch.head);
-  const stored = (await loadRunApprovals(db, [{ repo: batch.repo, number: batch.number }])).get(key);
+  const stored = given ? given.stored : (await loadRunApprovals(db, [{ repo: batch.repo, number: batch.number }])).get(key);
+  const save = async (r: RunResult): Promise<void> => { if (given) given.save(r); else await saveRunResults(db, [r]); };
   if (!stored || RUNS_DENIED in stored.failed) return stored ? "the identity may not approve its runs" : "no runs wait";
   let runs = stored.runs;
   if (stored.reread) {
@@ -97,7 +99,7 @@ export async function approveBatchRuns(db: Db, d: { w: Writer; exec: Exec; live:
   const answered = (id: number): boolean => stored.approved.includes(id) || notWaitingKey(id) in stored.failed;
   const todo = runs.filter((r) => r.event === "pull_request" && !answered(r.id) && (stored.failed[String(r.id)] ?? 0) < MAX_RUN_FAILURES);
   if (!todo.length) {
-    if (stored.reread) await saveRunResults(db, [{ key, runs, approved: [], failed: stored.failed, approvedNow: false }]);
+    if (stored.reread) await save({ key, runs, approved: [], failed: stored.failed, approvedNow: false });
     if (runs.some((r) => r.event === "pull_request" && answered(r.id))) return STALE_RUNS_NOTE;
     return runs.length ? "no run AutoCraft may approve" : "no runs wait";
   }
@@ -119,7 +121,7 @@ export async function approveBatchRuns(db: Db, d: { w: Writer; exec: Exec; live:
   }
   const left = runs.filter((r) => !done.includes(r.id));
   if (denied) failed[RUNS_DENIED] = runsSig(left);
-  await saveRunResults(db, [{ key, runs: left, approved: done, failed, approvedNow: done.length > 0 }]);
+  await save({ key, runs: left, approved: done, failed, approvedNow: done.length > 0 });
   if (denied) return "GitHub refused the identity the approval of runs";
   return `approved ${done.length} of ${todo.length} runs${stopped ? `; stopped: ${stopped}` : ""}`;
 }

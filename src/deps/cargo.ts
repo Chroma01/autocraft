@@ -256,8 +256,9 @@ export const cargoReader: DepReader = {
     manifest: isManifest,
     pins: (files) => cargoTreePins([...files].filter(([path]) => isManifest(path)).map(([, text]) => text), files.get("Cargo.lock")),
     setPin: (text, slug, commit, branch) => (branch ? setCargoBranchRev(setCargoRev(text, slug, commit), slug, branch, commit) : setCargoRev(text, slug, commit)),
-    // Only the moved packages are updated; cargo adds what the new commit brings with them. With none named (every moved crate
-    // comes through [patch]), `--workspace` re-resolves the moved sources without updating every other package.
-    lockCommand: (names) => (names.length ? ["cargo", "update", ...[...new Set(names)].sort().flatMap((n) => ["-p", n])] : ["cargo", "update", "--workspace"]),
+    // A package at a moved pin no longer matches the lock, so `--workspace` locks it at the new commit and leaves every other package
+    // as it is. `-p <crates>` would also choose again which of two locked versions an untouched package uses (gpu-allocator: windows
+    // 0.56 for 0.62, which does not compile on Windows).
+    lockCommand: ["cargo", "update", "--workspace"],
   },
 };

@@ -107,7 +107,7 @@ export type FactsContext = {
   seqs: Readonly<Record<string, number>>;
   /** Read inside a write transaction: nothing of this load is kept. */
   inWrite: boolean;
-  /** The kept reads this load's statement read (`fold`), for keptRead to give at the clock they were read for. */
+  /** The kept reads of this load (`fold`), read by its statement or still kept then, for keptRead to give at the fold's clock. */
   folded: Partial<Record<KeptRead, { nowMs: number; value: Promise<unknown> }>>;
   /** The workspace slot use rows this load's statement read (`fold.pool`), for the pool's kept read; null when not read. */
   slotUse: SlotUseRows | null;
@@ -156,13 +156,19 @@ export async function loadFactsContext(db: Db, o: { limitDefaults: StageDefaults
   for (const f of folds) {
     // A kept value is shared by every job of the process: decoded as no job's, as keptRead loads it.
     const value = inTx ? f.decode(extra) : outsideJob(() => f.decode(extra));
-    if (!value) continue;
+    // The route view is neither used nor kept when the runner snapshot dropped while the statement ran: what was kept or read is
+    // older than the drop.
+    const dropped = f.what === "route" && st.drops !== drops;
+    if (!value) {
+      // Its columns were not read: what was kept is still at the counters.
+      if (f.fresh && !dropped && KEPT_TOPICS[f.what].every((t) => f.fresh!.seqs[t] === seqs[t])) folded[f.what] = { nowMs: o.fold!.nowMs, value: f.fresh.value };
+      continue;
+    }
     folded[f.what] = { nowMs: o.fold!.nowMs, value };
     // The read may never be awaited (keptRead is not reached when the load returns early or another read of its wave fails): its
     // failure is then handled here, and keptRead's callers still see it.
     void value.catch(() => undefined);
-    // The route view is not kept when the runner snapshot dropped while the statement ran: what it read is older than the drop.
-    if (!inTx && !(f.what === "route" && st.drops !== drops)) keep(st, f.what, o.fold!.nowMs, seqs, value);
+    if (!inTx && !dropped) keep(st, f.what, o.fold!.nowMs, seqs, value);
   }
   const parts: Partial<Record<ContextPart, Part>> = {};
   for (const r of reads) {
@@ -188,39 +194,41 @@ export async function loadFactsContext(db: Db, o: { limitDefaults: StageDefaults
   };
 }
 
-type Fold = { what: KeptRead; extra: ExtraRead[]; decode: (rows: Record<string, Record<string, unknown>[] | null>) => Promise<unknown> | null };
+type Fold = { what: KeptRead; extra: ExtraRead[]; decode: (rows: Record<string, Record<string, unknown>[] | null>) => Promise<unknown> | null; /** What is kept and within its window, so the statement reads the columns only if a counter moved. */ fresh?: Kept };
 
 /**
  * The kept reads of `fold` keptRead would read now, as extra columns of the context statement: read always when nothing kept is
  * within KEEP_MS (inside any transaction too, where nothing kept is used), else only when a counter of the read's topics moved.
- * Each decodes to null when its columns were not read.
+ * Each decodes to null when its columns were not read. What is kept and within KEEP_MS here is noted (`fresh`): the load judges the
+ * window once, so one that ends while its statements run makes no statement more.
  */
 async function foldReads(db: Db, st: State, inTx: boolean, fold: ContextFold): Promise<Fold[]> {
   const wall = Date.now(), out: Fold[] = [];
-  const unlessOf = (what: KeptRead): Record<string, number> | undefined => {
+  const freshOf = (what: KeptRead): Kept | undefined => {
     const k = inTx || fold.fresh?.includes(what) ? undefined : st.kept.get(what);
-    return k && wall - k.at < KEEP_MS && Math.abs(fold.nowMs - k.nowMs) < KEEP_MS ? k.seqs : undefined;
+    return k && wall - k.at < KEEP_MS && Math.abs(fold.nowMs - k.nowMs) < KEEP_MS ? k : undefined;
   };
-  const extraOf = (what: KeptRead, cols: Record<string, ExtraRead["col"]>): ExtraRead[] => {
-    const unless = unlessOf(what);
-    return Object.entries(cols).map(([name, col]) => ({ name: `${what}_${name}`, col, topics: KEPT_TOPICS[what], ...(unless ? { unless } : {}) }));
+  const foldOf = (what: KeptRead, cols: Record<string, ExtraRead["col"]>, decode: Fold["decode"]): void => {
+    const fresh = freshOf(what);
+    const extra = Object.entries(cols).map(([name, col]) => ({ name: `${what}_${name}`, col, topics: KEPT_TOPICS[what], ...(fresh ? { unless: fresh.seqs } : {}) }));
+    out.push({ what, extra, decode, ...(fresh ? { fresh } : {}) });
   };
   const colsOf = (what: KeptRead, names: readonly string[], all: Record<string, Record<string, unknown>[] | null>) =>
     Object.fromEntries(names.map((n) => [n, all[`${what}_${n}`] ?? null]));
   if (fold.route) {
     const needs = await routeNeeds(db, fold.nowMs), cols = routeColumns(db, fold.nowMs, needs), names = Object.keys(cols);
-    out.push({ what: "route", extra: extraOf("route", cols), decode: (all) => {
+    foldOf("route", cols, (all) => {
       const rows = colsOf("route", names, all);
       return rows.creds === null ? null : routeViewFrom(db, fold.nowMs, needs, rows);
-    } });
+    });
   }
-  if (fold.pool) out.push({ what: "pool", extra: extraOf("pool", slotUseColumns(db, POOL_STATES)), decode: () => null });
+  if (fold.pool) foldOf("pool", slotUseColumns(db, POOL_STATES), () => null);
   if (fold.envs) {
     const cols = envsColumns(db, { enabled: true });
-    out.push({ what: "envs", extra: extraOf("envs", cols), decode: (all) => {
+    foldOf("envs", cols, (all) => {
       const rows = colsOf("envs", Object.keys(cols), all);
       return rows.envs === null ? null : Promise.resolve(envsOf(rows.envs, rows.running ?? [], rows.logSteps ?? [], fold.nowMs));
-    } });
+    });
   }
   return out;
 }
@@ -233,7 +241,7 @@ function keep(st: State, what: KeptRead, nowMs: number, seqs: Readonly<Record<st
 }
 
 /**
- * What `ctx`'s statement read for `what` at the clock `nowMs` (ContextFold); else `load()`, or what it gave within KEEP_MS before for
+ * What `ctx`'s load has for `what` at the clock `nowMs` (ContextFold); else `load()`, or what it gave within KEEP_MS before for
  * a clock within KEEP_MS of `nowMs`, while the counters `ctx` read for its topics are the ones it was read at. A failed read is not
  * kept. Inside a transaction, a read one too, it reads and keeps nothing: a transaction that waited for a read queued behind its
  * own connection would never end.

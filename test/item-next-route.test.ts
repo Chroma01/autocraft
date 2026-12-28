@@ -71,14 +71,14 @@ test("a batch wait names its running checks and, once its one rerun was made, th
     assert.equal(n.type, "merge", n.why);
     return n.type === "merge" ? waitLine(n.hold) : "";
   };
-  const running = hold({ id: 3, ref: "autocraft/batch-3", ci: { running: 2, total: 5 } });
+  const running = hold({ id: 3, ref: "autocraft/batch-3", head: "aaa1111", ci: { running: 2, total: 5 } });
   assert.match(running, /Waiting for CI on the merge car \(2 of 5 checks running\)/);
   assert.doesNotMatch(running, /\b3\b/);
   // A placed car is named by its place in the landing order and its integration PR, never by its id.
-  const placed = hold({ id: 3, ref: "autocraft/batch-3", pr: { number: 130, url: "https://example.test/pull/130" }, ci: { running: 2, total: 5 } }, { in: "car", car: 3, index: 2, of: 3, minutesLeft: null });
+  const placed = hold({ id: 3, ref: "autocraft/batch-3", head: "aaa1111", pr: { number: 130, url: "https://example.test/pull/130" }, ci: { running: 2, total: 5 } }, { in: "car", car: 3, index: 2, of: 3, minutesLeft: null });
   assert.match(placed, /Waiting for CI on car 2 \(#130\) \(2 of 5 checks running\)/);
   assert.doesNotMatch(running, /to report/);
-  assert.match(hold({ id: 3, ref: "autocraft/batch-3", rerun: true, ci: { running: 0, total: 5 } }), /Rerunning the failed CI of the merge car/);
+  assert.match(hold({ id: 3, ref: "autocraft/batch-3", head: "aaa1111", rerun: true, ci: { running: 0, total: 5 } }), /Rerunning the failed CI of the merge car/);
   // No pod for the ci-fix: the wait names the environment whose health check fails, not a pod that is not ready.
   const n = next(facts({ ci: { ...red, noNewFailures: false }, finalCovered: true, pods: { workspace: false, build: true, unhealthy: "staging-pods" } }));
   assert.equal(n.type === "start-task" && n.hold !== "harness" && n.hold.kind, "pod", n.why);

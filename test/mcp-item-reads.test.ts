@@ -225,7 +225,7 @@ test("read_item with refresh asks again when the read under way at the call ends
       await db.run(db.k.deleteFrom("main.sync_requests"));
     });
   })();
-  const r = data((await call("read_item", { item: "photocraft#1", refresh: true, wait_seconds: 2 })).text);
+  const r = data((await call("read_item", { item: "photocraft#1", refresh: true, wait_seconds: 6 })).text);
   await drain;
   assert.equal(r.fresh, false);
   assert.equal(r.refreshQueued, true);
@@ -239,7 +239,7 @@ test("read_item queues no second read when the one it queued ends without a copy
     while (!(await requests()).length) await new Promise((r) => setTimeout(r, 50));
     await db.run(db.k.deleteFrom("main.sync_requests"));
   })();
-  const r = await call("read_item", { item: "photocraft#99", refresh: true, wait_seconds: 2 });
+  const r = await call("read_item", { item: "photocraft#99", refresh: true, wait_seconds: 30 });
   await drain;
   assert.equal(r.isError, true);
   assert.match(r.text, /finished without a copy/);

@@ -76,7 +76,12 @@ export type AttemptInput = {
 };
 export type WaitingRun = { id: number; name: string; event: string };
 export type RunApproval = { head: string; runs: WaitingRun[]; approved: number[]; reread: boolean; failed: Record<string, number>; crossRepo: boolean; checkedAt: string; approvedAt: string | null };
-export type BatchMembership = { batchId: number; state: string; branch: string; prNumber: number | null };
+/**
+ * `head`: the head the car holds the PR at. `keeps`: the car's CI started and it holds no work of AutoCraft's for a PR's landing (a
+ * conflict resolution of the PR, a car CI fix), which the PR's post-merge review covers: such a car lands that version whatever is
+ * pushed later.
+ */
+export type BatchMembership = { batchId: number; head: string; state: string; branch: string; prNumber: number | null; keeps?: true };
 export type BatchPageView = { batch: BatchView; parent: BatchState | null; children: { id: number; createdAt: string }[] };
 export type BatchListRow = BatchView & { areas: string[] };
 export type { HiddenRepos };

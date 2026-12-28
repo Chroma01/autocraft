@@ -15,6 +15,7 @@
 // alone, and a parked job ends in its worker like a job whose step returned. Setting `runner_park` (read at the job's start) turns it on.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { scoped } from "./job-scope.ts";
+import { leaseGivenUp } from "../db/fence.ts";
 import type { Db } from "../db/index.ts";
 import { SETTINGS, type SettingsSnapshot } from "../data/control/index.ts";
 import { parkJob as writePark, wakeDue, wakeKey, wakeKeysOf } from "../data/jobs/index.ts";
@@ -173,6 +174,7 @@ const idsOf = (keys: readonly string[], cls: string): number[] => keys.filter((k
  * was asked). On Postgres one statement in one round trip; `look` is SQLite's reads of the same rows.
  */
 export async function parkJob(db: Db, jobId: number, req: ParkRequest): Promise<"waiting" | "queued" | null> {
+  leaseGivenUp(jobId);
   const since = req.since;
   const named = idsOf(req.on, "call"), workspaces = idsOf(req.on, "workspace"), tasks = idsOf(req.on, "task"), builds = idsOf(req.on, "build");
   return await writePark(db, jobId, {

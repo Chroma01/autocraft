@@ -12,7 +12,8 @@
 // conflict-merge did not push (the planner's outside-read effect, src/effects/writers.ts); a fix task's listing and the merge train's landing (src/merge/train/land.ts) store readings too
 // (outside_reads). A finding of a reading at the head that no outside part settles is fresh (freshOutside): it starts a fix-up
 // before the merge even when AutoCraft's own review planned nothing (src/item/next.ts), and a fresh one at the landing takes the PR
-// out of its car. Neither happens for findings that are left (outsideLeft): while a switch pauses fix-ups, on a branch AutoCraft
+// out of its car. A PR that has its place in the merge queue or a car keeps it, and does not land, while such a fix-up judges them,
+// until it has a change to push (src/item/next.ts judgesOnly). Neither happens for findings that are left (outsideLeft): while a switch pauses fix-ups, on a branch AutoCraft
 // cannot push to, once a fix-up for outside findings alone failed on them, or once OUTSIDE_SESSIONS_MAX such fix-ups ran since the
 // approval. The merge goes on and the status comment names the findings no fix-up worked through. A fix-up for outside findings
 // alone never holds the merge and never carries the PR, however it ends (src/item/reduce.ts), but for a finding it confirmed as blocking
@@ -21,19 +22,19 @@
 // changes no file for outside findings (TaskTrigger.outsideLast): each becomes a reason or a follow-up, and a blocking one asks a
 // person.
 import type { Db } from "../db/index.ts";
-import type { ItemKey, OutsideWhy, Part } from "../item/contract.ts";
+import { JUDGING_HOLD_MS, type ItemKey, type OutsideWhy, type Part } from "../item/contract.ts";
 import type { EffectRow } from "../effects/contract.ts";
 import type { Querier } from "../mirror.ts";
 import { ghRepo } from "../owners.ts";
 import { ownLoginTest } from "../github/identity.ts";
-import { freshWrite } from "../remote/permission.ts";
+import { freshWrites } from "../remote/permission.ts";
 import { emit } from "../item/events.ts";
 import { infraLayerOf } from "../effects/infra.ts";
 import { insertListedOutside, loadListedOutside, maxOutsideN, saveOutsideRead, unlistOutside, type OutsideRead } from "../data/task/index.ts";
 import { REVIEW_LENSES } from "../prompts/tasks.ts";
 import { findingClassOf } from "./review/blocking-ask.ts";
 import { OUTSIDE_QUERY, openFindings, type LivePr } from "./review/discussion.ts";
-import { countedParts, leftOut, outsideAccess, stillCounted, type CheckWrite } from "./review/outside-access.ts";
+import { countedParts, leftOut, outsideAccess, outsidePeople, stillCounted, type CheckWrites } from "./review/outside-access.ts";
 import { OUTSIDE_OUTCOMES, outsideTitle, severityOf, type OutsideOutcome, type OutsidePart, type InfraLayer, type OutsideRef, type SessionReport, type Task } from "./contract.ts";
 import type { InputDeps } from "./session.ts";
 
@@ -77,7 +78,7 @@ type OutsideTask = Parameters<typeof outsideCounts>[0][number];
 
 /**
  * Why the fresh outside findings at `head` start no fix-up (OutsideWhy); undefined when one starts for them, or there are none. The
- * planner (src/item/facts.ts outsideOf) and the landing (src/merge/train/land.ts reviewBlocks) both go by it. `fixes-off`: a switch
+ * planner (src/item/facts.ts outsideOf) and the landing (src/merge/train/land.ts landBlocks) both go by it. `fixes-off`: a switch
  * pauses fix-ups (outsideFixesPaused). `cannot-push`: pushDenied. `failed`: a fix-up for outside findings alone, queued since each
  * one's newest comment was posted, ended failed or with a question; a newer finding or comment starts another, unless one is stuck at
  * this head (TaskResult.stuck). `used-up`: OUTSIDE_SESSIONS_MAX
@@ -115,6 +116,23 @@ export function newerActivity(read: OutsideRead | null, own: (login: string) => 
   return sent ? undefined : newest;
 }
 
+/** Whether a task only judges other reviewers' findings until it has a change to push: a fix-up for them alone, or the check of what one settled. */
+export const judgesOutside = (t: Pick<Task, "kind" | "scope" | "trigger">): boolean =>
+  (t.kind === "fix" && t.trigger.outsideOnly === true) || (t.kind === "review" && t.scope === "fix-check");
+
+/**
+ * When the judging of outside findings at `head` that goes on, or ended less than JUDGING_HOLD_MS ago, began: the first of its tasks
+ * since the approval with no longer gap after it. A short time in the queue between two of them starts no new hold.
+ */
+export function judgedSince(tasks: readonly Pick<Task, "id" | "kind" | "scope" | "trigger" | "headAtStart" | "createdAt" | "endedAt">[], approvedAt: string, head: string, now: string): string | undefined {
+  let since: string | undefined, end = -Infinity;
+  for (const t of tasks.filter((x) => judgesOutside(x) && x.headAtStart === head && x.createdAt >= approvedAt).sort((a, b) => a.id - b.id)) {
+    if (Date.parse(t.createdAt) > end + JUDGING_HOLD_MS) since = t.createdAt;
+    end = Math.max(end, Date.parse(t.endedAt ?? now));
+  }
+  return Date.parse(now) > end + JUDGING_HOLD_MS ? undefined : since;
+}
+
 /** Whether a fix-up changes no file for outside findings (TaskTrigger.outsideLast): their rounds are used up. */
 export const outsideCapped = (counts: { rounds: number }): boolean => counts.rounds >= OUTSIDE_ROUNDS_MAX;
 
@@ -124,7 +142,20 @@ export const outsideCapped = (counts: { rounds: number }): boolean => counts.rou
  * stored (`moved`, no failure counted): that head gets its own read. A read GitHub's rate limit held back is thrown, as `limits`
  * says (src/github/unsent.ts isRateLimited), and counts no failure; with `limits`, so is one in which it held back an author's access check.
  */
-export async function readOutside(db: Db, q: Querier, item: ItemKey, head: string, at: string, limits?: (e: unknown) => boolean, check: CheckWrite = freshWrite): Promise<{ ok: true; open: OutsideRef[] } | { ok: false; failures: number; error: string; moved?: true }> {
+export async function readOutside(db: Db, q: Querier, item: ItemKey, head: string, at: string, limits?: (e: unknown) => boolean, check: CheckWrites = freshWrites): Promise<{ ok: true; open: OutsideRef[] } | { ok: false; failures: number; error: string; moved?: true }> {
+  const r = await fetchOutside(q, item, head, limits);
+  if (!r.ok) return { ...r, failures: r.moved ? 0 : await saveOutsideRead(db, item, head, null, at) };
+  const [open] = await outsideOpen(db, item.repo, [r.pr], await ownLoginTest(db, item.repo), check);
+  if (limits && open!.held) throw new Error(open!.held);
+  await saveOutsideRead(db, item, head, open!.open, at);
+  return { ok: true, open: open!.open };
+}
+
+/**
+ * readOutside's read of GitHub, with nothing stored: the PR with its reviews and threads, or why the read failed. `anyHead`: a PR at
+ * another head is no failure, and the caller tells by the PR's own head (`headRefOid`).
+ */
+export async function fetchOutside(q: Querier, item: ItemKey, head: string, limits?: (e: unknown) => boolean, anyHead = false): Promise<{ ok: true; pr: LivePr } | { ok: false; error: string; moved?: true }> {
   let pr: LivePr | null | undefined;
   try {
     const res = (await q.query(OUTSIDE_QUERY, { ...ghRepo(item.repo), number: item.number })) as { repository?: { pullRequest?: LivePr | null } | null } | null;
@@ -132,21 +163,28 @@ export async function readOutside(db: Db, q: Querier, item: ItemKey, head: strin
     if (!pr) throw new Error("the pull request was not returned");
   } catch (e) {
     if (limits?.(e)) throw e;
-    const error = String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 200);
-    return { ok: false, failures: await saveOutsideRead(db, item, head, null, at), error };
+    return { ok: false, error: String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 200) };
   }
-  if (pr.headRefOid && pr.headRefOid !== head) return { ok: false, failures: 0, error: `GitHub gave head ${pr.headRefOid.slice(0, 7)}, not ${head.slice(0, 7)}`, moved: true };
-  const own = await ownLoginTest(db, item.repo);
-  const held: string[] = [];
-  const access = await outsideAccess(db, item.repo, pr, own, async (...of) => {
-    const w = await check(...of);
-    if ((w.kind === "unknown" || w.kind === "unread") && w.limited) held.push(w.why);
-    return w;
+  if (!anyHead && pr.headRefOid && pr.headRefOid !== head) return { ok: false, error: `GitHub gave head ${pr.headRefOid.slice(0, 7)}, not ${head.slice(0, 7)}`, moved: true };
+  return { ok: true, pr };
+}
+
+/**
+ * The open outside findings of each of `prs` (fetchOutside), of one repo, with one access check per author of them all. `held`: GitHub's
+ * rate limit held back the check of one of that PR's authors, so its findings may lack theirs.
+ */
+export async function outsideOpen(db: Db, repo: string, prs: readonly LivePr[], own: (login: string | null) => boolean, check: CheckWrites = freshWrites): Promise<{ open: OutsideRef[]; held?: string }[]> {
+  if (!prs.length) return [];
+  const held = new Map<string, string>();
+  const access = await db.together(() => outsideAccess(db, repo, prs, own, async (...of) => {
+    const checks = await check(...of);
+    for (const [login, w] of checks) if ((w.kind === "unknown" || w.kind === "unread") && w.limited) held.set(login, w.why);
+    return checks;
+  }));
+  return prs.map((pr) => {
+    const why = outsidePeople(pr, own).map((l) => held.get(l.toLowerCase())).find((x) => x !== undefined);
+    return { open: openFindings(pr, own, access).map(refOnly), ...(why !== undefined && { held: `GitHub's rate limit held back a write access check: ${why}` }) };
   });
-  if (limits && held.length) throw new Error(`GitHub's rate limit held back a write access check: ${held[0]}`);
-  const open = openFindings(pr, own, access).map(refOnly);
-  await saveOutsideRead(db, item, head, open, at);
-  return { ok: true, open };
 }
 
 /** An outside finding without its text. */
@@ -166,7 +204,12 @@ export const OUTSIDE_BODY_CHARS = 4000;
  * (planned), or was given its outcome since that comment. A planned part dropped as unconfirmed settles nothing.
  */
 export const settledBy = (parts: readonly Part[]) => (id: string, at: string): boolean =>
-  parts.some((p) => p.outside?.id === id && !(leftOut(p) && p.outside.unconfirmed === "again") && (p.state === "planned" || p.outside.at >= at));
+  parts.some((p) => p.outside?.id === id && settles(p) && (p.state === "planned" || p.outside.at >= at));
+const settles = (p: Part): boolean => !(leftOut(p) && p.outside.unconfirmed === "again");
+
+/** The outside findings the parts gave an outcome (settledBy without those being made), each with the newest comment that outcome covered. */
+export const settledFindings = (parts: readonly Part[]): { id: string; at: string }[] =>
+  parts.flatMap((p) => (p.outside && settles(p) && p.state !== "planned" ? [{ id: p.outside.id, at: p.outside.at }] : []));
 
 /**
  * The outside findings fix task `task` lists. A task lists once: its first run reads them live, keeps those not settled on the item,

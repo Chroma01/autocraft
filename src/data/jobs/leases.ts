@@ -6,22 +6,26 @@ import { retryRows } from "../../db/rows.ts";
 import { nowIso } from "./sql.ts";
 
 /**
- * One statement; returns the keys taken (free, held by the same job, or held by a job that is not running). The takes
+ * One statement, one round trip; returns the keys taken (free, held by the same job, or held by a job that is not running). The takes
  * of one call are atomic with each other and with every other statement on the table.
  */
 export async function takeLeases(db: Db, keys: string[], job: { id: number; step: string }): Promise<Set<string>> {
-  const unique = [...new Set(keys)];
-  if (!unique.length) return new Set();
-  const q = queryDb(db);
+  if (!keys.length) return new Set();
+  const [taken] = await queryDb(db).batch([takeLeaseRows(db, keys, job)]);
+  return new Set((taken?.rows ?? []).map((r) => String(r.key)));
+}
+
+/** takeLeases' statement, for a write that sends it with its own: it returns the keys taken (`key`). `keys` is not empty. */
+export function takeLeaseRows(db: Db, keys: readonly string[], job: { id: number; step: string }) {
+  const { k } = queryDb(db);
   const at = nowIso();
-  const v = kx.valuesTable(db, unique.map((key) => ({ key })), { key: "text" }, "v");
-  const rows = await q.all(q.k.insertInto("work_leases").columns(["key", "job_id", "step", "taken_at"])
+  const v = kx.valuesTable(db, [...new Set(keys)].map((key) => ({ key })), { key: "text" }, "v");
+  return k.insertInto("work_leases").columns(["key", "job_id", "step", "taken_at"])
     .expression((eb) => eb.selectFrom(v).select(["v.key", eb.cast<number>(eb.val(job.id), "integer").as("job_id"), eb.val(job.step).as("step"), eb.val(at).as("taken_at")]).where(eb.lit(true)))
     .onConflict((oc) => oc.column("key").doUpdateSet(kx.excluded(["job_id", "step", "taken_at"]))
       .where((eb) => eb.or([eb("work_leases.job_id", "=", eb.ref("excluded.job_id")),
         eb.not(eb.exists(eb.selectFrom("jobs as lj").select(eb.lit(1).as("one")).whereRef("lj.id", "=", "work_leases.job_id").where("lj.state", "=", "running")))])))
-    .returning("key"));
-  return new Set(rows.map((r) => r.key));
+    .returning("key");
 }
 
 /** Releases leases: the keys one job holds, or every lease of the jobs. */
@@ -29,11 +33,15 @@ export async function releaseLeases(db: Db, o: { keys: string[]; jobId: number }
   const q = queryDb(db);
   if ("keys" in o) {
     if (!o.keys.length) return 0;
-    return (await q.run(q.k.deleteFrom("work_leases").where("job_id", "=", o.jobId).where(kx.inList(db, "key", o.keys)))).changes;
+    const [gone] = await q.batch([releaseLeaseRows(db, o.keys, o.jobId)]);
+    return gone?.changes ?? 0;
   }
   if (!o.jobIds.length) return 0;
   return (await q.run(releaseJobLeases(db, o.jobIds))).changes;
 }
+
+/** The statement that releases those of `keys` job `jobId` holds. */
+export const releaseLeaseRows = (db: Db, keys: readonly string[], jobId: number) => queryDb(db).k.deleteFrom("work_leases").where("job_id", "=", jobId).where(kx.inList(db, "key", [...keys]));
 
 /** The statement that releases every lease of the jobs `jobIds` (not empty). */
 export const releaseJobLeases = (db: Db, jobIds: number[]) => queryDb(db).k.deleteFrom("work_leases").where(kx.inList(db, "job_id", jobIds, "bigint"));
@@ -63,57 +71,30 @@ export async function loadItemLeases(db: Db): Promise<Map<string, number>> {
 // database server's clock (kx.serverIso), as the leader lease is (src/db/leader.ts): processes on machines whose clocks differ
 // still agree on whether a lease ran out.
 
-/** How long a job lease runs from its claim or its last renewal; its holder renews it every third of it. */
+/** How long a job lease runs from its claim or its last renewal; its holder's pulse (pulse.ts) renews it every third of it. */
 export const JOB_HOLD_MS = 30_000;
 
-/** A job lease: the job and the claim number its holder took it under. */
-export type JobHold = { id: number; epoch: number };
+/** A job lease: the job and the claim number its holder took it under; `at`: when the claim was sent (performance.now), where its holder knows. */
+export type JobHold = { id: number; epoch: number; at?: number };
 
 /**
- * A lease renewJobHolds did not renew, with its job's row as it read it after the renewal: `state` null when the row is gone.
+ * The row of a job no longer held under its lease, as the pulse read it (pulse.ts): `state` null when the row is gone.
  * `started_at` tells a job's own park (which keeps it) from a resume (which clears it).
  */
 export type Unrenewed = { id: number; state: string | null; held_by: string | null; hold_epoch: number | null; started_at: string | null };
 
 /**
- * Renews the leases `holds` of `holder` by JOB_HOLD_MS: one statement that extends only the running rows still held by `holder` under
- * their claim number. Returns the leases it did not renew, each with its row's state, holder and claim number (takenFrom reads them):
- * the job left `running` (it parked, or it ended), or another process holds it now. Those rows are read in one more statement, and only
- * when some lease was not renewed. It takes only the rows' locks: each row is written by its holder alone while it runs.
- */
-export async function renewJobHolds(db: Db, holder: string, holds: readonly JobHold[]): Promise<Unrenewed[]> {
-  if (!holds.length) return [];
-  const q = queryDb(db);
-  const out: Unrenewed[] = [];
-  for (const part of kx.batches([...holds])) {
-    const [r] = await retryRows(db, () => q.batch([q.k.updateTable("jobs").set({ held_until: kx.serverIso(db, JOB_HOLD_MS) })
-      .where(kx.inList(db, "id", part.map((h) => h.id), "bigint")).where("state", "=", "running").where("held_by", "=", holder)
-      // The CASE is cast: its inlined literals are of unknown type, Postgres reads them as text, and it has no bigint = text.
-      .where((eb) => eb("hold_epoch", "=", eb.cast<number>(kx.caseOf<number>("id", part.map((h) => [h.id, h.epoch] as const)), "bigint")))
-      .returning("id")], { rows: true }));
-    const renewed = new Set(r!.rows.map((row) => Number(row.id)));
-    const left = part.filter((h) => !renewed.has(h.id)).map((h) => h.id);
-    if (!left.length) continue;
-    const rows = new Map((await q.all(q.k.selectFrom("jobs").select(["id", "state", "held_by", "hold_epoch", "started_at"]).where(kx.inList(db, "id", left, "bigint"))))
-      .map((row) => [Number(row.id), row]));
-    for (const id of left) {
-      const row = rows.get(id);
-      out.push(row ? { id, state: row.state, held_by: row.held_by, hold_epoch: Number(row.hold_epoch), started_at: row.started_at } : { id, state: null, held_by: null, hold_epoch: null, started_at: null });
-    }
-  }
-  return out;
-}
-
-/**
- * Whether another process has taken job `row` from `holder`, whose lease `hold` renewJobHolds did not renew: a later claim (another
- * claim number), another holder, or a row someone else ended (done, failed or cancelled: this process records its own jobs' ends only
+ * Whether another process has taken job `row` from `holder`, whose lease `hold` the pulse found gone: a later claim (another
+ * claim number), another holder, or a row someone else ended (failed or cancelled: this process records those ends of its own jobs only
  * after they stopped renewing) or resumed (queued with no start: recovery's resume clears it). A row the job parked itself (waiting,
  * or queued when its wait had ended as it parked: no holder, the same claim number, its start kept) is not taken: its process is
- * about to exit. Neither is a row that is gone.
+ * about to exit. Neither is a row that is `done` under this claim, which only the run's own last write sets (recordResult's `end`)
+ * while its process still renews, nor a row that is gone.
  */
 export function takenFrom(holder: string, hold: JobHold, row: Unrenewed): boolean {
   if (row.state === null) return false;
   if (row.hold_epoch !== hold.epoch || (row.held_by !== null && row.held_by !== holder)) return true;
+  if (row.state === "done") return false;
   return !((row.state === "waiting" || row.state === "queued") && row.held_by === null && row.started_at !== null);
 }
 

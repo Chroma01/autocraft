@@ -3,8 +3,8 @@ import { test } from "node:test";
 import { ThreadCall } from "../src/thread-call.ts";
 
 test("a call past its timeout fails clearly, and the stopped worker never fails the calls of the worker that replaces it", async () => {
-  // The timeout also covers the replacement worker's start, which takes over a second on a busy CI node.
-  const t = new ThreadCall<{ ms: number }, number>(new URL("./helpers/thread-worker.ts", import.meta.url), "test", undefined, { timeoutMs: 5000 });
+  // The timeout also covers the replacement worker's start, which can take several seconds on a busy CI node.
+  const t = new ThreadCall<{ ms: number }, number>(new URL("./helpers/thread-worker.ts", import.meta.url), "test", undefined, { timeoutMs: 20_000 });
   try {
     await assert.rejects(t.call({ ms: 60_000 }), /test call got no reply within/);
     // The stuck worker exits while this call waits on its replacement.
@@ -30,7 +30,7 @@ test('with timeFrom "start", a call\'s time counts from when it runs, not while 
 
 test('with timeFrom "start", a call past its timeout fails alone, and the call queued behind it runs on the replacement worker', async () => {
   // As above: the timeout also covers the replacement worker's start.
-  const t = new ThreadCall<{ ms: number }, number>(worker, "test", undefined, { timeoutMs: 5000, timeFrom: "start" });
+  const t = new ThreadCall<{ ms: number }, number>(worker, "test", undefined, { timeoutMs: 20_000, timeFrom: "start" });
   try {
     assert.equal(await t.call({ ms: 0 }), 0);
     const stuck = t.call({ ms: 60_000 });

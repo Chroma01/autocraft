@@ -132,9 +132,15 @@ export async function loadRepoGuards(db: Db, repos: RepoKeys): Promise<Map<strin
   const pipelineOn = SETTINGS.pipelineWrites.read(sw?.value ?? undefined) as boolean;
   for (const r of rows) {
     const g = gatesOf({ review: Number(r.pipeline) === 1, fix: Number(r.fix_on) === 1, merge: Number(r.merge_on) === 1 });
-    out.set(r.repo, { enabled: r.tracked !== null && Number(r.enabled) === 1, on: g.review, fix: g.fix, merge: g.merge, pipelineOn, mainFix: r.tracked !== null && r.mainFix !== null });
+    out.set(r.repo, { enabled: r.tracked !== null && Number(r.enabled) === 1, disabled: r.tracked !== null && Number(r.enabled) !== 1, on: g.review, fix: g.fix, merge: g.merge, pipelineOn, mainFix: r.tracked !== null && r.mainFix !== null });
   }
   return out;
+}
+
+/** Whether the item core is on (setting core_v2), read from the table now, never from a settings snapshot or a held reading. 1 statement. */
+export async function loadCoreOn(db: Db): Promise<boolean> {
+  const q = queryDb(db);
+  return SETTINGS.coreV2.read((await q.get(q.k.selectFrom("main.settings").select("value").where("key", "=", SETTINGS.coreV2.name)))?.value ?? undefined);
 }
 
 /**

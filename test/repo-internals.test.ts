@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { addLogin } from "../src/access.ts";
-import { loadCaller, savePermissions } from "../src/data/access/index.ts";
+import { loadCredential, savePermissions } from "../src/data/access/index.ts";
 import { apiRoutes } from "../src/dash/api/index.ts";
 import * as promptsApi from "../src/dash/api/prompts.ts";
 import * as runnersApi from "../src/dash/api/runners.ts";
@@ -121,7 +121,8 @@ test("a writer of one repo adds a Task Runner that takes that repo's calls only,
     const old = new Date(Date.now() - 3 * 3_600_000).toISOString();
     await db.run(db.k.updateTable("access").set({ source: "github", source_checked_at: old }).where("login", "=", "mia"));
     await db.run(db.k.updateTable("repo_permissions").set({ checked_at: old }));
-    return await loadCaller(db, sha256hex(token), "token_hash", (login) => refreshLevels(db, login, github));
+    const found = await loadCredential(db, sha256hex(token), "token_hash", { refresh: (login) => refreshLevels(db, login, github) });
+    return found && "caller" in found ? found.caller : null;
   };
   assert.equal((await later())?.login, "mia");
   answer = "read";

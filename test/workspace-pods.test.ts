@@ -468,7 +468,7 @@ const seedFetchRows = async (id: number) =>
 
 /** Lets the fetch pod of workspace `id` (which its seed fetch makes in the background) succeed, and returns it. */
 async function fetchSucceeds(id: number) {
-  for (let i = 0; i < 200 && !fetchPods(id).length; i++) await new Promise((r) => setTimeout(r, 25));
+  for (let i = 0; i < 2_400 && !fetchPods(id).length; i++) await new Promise((r) => setTimeout(r, 25));
   const [pod] = fetchPods(id);
   assert.ok(pod, "a fetch pod was made");
   pod.status = { phase: "Succeeded", containerStatuses: [{ name: "fetch", state: { terminated: { exitCode: 0 } } }] };

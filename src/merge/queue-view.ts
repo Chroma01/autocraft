@@ -7,7 +7,7 @@ import { mergeQueueRows } from "../data/item/index.ts";
 import type { BatchState } from "../data/merge/types.ts";
 import type { MergeQueue } from "./adapter.ts";
 import { carFeeds, waitOf, type CarFeedEntry, type CarWait } from "./car-feed.ts";
-import { CAR_FIX_NOTE } from "./train/ci.ts";
+import { CAR_FIX_NOTE, SILENT_NOTE } from "./train/ci.ts";
 import { closeRule } from "./train/close.ts";
 import { loadMetrics } from "./train/metrics.ts";
 import { loadParams } from "./train/params.ts";
@@ -49,7 +49,8 @@ export function carPhase(car: Car, runs: readonly CarRun[]): CarPhase {
   if (car.fixAt !== null && car.summary?.startsWith(CAR_FIX_NOTE)) return "fixing";
   if (car.firstFailedAt !== null || car.buildState === "failed") return "failed";
   if (car.buildState === "passed" || car.buildState === "skipped") return "green";
-  if (runsGreen(runs)) return "green";
+  // Passed runs that are not the car's CI (a skipped workflow, a code scan) make no car green while the note says its CI did not report.
+  if (!car.summary?.startsWith(SILENT_NOTE) && runsGreen(runs)) return "green";
   return car.prAt ? "running" : "building";
 }
 
@@ -110,6 +111,7 @@ export function closeWaitText(w: { close: true } | { close: false; wait: CloseWa
     case "pace": return `pace between car starts${until}`;
     case "value": return "value test: stacking on the running cars does not pay yet (checked each pass)";
     case "slots": return "every CI slot is in use (a car ending frees one)";
+    case "conflict": return "a car conflicts with the default branch; no car is stacked on it until the cars below it landed and it is rebuilt";
     case "repin": return "the top car waits for its repin's lockfile rebuild";
     case "red": return "a car failed and does not land as it is; no car is stacked on it until it is resolved";
     case "publish": return "cars in a row did not publish; the next starts once new code is released, the default branch moves or a PR is queued";

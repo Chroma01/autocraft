@@ -5,7 +5,7 @@ import { parsePinRef, parsePrRef, repinTarget } from "../task/kinds/repin-manife
 import { trackedDep } from "../owners.ts";
 import { commentPieces, GITHUB_COMMENT_MAX } from "../github/note.ts";
 import { scrub } from "../runner/scrub.ts";
-import { ANSWERS_KEPT, AUTO_RULE, itemId, proposalOf, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN, type By, type Facts, type Goal, type ItemKey, type ItemRow, type LiveTasks, type OffDefaultPin, type Part, type Question, type Recommendation } from "../item/contract.ts";
+import { ANSWERS_KEPT, AUTO_RULE, itemId, proposalOf, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN, sameApproval, type By, type Facts, type Goal, type ItemKey, type ItemRow, type LiveTasks, type OffDefaultPin, type Part, type Question, type Recommendation } from "../item/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import { writtenRepo } from "../owners.ts";
 import { isIssueReview, pushesOf, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
@@ -27,6 +27,12 @@ export type Applied = {
   queuedBehind: number | null;
   /** The one-line confirmation, the same on every surface. */
   line: string;
+  /** Whether the row's approval is the one it had, or the automatic rule's taken over by the sender: no command withdrew it or gave another. */
+  approvalStands?: boolean;
+  /** The commands ask for a full review before the merge. */
+  asksReview?: boolean;
+  /** The parts a `fix` planned, also those that were planned already. */
+  fixes?: number[];
 };
 
 export type ApplyContext = {
@@ -225,7 +231,8 @@ const withLine = (given: string | null, line: string): string => (given?.trim() 
  */
 function againTrigger(trigger: TaskTrigger): TaskTrigger {
   const { said: _said, replyTo: _replyTo, questionId: _q, asked: _asked, chose: _chose, afterUpdate: _after, routeAs: _route, answers: _answers, ...kept } = trigger;
-  return kept;
+  // A resolution for a car is judged by its own faults, also when the task that asked was from before that rule.
+  return kept.batchResolve && kept.base !== undefined ? { ...kept, ownFaults: true } : kept;
 }
 
 const refText = (row: ItemRow): string => `${row.item.repo}#${row.item.number}`;
@@ -428,14 +435,14 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   };
   /**
    * The start time a person keeps when they take over a PR the automatic rule started and approved for merge, else their own. Only
-   * while the PR is in the merge queue at the head they act on: it is queued once every check the rule's approval asked for covered
+   * while the PR is in the merge queue, or keeps its place there (ItemRow.mergePaused, or a merge call in flight), at the head they act on: it is queued once every check the rule's approval asked for covered
    * that head (src/item/next.ts), so those checks still count and the PR keeps its place and its car. A PR not queued there may owe a
    * check of AutoCraft's own push that a person's approval no longer asks for: it is reviewed anew. Read before the approval moves.
    */
   const ruleStart = (): By | null => {
     const head = o.seenHead ?? o.head;
     return r.kind === "pr" && by.login !== AUTO_RULE && r.goal === "merge" && r.started?.login === AUTO_RULE && r.approved?.login === AUTO_RULE
-      && !!head && r.mergeQueued?.head === head ? { ...by, at: r.started.at } : null;
+      && !!head && (r.mergeQueued ?? r.mergePaused ?? r.mergeStarted)?.head === head ? { ...by, at: r.started.at } : null;
   };
   let pushingPlaced = false;
   /** The key of an `update` earlier in the message: the pushing work after it waits for its merge (TaskTrigger.afterUpdate). */
@@ -523,7 +530,10 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
     if (r.carry && r.carry.off === undefined) r.carry = null;
   };
 
+  let stands = true, asksReview = false;
+  const fixes: number[] = [];
   for (const c of list) {
+    const approved = r.approved;
     if (updating !== null && GOAL_WORK.has(c.word)) r.updateFirst = { key: updating, by: by.login };
     switch (c.word) {
       case "yes":
@@ -548,6 +558,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           break;
         }
         r.fullReview = c.fullReview || fixUpBlind;
+        asksReview = r.fullReview;
         // A full review the person asks for is a new one: the rule's reviews do not count for it.
         if (!r.fullReview) r.started = ruleStart() ?? r.started;
         start("merge");
@@ -681,10 +692,11 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           delete p.droppedAt;
           planned.push(p.n);
         }
+        fixes.push(...planned);
         const unstarted = r.goal === null;
         const nothing = c.parts === null && !planned.length && !done.length;
         if (unstarted) start("review");
-        else if (nothing && r.goal === "merge" && !(fixUpBlind && reviewEnded)) r.fullReview = true;
+        else if (nothing && r.goal === "merge" && !(fixUpBlind && reviewEnded)) r.fullReview = asksReview = true;
         if (planned.length) lines.push(t("Planned: part {parts}.", { parts: listOf(planned) }));
         if (done.length) lines.push(t("Part {parts} is fixed already.", { parts: listOf(done) }));
         if (nothing) {
@@ -896,6 +908,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         lines.push(t("Released by {login}; nothing is started.", who));
         break;
     }
+    if (approved !== r.approved && !sameApproval(approved, r.approved) && !(approved?.login === AUTO_RULE && r.approved)) stands = false;
   }
   // Work a person asked for that did not run holds the merge (ItemRow.droppedWork) until a person merges, sends work, or answers
   // its question.
@@ -936,5 +949,6 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   return {
     row: r, tasks: kept, effects, cancel: all ? "all" : replaced, queuedBehind: all ? null : queuedBehind,
     line: lines.join(" ") || t("Nothing changed on {ref}.", { ref: refText(row) }),
+    approvalStands: stands, asksReview, fixes,
   };
 }

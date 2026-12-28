@@ -1,7 +1,7 @@
 // The round-trip budget of the harness's calls in a workspace pod (src/build/workspaces.ts execWs), as a task run places its
-// inputs (src/task/workspace.ts placeInputs): the workspace and its pod are checked once for all the files, and each file is
-// one `ws put` exec recorded by two writes of one round trip each, its start (with its call number and the workspace's last call) and its end. The
-// cluster is a stand-in, so the fence check each cluster call makes in production is not counted here.
+// inputs (src/task/workspace.ts placeInputs): the workspace and its pod are checked once for all the files, each file is one
+// `ws put` exec, and two writes of one round trip each record them all, their start before the first exec and their end. The
+// cluster is a stand-in, so the fence check the cluster calls make in production is not counted here.
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -13,16 +13,12 @@ import { connectDb } from "../helpers/raw-db.ts";
 import { tmpdir } from "../world-db.ts";
 import { expectBudget } from "./budget.ts";
 
-/** Round trips each placed file costs on Postgres: the call's start (its stream lock and insert) and its end. */
-const TRIPS_PER_FILE = 2;
-/** Statements of the same: the start's lock and insert, and the end's two updates. */
-const PER_FILE = 4;
-/** Round trips of placing one file: the workspace's state, its row with its environment, and the file's start and end. */
+/** Round trips of placing the files: the workspace's state, its row with its environment, and their start and end. */
 const ONE_TRIPS = 6;
 /** Statements of the same on SQLite. */
 const ONE = 9;
 
-test("placing a task's inputs checks the pod once and records each file in two writes", { timeout: 600_000 }, async () => {
+test("placing a task's inputs checks the pod once and records all the files in two writes", { timeout: 600_000 }, async () => {
   const execs: string[][] = [];
   const api = {
     listPods: async (_ns: string, _sel: string) => [{ metadata: { name: "ws-pod", labels: { "craft.build/workspace": String(wsId) } }, status: { phase: "Running" } }],
@@ -53,7 +49,7 @@ test("placing a task's inputs checks the pod once and records each file in two w
       },
       close: () => db.close(),
     };
-  }, { perUnit: PER_FILE, tripsPerUnit: TRIPS_PER_FILE });
+  }, { perUnit: 0 });
   if (one.roundTrips > 0) assert.ok(one.roundTrips <= ONE_TRIPS, `placing one file costs ${one.roundTrips} round trips, at most ${ONE_TRIPS}`);
   else assert.ok(one.statements <= ONE, `placing one file costs ${one.statements} statements, at most ${ONE}`);
 });

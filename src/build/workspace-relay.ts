@@ -29,7 +29,7 @@ export const REPLY_CHANNEL = "workspace_reply";
 /** How often the waiting dashboard request calls `tick` (the HTTP layer writes a keep-alive byte). */
 const TICK_MS = scaled(15_000);
 /** The poll behind the wake on Postgres; while a side is not listening (connecting, or the connection failed) it polls at the model queue's interval. */
-const SAFETY_POLL_MS = scaled(10_000);
+export const SAFETY_POLL_MS = scaled(10_000);
 /** A session's first images keep their bytes on the row, for the Workspaces page; later ones keep only type, size and hash. */
 export const KEPT_IMAGES = 60;
 /** Kept image bytes are dropped this long after their workspace ended. */
@@ -80,7 +80,7 @@ async function queueCall(db: Db, lease: { id: number; runId: number | null }, na
 }
 
 /** Resolves a waiter early: `poke` before `wait` makes the next wait return at once. */
-class Waker {
+export class Waker {
   #poked = false;
   #fire: (() => void) | null = null;
   poke(): void {

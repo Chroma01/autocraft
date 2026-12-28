@@ -1,6 +1,7 @@
 // One simulated world (design 10.2): a fake GitHub over the mirror tables, fake Task Runners and pods, and the clock, over
 // one database. The fakes are the seams of CoreDeps plus the outside world the core reads. Every write the core makes
 // reaches GitHub only through them, so `writes()` is the complete record of what AutoCraft did.
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import type { Db } from "../../src/db/index.ts";
 import { queryDb, type QueryDb } from "../../src/db/query-db.ts";
@@ -249,11 +250,18 @@ export type Sim = SimWorld & {
   restart(): void;
 };
 
-/** `fns` whose calls made by a process that a restart stopped meanwhile never return (SimState.process). */
+const stepProcess = new AsyncLocalStorage<number>();
+/** Runs a task step as the runner process of now: after a restart it is the stopped process's, whatever it was doing. */
+export const asProcess = <T>(state: SimState, step: () => T): T => stepProcess.run(state.process, step);
+/** The process a call at a seam comes from: its step's, else the running one. */
+export const callerProcess = (state: SimState): number => stepProcess.getStore() ?? state.process;
+
+/** `fns` whose calls by a process that a restart stopped, before or during the call, never return (SimState.process). */
 function ofProcess<T extends object>(state: SimState, fns: T): T {
   const never = (): Promise<never> => new Promise<never>(() => {});
   return Object.fromEntries(Object.entries(fns).map(([k, f]) => [k, typeof f !== "function" ? f : async (...a: unknown[]) => {
-    const process = state.process;
+    const process = callerProcess(state);
+    if (process !== state.process) return await never();
     try {
       const r: unknown = await f(...a);
       return process === state.process ? r : await never();

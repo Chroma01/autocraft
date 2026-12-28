@@ -69,6 +69,19 @@ test("a kept read is read again once its window passes, its clock moves or its t
   assert.equal(reads, 4, "past the window in time it reads again");
 });
 
+test("a kept read within its window when a load starts serves that load, though the window ends before the load uses it", async (t) => {
+  const w = await setup();
+  const nowMs = 1_000_000;
+  const folded = () => loadFactsContext(w.db, { limitDefaults: { merge: 50 }, mergedSince: () => null, fold: { nowMs, route: false, envs: true, pool: false } });
+  await folded();
+  const ctx = await folded();
+  const at = Date.now();
+  t.mock.method(Date, "now", () => at + KEEP_MS);
+  let reads = 0;
+  await keptRead(w.db, ctx, "envs", nowMs, async () => ++reads);
+  assert.equal(reads, 0, "the load makes no statement more");
+});
+
 test("the kept routing view is read again after a runner's status changes and inside a transaction", async () => {
   const w = await setup();
   const ctx = await load(w);

@@ -256,22 +256,27 @@ export const chunks = <T>(rows: readonly T[], n: number = JSON_CHUNK): T[][] => 
  * inside `db.write`.
  */
 export async function updateFrom(db: Db, table: string, keyCols: readonly string[], rows: readonly Record<string, Param>[], setCols?: readonly string[]): Promise<number> {
-  if (rows.length === 0) return 0;
+  const q = queryDb(db);
+  let changed = 0;
+  for (const stmt of updateFromStatements(db, table, keyCols, rows, setCols)) changed += (await q.run(stmt)).changes;
+  return changed;
+}
+
+/** updateFrom's statements, for a write that sends them with its own (QueryDb.batch). */
+export function updateFromStatements(db: Db, table: string, keyCols: readonly string[], rows: readonly Record<string, Param>[], setCols?: readonly string[]): Compilable<unknown>[] {
+  if (rows.length === 0) return [];
   const set = setCols ?? Object.keys(rows[0]).filter((c) => !keyCols.includes(c));
   if (set.length === 0 || keyCols.length === 0) throw new Error("updateFrom needs key columns and columns to set");
-  const qdb = queryDb(db), k = qdb.k as any;
+  const k = queryDb(db).k as any;
   const names = [...keyCols, ...set].map(ident);
-  let changed = 0;
-  for (const chunk of chunks(rows)) {
+  return chunks(rows).map((chunk) => {
     const v = db.dialect === "postgres"
       ? sql`json_populate_recordset(NULL::${sql.table(table)}, ${JSON.stringify(chunk)}::json)`.as("v")
       : valuesTable(db, chunk, Object.fromEntries(names.map((n) => [n, "text" as const])), "v");
-    const q = k.updateTable(table).from(v)
+    return k.updateTable(table).from(v)
       .set((eb: ExpressionBuilder<any, any>) => Object.fromEntries(set.map((c) => [c, eb.ref(`v.${c}`)])))
       .where((eb: ExpressionBuilder<any, any>) => eb.and(keyCols.map((c) => eb(`${table}.${c}`, "=", eb.ref(`v.${c}`)))));
-    changed += (await qdb.run(q)).changes;
-  }
-  return changed;
+  });
 }
 
 // ---- item refs ----------------------------------------------------------------------------------------------------

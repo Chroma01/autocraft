@@ -2,7 +2,7 @@
 // one, red CI at the head, a fork AutoCraft cannot update, and a review that left files unread.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { openBurst, recordCarRuns, recordEjections, saveMainFailures, savePrHeadFailures, settleEjections, updateCars, type CheckFailures } from "../src/data/merge/index.ts";
+import { openBurst, recordCars, recordEjections, saveMainFailures, savePrHeadFailures, settleEjections, updateCars, type CheckFailures } from "../src/data/merge/index.ts";
 import { recordRefusal } from "../src/data/landing/index.ts";
 import { insertTask, moveTask } from "../src/data/task/index.ts";
 import { queryDb } from "../src/db/query-db.ts";
@@ -78,9 +78,9 @@ both("stored signals: a car failure, red CI at the head, a fork that refuses upd
   const alone = async () => ((await queueRisk(db, "app", [next]))[0]!.alone ?? []).map((a) => a.kind);
   assert.deepEqual(await alone(), ["failed-in-car"]);
   const [again] = await openBurst(db, [{ repo: "app", base: sha("a"), tip: sha("c"), below: null, root: sha("a"), members: [{ number: 2, head: next.head, resolved: false }] }], at(10), "test");
-  await recordCarRuns(db, "app", again!.id, [{ runId: 1, workflow: "ci", createdAt: at(11), startedAt: at(11), completedAt: null, conclusion: null, cancelled: false }]);
+  await recordCars(db, "app", [{ car: again!.id, runs: [{ runId: 1, workflow: "ci", createdAt: at(11), startedAt: at(11), completedAt: null, conclusion: null, cancelled: false }] }]);
   assert.deepEqual(await alone(), ["failed-in-car"], "a car still running clears nothing");
-  await recordCarRuns(db, "app", again!.id, [{ runId: 1, workflow: "ci", createdAt: at(11), startedAt: at(11), completedAt: at(30), conclusion: "success", cancelled: false }]);
+  await recordCars(db, "app", [{ car: again!.id, runs: [{ runId: 1, workflow: "ci", createdAt: at(11), startedAt: at(11), completedAt: at(30), conclusion: "success", cancelled: false }] }]);
   await updateCars(db, "app", [{ id: again!.id, at: at(30), set: { state: "superseded" } }]);
   assert.deepEqual(await alone(), [], "one green car run of the new head clears the flag");
 });

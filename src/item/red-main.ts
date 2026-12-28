@@ -146,13 +146,13 @@ export function redMainBody(o: { base: string; head: string; failing: readonly F
  * follow the default branch's failures, so the event re-plans it whatever it waits on.
  */
 export async function onMainCi(db: Db, repo: string, head: string, red: boolean, failing: FailingTest[], at: string): Promise<ItemKey | null> {
-  const s = await redMainState(db, repo);
+  const [s, approvals] = await Promise.all([redMainState(db, repo), red ? loadMainFixApprovals(db, [repo]) : null]);
   if (!red) {
     // Keyed by the green head: a close skipped because main was red again by the time it was sent must not stop a later green head's close.
     if (s.pr && s.branch) await enqueue(db, [{ kind: "close-red-main-pr", item: s.pr, as: null, key: redMainCloseKey(s.pr, head), branch: s.branch }], at);
     return s.pr;
   }
-  const approval = (await loadMainFixApprovals(db, [repo])).get(repo);
+  const approval = approvals?.get(repo);
   if (s.pr) {
     if (approval) await sendRedMainIntent(db, s.pr, approval.by, at);
     return s.pr;

@@ -6,6 +6,7 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { parseSearch } from "../../db/search.ts";
 import { hiddenRepos } from "../control/fragments.ts";
+import { storedOf } from "../item/sensitive.ts";
 import { inScopeExpr } from "../control/started.ts";
 import type { KeySource } from "../keys.ts";
 import { joinKeys, keyChunks, presetColumns, qualified, refKey, splitKey, type AnyQ } from "./shared.ts";
@@ -90,13 +91,17 @@ export async function loadPrMirror(db: Db, keys: KeySource): Promise<Map<RefKey,
   return out;
 }
 
+const SENSITIVE = ["head", "base", "rules", "reasons", "at", "unread", "barred"] as const;
+
 /** loadPrMirror's statement for one chunk of keys. */
 export function prMirrorQuery(db: Db, keys: KeySource) {
   const q = queryDb(db);
   const itemCols = presetColumns("pr");
   return joinKeys(db, q.k.selectFrom("items as i"), keys, "i")
       .leftJoin("pr_checks as pc", (j) => j.onRef("pc.repo", "=", "i.repo").onRef("pc.number", "=", "i.number"))
+      .leftJoin("sensitive_answers as sa", (j) => j.onRef("sa.repo", "=", "i.repo").onRef("sa.number", "=", "i.number"))
       .select((eb) => [
+        ...SENSITIVE.map((c) => eb.ref(`sa.${c}`).as(`s_${c}`)),
         ...qualified("i", itemCols).map((c) => eb.ref(c as "i.repo").as(`i_${c.slice(2)}`)),
         eb.ref("pc.head_oid").as("c_head_oid"), eb.ref("pc.state").as("c_state"), eb.ref("pc.is_draft").as("c_is_draft"), eb.ref("pc.overall").as("c_overall"),
         eb.case().when("pc.overall", "in", ["failure", "pending"]).then(eb.ref("pc.checks")).end().as("c_checks"),
@@ -112,7 +117,7 @@ export function prMirrorFrom(rows: readonly unknown[], out = new Map<RefKey, PrM
     const checks = r.c_overall === null || r.c_overall === undefined ? null
       : { repo: item.repo, number: item.number, head_oid: r.c_head_oid, state: r.c_state, is_draft: r.c_is_draft, overall: r.c_overall, checks: r.c_checks ?? null,
           mergeable: r.c_mergeable, merge_state: r.c_merge_state ?? null, maintainer_can_modify: r.c_mcm, fetched_at: r.c_fetched_at };
-    out.set(refKey(item.repo, item.number), { item, checks });
+    out.set(refKey(item.repo, item.number), { item, checks, sensitive: storedOf(Object.fromEntries(SENSITIVE.map((c) => [c, r[`s_${c}`]]))) });
   }
   return out;
 }
@@ -175,6 +180,16 @@ export async function searchItems(db: Db, search: string, opts: { repos?: string
     ref: refKey(r.repo, r.number), score: r.score,
     ...(opts.snippets ? { snippets: [r.title_snippet, r.body_snippet].filter((x): x is string => !!x && x.includes(MARKS.open)) } : {}),
   }));
+}
+
+/** The open PRs of `repo` that change one of these files at their current head, by file. One statement. */
+export async function openPrsChanging(db: Db, repo: string, paths: readonly string[]): Promise<Map<string, number[]>> {
+  if (!paths.length) return new Map();
+  const rows = await queryDb(db).all(queryDb(db).k.selectFrom("pr_files as f")
+    .innerJoin("items as i", (j) => j.onRef("i.repo", "=", "f.repo").onRef("i.number", "=", "f.number").onRef("i.head_oid", "=", "f.head"))
+    .select(["f.path", "f.number"]).where("f.repo", "=", repo).where("i.kind", "=", "pr").where("i.state", "=", "OPEN").where(kx.inList(db, "f.path", [...new Set(paths)]))
+    .orderBy("f.path").orderBy("f.number"), { label: "mirror.openPrsChanging" });
+  return new Map([...Map.groupBy(rows, (row) => row.path)].map(([path, all]) => [path, all.map((row) => Number(row.number))]));
 }
 
 /**

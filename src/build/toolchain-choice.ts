@@ -208,9 +208,7 @@ export async function repoToolchains(db: Db, repos: readonly string[], available
   const names = [...new Set(repos)];
   const out = new Map<string, ToolchainChoice>();
   if (!names.length) return out;
-  const reads = await loadRepoToolchains(db, names);
-  const cfg = await readConfig(db, names.map((r) => `toolchain:${r}`));
-  const have = available ?? await availableToolchains(db);
+  const [reads, cfg, have] = await db.together(() => Promise.all([loadRepoToolchains(db, names), readConfig(db, names.map((r) => `toolchain:${r}`)), available ?? availableToolchains(db)]));
   for (const r of names) out.set(r, chooseToolchain(reads.get(r) ?? null, cfg.repo(r).toolchain, have));
   return out;
 }

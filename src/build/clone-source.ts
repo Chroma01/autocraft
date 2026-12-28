@@ -15,14 +15,9 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { Db } from "../db/index.ts";
 import { SOURCE_MISSING, type CloneSourceAnswer } from "../worker/tarball.ts";
+import { commitGone } from "./clone-commit.ts";
 import { sourceLimit, SourceTooLargeError } from "./source-limit.ts";
 import { withArchive, type RepairOpts } from "./workspace-launch.ts";
-
-/** git's words, in a failed fetch of a commit, for a commit the server does not have. */
-const COMMIT_GONE = /not our ref|couldn't find remote ref|unadvertised object|no such remote ref/i;
-
-/** Whether a failed fetch of a commit (cloneWith, or the clone repair's fetch) says GitHub has no such commit. */
-export const commitGone = (e: unknown): boolean => e instanceof Error && /^git fetch failed:/.test(e.message) && COMMIT_GONE.test(e.message);
 
 /** The response a clone source that was not streamed gets: why, as CloneSourceAnswer reads it. */
 export function cloneSourceRefusal(e: unknown, repo: string, sha: string): CloneSourceAnswer {
@@ -51,7 +46,7 @@ async function* resumed(first: IteratorResult<Buffer>, rest: AsyncIterator<Buffe
  */
 export async function serveCloneSource(db: Db, t: { repo: string; headSha: string }, res: ServerResponse, o: { repair?: RepairOpts; log?: (line: string) => void } = {}): Promise<void> {
   try {
-    await withArchive(t.repo, t.headSha, await sourceLimit(db, t.repo), async (src) => {
+    await withArchive(db, t.repo, t.headSha, await sourceLimit(db, t.repo), async (src) => {
       if (res.headersSent || res.destroyed) throw new Error("the source stream was cut partway");
       const it = src.open()[Symbol.asyncIterator]();
       try {

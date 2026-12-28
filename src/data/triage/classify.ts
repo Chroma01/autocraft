@@ -8,6 +8,7 @@ import { retryRows } from "../../db/rows.ts";
 import { recordRuns, recordRunsStatement, type RunRecord, type Scrub } from "../inference/runs.ts";
 import { usageWrites } from "../inference/usage.ts";
 import type { UsageRow } from "../inference/types.ts";
+import type { RowWrites } from "../inference/index.ts";
 import { resolveKeys, type KeySource, type Ref } from "../keys.ts";
 import { addAudit } from "../control/audit.ts";
 import { itemsOfRepos, openItem } from "../mirror/fragments.ts";
@@ -247,6 +248,11 @@ export async function countVerdicts(db: Db, f: { run: string; classifier?: strin
 
 const KEY = ["repo", "number", "classifier", "run_id"] as const;
 
+/** The stored rows of verdicts, one per key: the last given. */
+const verdictRowsOf = (rows: readonly VerdictInput[]) =>
+  [...new Map(rows.map((r) => [JSON.stringify([r.repo, r.number, r.classifier, r.run_id]), r])).values()]
+    .map((r) => ({ repo: r.repo, number: r.number, classifier: r.classifier, run_id: r.run_id, at: r.at, type_label: r.type_label, flags: r.flags, probs: r.probs, reason: r.reason, input_hash: r.input_hash }));
+
 /**
  * Stores the rows in one write, replacing the row of each key with a new one (a new rowid, which the dashboard reads as "changed
  * since" and the settled table's triggers mark dirty). Several rows of one key: the last counts. `with` sends the verdicts' statements
@@ -257,8 +263,7 @@ const KEY = ["repo", "number", "classifier", "run_id"] as const;
  */
 async function storeVerdicts(db: Db, rows: readonly VerdictInput[], write?: (verdicts: Compilable<unknown>[]) => Promise<unknown>): Promise<{ stored: Set<RefKey>; error?: unknown }> {
   const stored = new Set<RefKey>();
-  const byKey = new Map(rows.map((r) => [JSON.stringify([r.repo, r.number, r.classifier, r.run_id]), r]));
-  const list = [...byKey.values()].map((r) => ({ repo: r.repo, number: r.number, classifier: r.classifier, run_id: r.run_id, at: r.at, type_label: r.type_label, flags: r.flags, probs: r.probs, reason: r.reason, input_hash: r.input_hash }));
+  const list = verdictRowsOf(rows);
   const q = queryDb(db);
   const alone = (stmts: Compilable<unknown>[]) => retryRows(db, () => q.batch(stmts, { rows: true }));
   if (!list.length) {
@@ -286,6 +291,11 @@ async function storeVerdicts(db: Db, rows: readonly VerdictInput[], write?: (ver
   }
 }
 
+/** The statements that store verdicts, for a write that sends them with its own; of several rows of one key the last counts. */
+export function verdictWrites(db: Db, rows: readonly VerdictInput[]): Compilable<unknown>[] {
+  return kx.replaceRowsStatements(db, "main.classifications", KEY, verdictRowsOf(rows));
+}
+
 /** `kx.replaceRows` on `(repo, number, classifier, run_id)`; rows get new rowids in the given order; if the batch fails each row is stored alone and the first error thrown after. */
 export async function saveVerdicts(db: Db, rows: VerdictInput[]): Promise<Set<RefKey>> {
   const { stored, error } = await storeVerdicts(db, rows);
@@ -295,15 +305,16 @@ export async function saveVerdicts(db: Db, rows: VerdictInput[]): Promise<Set<Re
 
 /**
  * A Jev chunk's results in one write: the runs of its calls (recordRuns), its usage rows (with `keepEarlier`, the rows of an
- * earlier pass under the same names renamed first, recordUsage), its verdict rows and its `classify_state` rows. On Postgres one
+ * earlier pass under the same names renamed first, recordUsage), its verdict rows, its `classify_state` rows and `also`, the
+ * caller's row writes for the answers its requests carried for other steps. On Postgres one
  * round trip, a row write: inserts, upserts of values computed here and the delete-and-insert of the verdicts' own keys, which wait
  * only for writes of the same rows. A verdict that cannot be stored is left out and its error returned, not thrown, once the rest
  * is stored (storeVerdicts): it costs neither the other verdicts nor the usage of calls already paid for.
  */
-export async function saveJevChunk(db: Db, c: { runs?: readonly RunRecord[]; scrub?: Scrub; usage?: readonly UsageRow[]; keepEarlier?: boolean; verdicts: VerdictInput[]; failed: JevFailed[] }): Promise<{ stored: Set<RefKey>; error?: unknown }> {
+export async function saveJevChunk(db: Db, c: { runs?: readonly RunRecord[]; scrub?: Scrub; usage?: readonly UsageRow[]; keepEarlier?: boolean; verdicts: VerdictInput[]; failed: JevFailed[]; also?: RowWrites }): Promise<{ stored: Set<RefKey>; error?: unknown }> {
   const q = queryDb(db);
   const runs = c.runs ?? [];
-  const rest = [...usageWrites(db, c.usage ?? [], { keepEarlier: c.keepEarlier }), ...jevFailedWrites(db, c.failed)];
+  const rest = [...usageWrites(db, c.usage ?? [], { keepEarlier: c.keepEarlier }), ...jevFailedWrites(db, c.failed), ...(c.also ?? [])];
   const runsPg = db.dialect === "postgres" ? recordRunsStatement(db, runs, c.scrub) : null;
   // The verdicts go first: one that fails stops the write before the rest ran. Inside an open transaction on SQLite, which has no
   // savepoint around it (QueryDb.attempt), the rest would otherwise stay written and be written again without the verdicts.

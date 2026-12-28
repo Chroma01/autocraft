@@ -17,8 +17,10 @@ import { jevCloudflareConfig } from "./jev-cloudflare.ts";
 import { JEV_RATE_LIMIT_BACKOFF_MIN } from "../stages/registry.ts";
 import { audit } from "../dash/audit.ts";
 import type { Db } from "../db/index.ts";
+import { streamDomain } from "../db/domains.ts";
+import { WriteBatch } from "./batch.ts";
 import { loadRecentJevSummaries } from "../data/inference/index.ts";
-import { deleteSetting, setting, settingFresh, writeSetting } from "../data/control/index.ts";
+import { deleteSetting, noteWritten, setting, settingFresh, writeSetting } from "../data/control/index.ts";
 
 export const JEV_ENABLED_KEY = "jev_enabled";
 export const JEV_UNAVAILABLE_KEY = "jev_unavailable";
@@ -122,7 +124,7 @@ export async function markJevWorking(db: Db, startedMs: number): Promise<void> {
   await db.write(async () => {
     const l = parseRateLimit(await settingFresh(db, JEV_RATE_LIMIT_KEY));
     if (l && Date.parse(l.at) < startedMs) await deleteSetting(db, JEV_RATE_LIMIT_KEY);
-  });
+  }, { locks: [RATE_LIMIT_LOCK] });
 }
 
 export const JEV_RATE_LIMIT_KEY = "jev_rate_limit";
@@ -156,24 +158,38 @@ export function jevRetryAfterMs(stderr: string, nowMs: number = Date.now()): num
   return Number.isFinite(at) ? Math.max(0, at - nowMs) : null;
 }
 
+/** The wait after one more 429 (markJevRateLimited) on the one recorded before. Pure. */
+function limitAfter(prev: JevRateLimit | null, { retryAfterMs, nowMs }: { retryAfterMs: number | null; nowMs: number }): JevRateLimit {
+  const prevUntil = prev ? Date.parse(prev.until) : 0;
+  const streak = prev ? (prevUntil > nowMs ? prev.streak : prev.streak + 1) : 0;
+  // At least a second, so a Retry-After of 0 does not let a pass send its next chunk into the same limit at once.
+  const named = retryAfterMs === null ? JEV_RATE_LIMIT_BACKOFF_MIN[Math.min(streak, JEV_RATE_LIMIT_BACKOFF_MIN.length - 1)]! * 60_000 : Math.max(retryAfterMs, 1000);
+  const waitMs = Math.min(named, JEV_RATE_LIMIT_MAX_MS);
+  return { until: new Date(Math.max(nowMs + waitMs, prevUntil)).toISOString(), at: new Date(nowMs).toISOString(), streak };
+}
+
+/** The lock of the rate-limit row: writers of it wait for each other instead of failing on each other's commits. */
+const RATE_LIMIT_LOCK = streamDomain("settings", JEV_RATE_LIMIT_KEY);
+
+/** The 429s of calls running side by side (a chunk makes up to `jev_parallel`) go in one write, those that come during it in the next. */
+const rateLimits = new WriteBatch<{ retryAfterMs: number | null; nowMs: number }, JevRateLimit>(async (db, rows) => await db.write(async () => {
+  let l = parseRateLimit(await settingFresh(db, JEV_RATE_LIMIT_KEY));
+  for (const r of rows) l = limitAfter(l, r);
+  await put(db, JEV_RATE_LIMIT_KEY, JSON.stringify(l));
+  return rows.map(() => l!);
+}, { locks: [RATE_LIMIT_LOCK] }));
+
 /**
  * Records a 429: Jev calls wait `retryAfterMs` (at least a second), or without it the backoff period of the streak. A 429 while a
  * wait still runs (a parallel call hit the same limit) keeps the streak; one after the wait ended takes the next period. The wait
  * never ends earlier than one already recorded, and no wait is longer than JEV_RATE_LIMIT_MAX_MS. The row is read and written in
- * one transaction, so parallel 429s cannot shorten each other's wait.
+ * one transaction under its own lock, so parallel 429s, in this process or another, cannot shorten each other's wait.
  */
 export async function markJevRateLimited(db: Db, retryAfterMs: number | null, nowMs: number = Date.now()): Promise<JevRateLimit> {
-  return await db.write(async () => {
-    const prev = parseRateLimit(await settingFresh(db, JEV_RATE_LIMIT_KEY));
-    const prevUntil = prev ? Date.parse(prev.until) : 0;
-    const streak = prev ? (prevUntil > nowMs ? prev.streak : prev.streak + 1) : 0;
-    // At least a second, so a Retry-After of 0 does not let a pass send its next chunk into the same limit at once.
-    const named = retryAfterMs === null ? JEV_RATE_LIMIT_BACKOFF_MIN[Math.min(streak, JEV_RATE_LIMIT_BACKOFF_MIN.length - 1)]! * 60_000 : Math.max(retryAfterMs, 1000);
-    const waitMs = Math.min(named, JEV_RATE_LIMIT_MAX_MS);
-    const row: JevRateLimit = { until: new Date(Math.max(nowMs + waitMs, prevUntil)).toISOString(), at: new Date(nowMs).toISOString(), streak };
-    await put(db, JEV_RATE_LIMIT_KEY, JSON.stringify(row));
-    return row;
-  });
+  const l = await rateLimits.add(db, { retryAfterMs, nowMs });
+  // Another job's call may have made the write: this job's settings snapshot sees the wait too.
+  noteWritten(db, [[JEV_RATE_LIMIT_KEY, JSON.stringify(l)]]);
+  return l;
 }
 
 /** When the running rate-limit wait ends (ms), or null when none runs. */

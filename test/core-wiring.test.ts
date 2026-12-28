@@ -278,7 +278,7 @@ test("an event the reducer keeps failing on stays one inbox row and shows in hea
     // An older stuck event of another repo has a check of its own, so a viewer who cannot see that repo still sees this one.
     const old = new Date(0).toISOString();
     const [other] = await db.write(() => addInbox(db, [{ item: { repo: "other", number: 2 }, at: old, kind: "closed", by: null }], old, old));
-    await retryInbox(db, other!, { tries: 1, nextAt: old, at: old, error: "refused" });
+    await retryInbox(db, [{ id: other!, tries: 1, nextAt: old, at: old, error: "refused" }]);
     assert.deepEqual((await coreInboxes(now)).map((c) => c.repo).sort(), [item.repo, "other"].sort());
     await removeInbox(db, other!);
 

@@ -13,8 +13,8 @@ export type RepinState = "pending" | "done" | "failed";
 /** `branch`: a branch of the upstream whose sources get the commit too (a PR's own repin, never a car's). */
 export type RepinTarget = { ecosystem: string; upstream: string; slug: string; commit: string; crates: string[]; branch?: string };
 
-/** What a repin moves (`targets`), and the car members that change a moved pin (`movers`). */
-export type RepinPlan = { targets: RepinTarget[]; movers: number[] };
+/** What a repin moves (`targets`), the car members that change a moved pin (`movers`), and the lock command's version it was made with (`lockRules`). */
+export type RepinPlan = { targets: RepinTarget[]; movers: number[]; lockRules?: number };
 
 export type CarRepin = {
   id: number; repo: string; from: string; plan: RepinPlan; taskId: number | null; state: RepinState; commit: string | null; reason: string | null;
@@ -40,6 +40,14 @@ export async function loadCarRepin(db: Db, repo: string, from: string): Promise<
   const rows = await q.all(q.k.selectFrom("merge_car_repins").select([...COLUMNS]).where("repo", "=", repo).where("from_sha", "=", from)
     .orderBy("id", "desc").limit(1), { label: "merge.carRepin" });
   return rows[0] ? repinOf(rows[0] as Row) : null;
+}
+
+/** Those of the car tips `tips` in `repo` that have a repin. 1 statement. */
+export async function loadCarRepinTips(db: Db, repo: string, tips: readonly string[]): Promise<Set<string>> {
+  if (!tips.length) return new Set();
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("merge_car_repins").select("from_sha").distinct().where("repo", "=", repo).where(kx.inList(db, "from_sha", [...tips])), { label: "merge.carRepinTips" });
+  return new Set(rows.map((r) => r.from_sha));
 }
 
 /** The ended (failed or done) repin tries of `repo` updated since `since`, newest update first. 1 statement. */

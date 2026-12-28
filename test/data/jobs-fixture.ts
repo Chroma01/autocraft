@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import type { Db, Dialect } from "../../src/db/index.ts";
 import { queryDb } from "../../src/db/query-db.ts";
 import type { FlatUnit } from "../helpers/query-count.ts";
+import { keepLeases, renewLeases, type JobHold, type Unrenewed } from "../../src/data/jobs/index.ts";
 import { TEST_PG_URL, testDatabase } from "../test-db.ts";
 
 export async function withDb<T>(dialect: Dialect, fn: (db: Db) => Promise<T>): Promise<T> {
@@ -49,4 +50,16 @@ export async function seedJobs(db: Db, rows: Seed[]): Promise<number[]> {
     }).returning("id")))!.id);
   }
   return ids;
+}
+
+/** Renews the leases `holds` of `holder` with a pulse, as a job host's are (src/data/jobs/pulse.ts); the rows of those no longer held. */
+export async function renewHolds(db: Db, holder: string, holds: readonly JobHold[]): Promise<Unrenewed[]> {
+  const out: Unrenewed[] = [];
+  const off = keepLeases(db, { holder, holds: () => [...holds], unrenewed: (_hold, row) => out.push(row), failed: () => {} });
+  try {
+    await renewLeases(db);
+  } finally {
+    off();
+  }
+  return out;
 }

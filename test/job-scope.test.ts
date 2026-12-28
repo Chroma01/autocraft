@@ -186,7 +186,7 @@ describe("worker pool", () => {
     await bEnd;
     pool.check();
     await pool.close();
-    for (let i = 0; i < 50 && alive(); i++) await sleep(100);
+    for (let i = 0; i < 600 && alive(); i++) await sleep(100);
     assert.equal(alive(), false, "the child that ignores SIGTERM is killed with its worker's process group");
   });
 

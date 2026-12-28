@@ -7,12 +7,17 @@ import type { Readable } from "node:stream";
 import { SourceArchiveError, missingObjects, type RepairFetch } from "../src/build/clone-repair.ts";
 import { exec, Git } from "../src/github/git.ts";
 import { archiveOf, type TaskLease } from "../src/remote/tools.ts";
+import type { CommitFetch } from "../src/build/clone-commit.ts";
+import { testDatabase } from "./test-db.ts";
 import { SCRATCH } from "./scratch.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "remote-archive-"));
 process.env.AUTOCRAFT_FIXUP_DIR = join(dir, "fixups");
 process.env.AUTOCRAFT_DIFF_CACHE = join(dir, "cache", "diffs");
+
+/** The clones hold the commits, so the database is not read. */
+const NO_DB = null as never;
 
 const read = async (s: Readable): Promise<Buffer> => {
   const parts: Buffer[] = [];
@@ -34,14 +39,16 @@ describe("tarball archives", () => {
     const sha = wg("rev-parse", "HEAD");
     wg("push", "-q", repo, "HEAD:refs/heads/main");
     const lease = { mounts: [{ kind: "tarball", repo: "r", sha }] } as unknown as TaskLease;
-    assert.equal(await archiveOf(lease, "r", "0".repeat(40)), null);
-    const first = await read((await archiveOf(lease, "r", sha))!);
+    assert.equal(await archiveOf(NO_DB, lease, "r", "0".repeat(40)), null);
+    const first = await read((await archiveOf(NO_DB, lease, "r", sha))!);
     assert.match(first.toString("latin1"), /f\.txt/);
-    await new Promise((r) => setTimeout(r, 200));
-    const cached = readdirSync(join(dir, "cache", "archives"));
+    // The cache file gets its name just after the stream ends.
+    const archives = () => { try { return readdirSync(join(dir, "cache", "archives")); } catch { return []; } };
+    for (const end = Date.now() + 60_000; !archives().includes(`r@${sha}.tar`) && Date.now() < end;) await new Promise((r) => setTimeout(r, 20));
+    const cached = archives();
     assert.deepEqual(cached, [`r@${sha}.tar`]);
     assert.ok(existsSync(join(dir, "cache", "archives", cached[0]!)));
-    const second = await read((await archiveOf(lease, "r", sha))!);
+    const second = await read((await archiveOf(NO_DB, lease, "r", sha))!);
     assert.ok(first.equals(second));
   });
 
@@ -70,14 +77,48 @@ describe("tarball archives", () => {
       execFileSync("git", ["-c", "protocol.file.allow=always", "fetch", "-q", "--depth=1", "--no-tags", `file://${src}`, `+${want}:refs/repair/head`], { env: { ...process.env, GIT_DIR: to, GIT_CONFIG_GLOBAL: "/dev/null" } });
     };
     const lease = { mounts: [{ kind: "tarball", repo: "r2", sha }] } as unknown as TaskLease;
-    const failure = await read((await archiveOf(lease, "r2", sha, { repairFetch }))!).then(() => null, (e: unknown) => e);
+    const failure = await read((await archiveOf(NO_DB, lease, "r2", sha, { repairFetch }))!).then(() => null, (e: unknown) => e);
     assert.ok(failure instanceof SourceArchiveError && failure.message.includes(blob), String(failure));
 
     // The repair runs in the background.
-    for (let i = 0; i < 100 && (await missingObjects(g, sha)).length; i++) await new Promise((r) => setTimeout(r, 100));
+    for (let i = 0; i < 600 && (await missingObjects(g, sha)).length; i++) await new Promise((r) => setTimeout(r, 100));
     assert.deepEqual(await missingObjects(g, sha), []);
     assert.deepEqual(fetches, [sha]);
-    const again = await read((await archiveOf(lease, "r2", sha, { repairFetch }))!);
+    const again = await read((await archiveOf(NO_DB, lease, "r2", sha, { repairFetch }))!);
     assert.match(again.toString("latin1"), /g\.txt/);
+  });
+
+  it("fetches a commit the clone lacks, only for a mount the bundle lists, and has none that GitHub does not have", async () => {
+    const src = join(dir, "src3");
+    const plain = (...a: string[]): string => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...a], { cwd: src, encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" } }).trim();
+    mkdirSync(src, { recursive: true });
+    plain("init", "-q");
+    writeFileSync(join(src, "g.txt"), "fetched\n");
+    plain("add", "."); plain("commit", "-qm", "c");
+    const t = await testDatabase();
+    try {
+      const db = await t.open({ app: true });
+      const sha = plain("rev-parse", "HEAD"), gone = "1".repeat(40);
+      const fetches: string[] = [];
+      const commitFetch: CommitFetch = async (g, _repo, want, ref) => {
+        fetches.push(want);
+        if (want === gone) throw new Error(`git fetch failed: fatal: remote error: upload-pack: not our ref ${gone}`);
+        execFileSync("git", ["-c", "protocol.file.allow=always", "fetch", "-q", "--no-tags", `file://${src}`, `+${want}:refs/workspace/${ref}`], { env: { ...process.env, GIT_DIR: g.dir, GIT_CONFIG_GLOBAL: "/dev/null" } });
+      };
+      const lease = { mounts: [sha, gone].map((s) => ({ kind: "tarball", repo: "r3", sha: s })) } as unknown as TaskLease;
+      assert.equal(await archiveOf(db, lease, "r3", "2".repeat(40), { local: true, commitFetch }), null);
+      assert.deepEqual(fetches, [], "a commit the lease does not list is not fetched");
+      assert.match((await read((await archiveOf(db, lease, "r3", sha, { local: true, commitFetch }))!)).toString("latin1"), /g\.txt/);
+      assert.equal(await archiveOf(db, lease, "r3", gone, { local: true, commitFetch }), null);
+      // A client that went away starts no fetch of a commit the clone lacks, and leaves no archive slot taken.
+      const lease4 = { mounts: [{ kind: "tarball", repo: "r4", sha }] } as unknown as TaskLease;
+      const before = fetches.length;
+      await assert.rejects(archiveOf(db, lease4, "r4", sha, { local: true, commitFetch, signal: AbortSignal.abort(new Error("client went away")) }), /client went away/);
+      assert.equal(fetches.length, before);
+      for (let i = 0; i < 5; i++) await assert.rejects(archiveOf(db, lease4, "r4", sha, { local: true, commitFetch, signal: AbortSignal.abort(new Error("gone")) }), /gone/);
+      assert.match((await read((await archiveOf(db, lease4, "r4", sha, { local: true, commitFetch }))!)).toString("latin1"), /g\.txt/);
+    } finally {
+      await t.close();
+    }
   });
 });

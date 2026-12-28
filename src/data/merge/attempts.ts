@@ -30,20 +30,22 @@ export async function listMerges(db: Db, f: { refs?: KeySource; repo?: string; s
   return rows.map((r) => ({ rowid: Number(r.rowid), repo: r.repo, number: r.number, head: r.head_oid, runId: r.run_id, at: r.at, path: r.path, method: r.method, outcome: r.outcome, reason: r.reason, ci: r.ci, mergeable: r.mergeable }));
 }
 
-/** How many distinct PRs merged since `f.since`: one aggregate statement over the merged rows (index merges_merged_at). */
-export async function countMerges(db: Db, f: { since: string; repos?: string[] }): Promise<number> {
-  if (f.repos && f.repos.length === 0) return 0;
+/**
+ * How many distinct PRs merged since `f.since`, and how many approved versions of PRs that stayed open landed since then (their
+ * `merge-version` audit rows, train.ts carsLanded): one statement (indexes merges_merged_at and audit_action_at).
+ */
+export async function countMerges(db: Db, f: { since: string }): Promise<number> {
   const row = await queryDb(db).get(countMergesQuery(db, f));
   return Number(row?.n ?? 0);
 }
 
 /** countMerges's statement, one row `n`, for a reader that runs it inside a larger one. */
-export function countMergesQuery(db: Db, f: { since: string; repos?: string[] }) {
+export function countMergesQuery(db: Db, f: { since: string }) {
   const q = queryDb(db);
   const merged = q.k.selectFrom("merges as m").select(["m.repo", "m.number"]).distinct()
-    .where("m.outcome", "=", kx.literal("merged")).where("m.at", ">=", f.since)
-    .$if(!!f.repos, (s) => s.where(kx.inList(db, "m.repo", f.repos!)));
-  return q.k.selectFrom(merged.as("d")).select((eb) => eb.fn.countAll<number>().as("n"));
+    .where("m.outcome", "=", kx.literal("merged")).where("m.at", ">=", f.since);
+  const versions = q.k.selectFrom("audit as a").select((eb) => eb.fn.countAll<number>().as("n")).where("a.action", "=", "merge-version").where("a.at", ">=", f.since);
+  return q.k.selectFrom(merged.as("d")).select((eb) => eb(eb.fn.countAll<number>(), "+", versions).as("n"));
 }
 
 /**

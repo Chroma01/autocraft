@@ -271,11 +271,11 @@ export type QueueCarShape = {
   openedAt: string; ciStartedAt: string | null;
   /** The checks on its tip, required ones first, then the others, optional ones last. */
   checks: QueueCheckShape[];
-  /** What it waits on now, from its phase and checks (never a stored note), and the same in English for the CLI and MCP. */
+  /** What it waits on now, from its phase, its checks and why the train does not land it, and the same in English for the CLI and MCP. */
   wait: CarWait; waitText: string;
   /** Its timeline, oldest first. A PR the viewer may not see is left out. */
   feed: CarFeedEntry[];
-  /** When it is expected to land (src/merge/landing.ts); null: it is red and does not land as it is. */
+  /** When it is expected to land (src/merge/landing.ts); null: it is red or held, and does not land as it is. */
   lands: CarLanding | null;
   /** Why it rides alone: its one PR was risky when it was packed; null: not so (or its PR is veiled). */
   alone: string | null;
@@ -292,9 +292,10 @@ export type QueueCheckShape = {
 /**
  * What the queued PRs in no car wait for before the next car starts: `now` (the next pass starts it), `quiet` (approvals still
  * arrive) or `hold` (the oldest PR's hold limit) until `until`, `pace` (time between car starts) until `until`, `value` (stacking on
- * the running cars does not pay yet), `slots` (every CI run in use).
+ * the running cars does not pay yet), `slots` (every CI run in use), `conflict` (a car ahead
+ * conflicts with the default branch and waits to be rebuilt).
  */
-export type QueueWaitShape = { kind: "now" | "quiet" | "hold" | "pace" | "value" | "slots" | "repin" | "red" | "publish"; until: string | null };
+export type QueueWaitShape = { kind: "now" | "quiet" | "hold" | "pace" | "value" | "slots" | "conflict" | "repin" | "red" | "publish"; until: string | null };
 /** A PR ejected from a car in the last day, with the one-line reason. */
 export type QueueEjectedShape = { item: ItemKey; title: string; at: string; reason: string | null };
 /** A car that landed: its integration PR, its members and when the default branch moved to its tip. */

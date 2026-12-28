@@ -28,12 +28,17 @@ export function placesOf(train: Train, queue: readonly Waiting[], wait: QueueWai
 
 const PASSED = new Set(["success", "skipped", "neutral"]);
 
-/** Whether a car's recorded runs ended passing: the newest run of each workflow, cancelled runs not counted, passed. Pure. */
+/**
+ * Whether a car's recorded runs ended passing: the newest run of each workflow passed, cancelled runs not counted, nor a run whose jobs
+ * were all skipped beside one that ran (ci.ts latestRuns). Pure.
+ */
 export function runsGreen(runs: readonly Pick<CarRun, "workflow" | "createdAt" | "completedAt" | "conclusion" | "cancelled">[]): boolean {
   const newest = new Map<string, (typeof runs)[number]>();
   for (const r of runs) {
     const had = newest.get(r.workflow);
-    if (!r.cancelled && (!had || r.createdAt >= had.createdAt)) newest.set(r.workflow, r);
+    if (r.cancelled) continue;
+    const skipped = r.conclusion === "skipped", hadSkipped = !had || had.conclusion === "skipped";
+    if (skipped === hadSkipped ? !had || r.createdAt >= had.createdAt : hadSkipped) newest.set(r.workflow, r);
   }
   const counted = [...newest.values()];
   return counted.length > 0 && counted.every((r) => r.completedAt !== null && r.conclusion !== null && PASSED.has(r.conclusion));

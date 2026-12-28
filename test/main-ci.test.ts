@@ -9,7 +9,7 @@ import { mainCiRepos, pollMainCi, redMainHeads, settledMainHeads } from "../src/
 import { loadTrip, loadTrips, tripStage } from "../src/data/control/index.ts";
 import { Transient, type Querier } from "../src/mirror.ts";
 import { loadLatestMainHeads, loadMainCiAt, saveMainHeads } from "../src/data/mirror/mainci.ts";
-import { saveMainFailures, type CheckFailures } from "../src/data/merge/index.ts";
+import { loadMainFailuresOf, saveMainFailures, type CheckFailures } from "../src/data/merge/index.ts";
 import { mainFailingAt } from "../src/mainci/no-new.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
@@ -229,6 +229,82 @@ test("a head whose run the next head superseded is read again after the branch m
   assert.deepEqual([row.state, row.settled_state], ["superseded", null]);
   assert.equal((await loadLatestMainHeads(db, ["app"])).get("app")?.head_sha, b2, "the tip is still the head the poll read last");
   assert.deepEqual(await mainFailingAt(db, "app", a1), [{ id: "a::t1" }], "the baseline at a1 is the tested head before it");
+});
+
+test("a red head with a check still pending is read again for its late failures, and holds no place of the heads read at every poll", async () => {
+  mkdirSync(SCRATCH, { recursive: true });
+  const db = await connectDb(join(mkdtempSync(join(SCRATCH, "main-ci-")), "t.db"));
+  const ago = (min: number) => new Date(Date.now() - min * 60_000).toISOString();
+  await db.run(db.k.insertInto("tracked_repos").values({ name: "app", added_by: "op", added_at: ago(180), pipeline: 1 }));
+  await putRepos(db, { name: "app", visibility: "public", synced_at: ago(180) });
+  const sha = (n: number) => String(n).repeat(40);
+  const [LINUX, WINDOWS] = ["ci / gate (ubuntu-24.04)", "ci / gate (windows-2025)"] as const;
+  const save = (n: number, state: "red" | "running", checks: MainCheck[]) => saveMainHeads(db, [{ repo: "app", sha: sha(n), branch: "main", state, checks: JSON.stringify(checks),
+    failing: JSON.stringify(checks.filter((x) => x.state === "failure").map(({ name, url }) => ({ name, url }))), committed_at: ago(60 - n), headline: `Change ${n}` }], ago(50 - n));
+  // Oldest first: a red head whose checks all ended, a running one, then three red ones with a check pending.
+  await save(1, "red", [c(LINUX, "failure"), c(WINDOWS, "success")]);
+  await save(2, "running", [c(LINUX, "pending"), c(WINDOWS, "pending")]);
+  for (const n of [3, 4, 5]) await save(n, "red", [c(LINUX, "failure"), c(WINDOWS, "pending")]);
+
+  const run = (name: string, conclusion: string | null) => ({ __typename: "CheckRun", name, status: conclusion ? "COMPLETED" : "IN_PROGRESS", conclusion, detailsUrl: null });
+  const commit = (oid: string, windows: string | null) => ({ oid, committedDate: ago(10), messageHeadline: "Change", statusCheckRollup: { contexts: { nodes: [run(LINUX, "FAILURE"), run(WINDOWS, windows)] } } });
+  let asked: string[] = [];
+  const client: Querier = {
+    spent: 0, remaining: null,
+    query: async (q, v) => {
+      const vars = v as Record<string, string>;
+      if (q.includes("defaultBranchRef")) return Object.fromEntries(Object.keys(vars).map((k) => [k.replace("o", "r"), { defaultBranchRef: { name: "main", target: commit(sha(9), null) } }])) as never;
+      if (!q.includes("object(oid:")) return {} as never;
+      const keys = Object.keys(vars).filter((k) => k.startsWith("s"));
+      asked.push(...keys.map((k) => vars[k]!));
+      return Object.fromEntries(keys.map((k) => [`a${k.slice(1)}`, { object: commit(vars[k]!, vars[k] === sha(5) ? "FAILURE" : null) }])) as never;
+    },
+  };
+  await pollMainCi(db, client);
+  assert.deepEqual(asked.sort(), [sha(3), sha(4), sha(5)]);
+  const row = (await loadMainCiAt(db, [{ repo: "app", sha: sha(5) }])).get(`app@${sha(5)}`)!;
+  assert.deepEqual((JSON.parse(row.failing) as { name: string }[]).map((f) => f.name), [LINUX, WINDOWS], "the late failure is stored");
+
+  asked = [];
+  await pollMainCi(db, client);
+  assert.deepEqual(asked, [sha(2)], "the red heads still pending wait, the ended ones are done");
+});
+
+test("the tests of a check that failed late are read at a later poll when its log could not be read, and a log that is gone is asked for once", async () => {
+  mkdirSync(SCRATCH, { recursive: true });
+  const [LINUX, WINDOWS] = ["ci / gate (ubuntu-24.04)", "ci / gate (windows-2025)"] as const;
+  const ago = (min: number) => new Date(Date.now() - min * 60_000).toISOString();
+  for (const v of [{ sha: "7".repeat(40), error: "HTTP 502: Bad Gateway", polls: [[], ["a::t2"]], asked: 2 }, { sha: "8".repeat(40), error: "HTTP 410: Gone", polls: [[], []], asked: 1 }]) {
+    const db = await connectDb(join(mkdtempSync(join(SCRATCH, "main-ci-")), "t.db"));
+    await db.run(db.k.insertInto("settings").values({ key: "core_v2", value: "1" }));
+    await db.run(db.k.insertInto("tracked_repos").values({ name: "app", added_by: "op", added_at: ago(180), pipeline: 1 }));
+    await putRepos(db, { name: "app", visibility: "public", synced_at: ago(180) });
+    // Red on Linux with its failures stored, Windows pending, and the branch has moved on.
+    await saveMainHeads(db, [{ repo: "app", sha: v.sha, branch: "main", state: "red", failing: JSON.stringify([{ name: LINUX, url: null }]), checks: JSON.stringify([c(LINUX, "failure"), c(WINDOWS, "pending")]), committed_at: ago(30), headline: "Change" }], ago(20));
+    const linux: CheckFailures = { steps: [{ step: "test", keys: ["test a::t1"], targets: [], crash: false }], tests: ["a::t1"], summary: null, bad: null, runId: 1 };
+    await saveMainFailures(db, { repo: "app", headSha: v.sha, state: "read", keys: { [LINUX]: linux }, reason: null, readAt: ago(15) });
+    const run = (name: string, conclusion: string | null) => ({ __typename: "CheckRun", name, status: conclusion ? "COMPLETED" : "IN_PROGRESS", conclusion, detailsUrl: null });
+    const commit = (oid: string, legs: string | null) => ({ oid, committedDate: ago(10), messageHeadline: "Change", statusCheckRollup: { contexts: { nodes: [run(LINUX, legs), run(WINDOWS, legs)] } } });
+    const client: Querier = {
+      spent: 0, remaining: null,
+      query: async (q) => (q.includes("defaultBranchRef") ? { r0: { defaultBranchRef: { name: "main", target: commit("9".repeat(40), null) } } }
+        : q.includes("object(oid:") ? { a0: { object: commit(v.sha, "FAILURE") } } : {}) as never,
+    };
+    let asked = 0;
+    const gh = async (args: string[]): Promise<string> => {
+      if (args[1]?.includes("/check-runs")) return JSON.stringify({ check_runs: [LINUX, WINDOWS].map((name, i) => ({ id: i + 1, name, status: "completed", conclusion: "failure", started_at: ago(25), details_url: "https://github.com/o/app/actions/runs/1/job/1" })) });
+      if (args[1] !== "view") return "{}";
+      if (++asked === 1) throw new Error(v.error);
+      return [LINUX, WINDOWS].flatMap((name, i) => [`---- a::t${i + 1} stdout ----`, `thread 'a::t${i + 1}' panicked at src/x.rs:3:1:`, "boom", "", "failures:", `    a::t${i + 1}`].map((l) => `${name}\ttest\t${l}`)).join("\n");
+    };
+    for (const tests of v.polls) {
+      await pollMainCi(db, client, undefined, () => {}, gh);
+      const stored = [...(await loadMainFailuresOf(db, [["app", v.sha]])).values()][0]!;
+      assert.equal(stored.state, "read");
+      assert.deepEqual([stored.keys[LINUX]?.tests, stored.keys[WINDOWS]?.tests ?? []], [["a::t1"], tests], v.error);
+    }
+    assert.equal(asked, v.asked, v.error);
+  }
 });
 
 test("a head read again whose gate runs were cancelled when the branch moved on is stored superseded, not red", async () => {

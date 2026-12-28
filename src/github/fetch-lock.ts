@@ -8,7 +8,7 @@
 // pods on one volume). A lock whose heartbeat stopped is taken over; a holder whose event loop stalled past that point
 // only lets a second fetch run beside its own, which git tolerates.
 //
-// The clones sit on a shared volume, so every file system call here is asynchronous: a slow one must not hold the event loop.
+// The clones may sit on a network volume, so every file system call here is asynchronous: a slow one must not hold the event loop.
 import { randomBytes } from "node:crypto";
 import { link, mkdir, open, readdir, readFile, rename, stat, unlink, utimes, writeFile, type FileHandle } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
@@ -16,15 +16,30 @@ import { basename, dirname, join, resolve, sep } from "node:path";
 /** The fetch lock's file name inside a clone. */
 export const FETCH_LOCK = "autocraft-fetch.lock";
 
-export type FetchLockOpts = { pollMs?: number; heartbeatMs?: number; staleMs?: number; maxWaitMs?: number };
+/**
+ * `signal`: once it aborts, the wait for the lock ends and `fn` runs without it (`held` false). `needless`: asked at each look
+ * of the wait; once it says true the wait ends the same way (when it fails, the wait goes on).
+ */
+export type FetchLockOpts = { pollMs?: number; heartbeatMs?: number; staleMs?: number; maxWaitMs?: number; signal?: AbortSignal; needless?: () => Promise<boolean> };
 
-const sleep = (ms: number) => new Promise((ok) => setTimeout(ok, ms));
+/** Waits `ms`, or less when `signal` aborts. */
+const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((ok) => {
+  if (signal?.aborted) return ok();
+  const done = (): void => {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", done);
+    ok();
+  };
+  const timer = setTimeout(done, ms);
+  signal?.addEventListener("abort", done, { once: true });
+});
 const ignore = (): void => {};
 
 /**
  * Runs `fn` while holding the lock file `path`, waiting for any other holder first. The lock only saves work, so `fn` runs
  * without it when it could not be taken: after `maxWaitMs` (60 s) of waiting, or when the file system refuses the lock file.
  * `held` tells `fn` which: work that is safe only under the lock (removing what another fetch may still be writing) checks it.
+ * An aborted `o.signal` ends the wait the same way.
  */
 export async function withFileLock<T>(path: string, fn: (held: boolean) => Promise<T>, o: FetchLockOpts = {}): Promise<T> {
   let release: (() => Promise<void>) | null = null;
@@ -58,15 +73,16 @@ async function acquire(path: string, o: FetchLockOpts): Promise<(() => Promise<v
   const waiting = `${path}.waiting`;
   await mkdir(dirname(path), { recursive: true });
   const token = randomBytes(8).toString("hex");
-  if (Date.now() - (released.get(path) ?? 0) < 1_000 && Date.now() - await mtimeOf(waiting) < 1_000) await sleep(2 * poll + Math.floor(Math.random() * poll));
+  if (Date.now() - (released.get(path) ?? 0) < 1_000 && Date.now() - await mtimeOf(waiting) < 1_000) await sleep(2 * poll + Math.floor(Math.random() * poll), o.signal);
   for (;;) {
     const release = await create(path, token, beat);
     if (release) return release;
     if (await takeOver(path, stale)) continue;
-    if (Date.now() >= until) return null;
+    // A `needless` that fails (its probe could not run) is no answer: the wait goes on rather than ending beside a live holder.
+    if (Date.now() >= until || o.signal?.aborted || await o.needless?.().catch(() => false)) return null;
     // Only the hand-over is lost when the mark cannot be written.
     await writeFile(waiting, "").catch(ignore);
-    await sleep(poll + Math.floor(Math.random() * poll));
+    await sleep(poll + Math.floor(Math.random() * poll), o.signal);
   }
 }
 

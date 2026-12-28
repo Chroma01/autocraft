@@ -1,5 +1,5 @@
 // The PR's own diff at two of its heads, for a review of the commits after an accepted head (src/task/kinds/review.ts): each head diffed against
-// its merge base with the base branch, as GitHub shows a PR's diff. Read from git in the shared repository cache, GitHub's compare when git
+// its merge base with the base branch, as GitHub shows a PR's diff. Read from git in AutoCraft's clone of the repo, GitHub's compare when git
 // cannot say; never from a cache that a new runner process lacks.
 import { BASE_NAME } from "../../core/rules.ts";
 import { exec, fixupDir, Git } from "../../github/git.ts";
@@ -28,7 +28,7 @@ export async function ownDiffsAt(git: Git, from: string, to: string, baseTip: st
 }
 
 /**
- * The own diffs from git: the base branch, the PR's head ref and each commit fetched into the shared bare cache, which the
+ * The own diffs from git: the base branch, the PR's head ref and each commit fetched into AutoCraft's clone, which the
  * review's checkout uses too. A head the PR no longer has (a force-push) is fetched by its id. No size limit: the diff is computed locally.
  */
 export async function gitOwnDiffs(repo: string, number: number, baseRef: string, from: string, to: string, git = new Git(exec, fixupDir(), repo)): Promise<OwnDiffs> {
@@ -68,7 +68,7 @@ export const roundOwnDiffs: OwnDiffReader = async (repo, number, baseRef, from, 
 
 /**
  * The PR's diff from git when GitHub does not serve it: `head` against its merge base with `base`, as GitHub's compare of the
- * two would show it, from the shared repository cache the workspace's seed reads too. No size limit: the diff is computed locally.
+ * two would show it, from AutoCraft's clone of the repo. No size limit: the diff is computed locally.
  */
 export async function gitPrDiff(repo: string, number: number, at: { head: string; base: string }, git = new Git(exec, fixupDir(), repo)): Promise<DiffResult> {
   if (!sharedName(repo) || !SHA.test(at.head) || !SHA.test(at.base)) return { ok: false, tooLarge: false, error: "unusable repository or commit name" };
@@ -83,7 +83,8 @@ export async function gitPrDiff(repo: string, number: number, at: { head: string
 
 /**
  * `fetch` with git in its place when GitHub read the pull request at the wanted head but did not serve its diff (`at`: over its size
- * limit or a failed compare). A diff neither gives is a plain read failure (`tooLarge` false), since no size makes a diff unreadable.
+ * limit or a failed compare). A diff neither gives is a read failure (`tooLarge` false), since no size makes a diff unreadable, and
+ * keeps `at`, which tells it from a pull request GitHub did not give at that head.
  * A head that moved stays marked (`moved`), so the caller does not take it for an unreadable diff.
  */
 export const orGit = (fetch: DiffFetcher, fromGit: typeof gitPrDiff = gitPrDiff): DiffFetcher => async (repo, number, head) => {
@@ -91,7 +92,7 @@ export const orGit = (fetch: DiffFetcher, fromGit: typeof gitPrDiff = gitPrDiff)
   if (r.ok) return r;
   if (!r.at) return { ok: false, tooLarge: false, error: r.error, ...(r.moved !== undefined && { moved: r.moved }) };
   const g = await fromGit(repo, number, r.at);
-  return g.ok ? g : { ok: false, tooLarge: false, error: `GitHub does not serve the diff (${r.error}); git: ${g.error}` };
+  return g.ok ? g : { ok: false, tooLarge: false, error: `GitHub does not serve the diff (${r.error}); git: ${g.error}`, at: r.at };
 };
 
 /**
@@ -123,4 +124,25 @@ export async function carFixDiff(repo: string, tip: string, commit: string, git 
   } catch (e) { fromGit = errorOf(e); }
   const r = await gh(["api", "-H", "Accept: application/vnd.github.diff", `repos/${slugOf(repo)}/compare/${tip}...${commit}`]);
   return r.code === 0 ? { ok: true, text: r.out } : { ok: false, tooLarge: false, error: `git: ${fromGit}; GitHub: ${r.err.trim().slice(0, 200)}` };
+}
+
+/**
+ * What the merge of version `head` of a PR landed: the diff of its merge commit against that commit's first parent, from git. The merge
+ * commit is the one in the history of `sha`, the default branch's commit the landing made, whose second parent is `head`. A landing that
+ * fast-forwarded to `head` made none: the version's diff is then against where it left `base`, the default branch before the landing.
+ */
+export async function landedVersionDiff(repo: string, sha: string, head: string, base?: string, git = new Git(exec, fixupDir(), repo)): Promise<DiffResult> {
+  if (!sharedName(repo) || !SHA.test(sha) || !SHA.test(head)) return { ok: false, tooLarge: false, error: "unusable repository or commit name" };
+  try {
+    const { owner: org, name: ghName } = ghRepo(repo);
+    if (!(await git.fetchCommit(org, ghName, sha))) return { ok: false, tooLarge: false, error: `commit ${sha.slice(0, 7)} could not be fetched` };
+    const merges = (await git.must(["rev-list", "--merges", "--parents", `${head}..${sha}`])).split("\n").map((l) => l.trim().split(" "));
+    const merge = merges.find(([, , second]) => second === head);
+    if (!merge && base && SHA.test(base) && (await git.git(["merge-base", "--is-ancestor", head, sha])).code === 0) {
+      const from = (await git.must(["merge-base", base, head])).trim();
+      if (from !== head) return { ok: true, text: await git.diffText(from, head) };
+    }
+    if (!merge) return { ok: false, tooLarge: false, error: `${sha.slice(0, 7)} holds no merge of ${head.slice(0, 7)}` };
+    return { ok: true, text: await git.diffText(merge[1]!, merge[0]!) };
+  } catch (e) { return { ok: false, tooLarge: false, error: errorOf(e) }; }
 }

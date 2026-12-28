@@ -14,7 +14,7 @@ import { InfraError } from "../../effects/infra.ts";
 import { rateLimited } from "../../github/unsent.ts";
 import { mergedVia, splitDiff, type DiffResult, type MergedFetcher } from "./diff.ts";
 import { changedHunks } from "./own-diff.ts";
-import { carFixDiff, prDiffOrGit, roundOwnDiffs, type OwnDiffReader } from "./own-diffs.ts";
+import { carFixDiff, landedVersionDiff, prDiffOrGit, roundOwnDiffs, type OwnDiffReader } from "./own-diffs.ts";
 import { CAR_FIX_PATH, DELTA_PATH, INDEX_FILES_MAX } from "./prompts.ts";
 import { PR_DIFF_PATH } from "../workspace.ts";
 import { loadRepoDeps } from "../../data/deps/index.ts";
@@ -29,6 +29,8 @@ export type { KindContext } from "../contract.ts";
 export type ReviewContextDeps = {
   ownDiffs: OwnDiffReader;
   merged: MergedFetcher;
+  /** What the merge of version `head` landed with the default branch's commit `sha` (own-diffs.ts landedVersionDiff when absent). */
+  landedVersion?: (repo: string, sha: string, head: string, base?: string) => Promise<DiffResult>;
   /** The PR's base branch, as the mirror has it. */
   baseRef(db: Db, task: Task): Promise<string | null>;
   /** The PR's diff at the task's head, from GitHub or git: the session's own read (InputDeps.prDiff), null when the task names no head. */
@@ -113,6 +115,10 @@ async function deltaOf(db: Db, task: Task, deps: ReviewContextDeps): Promise<Del
   return await ownDelta(db, task, from, to, deps);
 }
 
+/** What the merge a post-merge review reads landed: the PR's, or that of the one version that landed (TaskTrigger.landed). */
+const mergedOf = (task: Task, deps: ReviewContextDeps): Promise<{ ok: true; text: string } | { ok: false; error: string }> =>
+  (task.trigger.landed && task.headAtStart ? (deps.landedVersion ?? landedVersionDiff)(task.item.repo, task.headAtStart, task.trigger.landed, task.trigger.landedBase) : deps.merged(task.item.repo, task.item.number));
+
 /**
  * Before a review's seed, with no pod: the diff a pull request's review judges (the PR's at the head, or what a merge landed) is read, and one that
  * neither GitHub nor git gives at the head ends the run as UnreadEnd (the item's named wait, then a `cannot` question). A head that
@@ -127,7 +133,7 @@ export async function reviewBeforeRun(db: Db, task: Task, deps: ReviewContextDep
   const head = task.headAtStart;
   // An issue review judges the issue against the default branch at `head`: there is no pull request diff to read.
   if (head && !isIssueReview(task)) {
-    const r = task.scope === "post-merge" ? await deps.merged(task.item.repo, task.item.number) : await deps.prDiff(db, task);
+    const r = task.scope === "post-merge" ? await mergedOf(task, deps) : await deps.prDiff(db, task);
     if (r && !r.ok && "moved" in r && typeof r.moved === "string") throw new HeadMovedError(head, r.moved);
     if (r && !r.ok && rateLimited(r.error)) throw new InfraError("github", `the diff of ${task.item.repo}#${task.item.number} could not be read: ${r.error}`);
     if (r && !r.ok) return { end: { end: "unread", head, error: r.error } };
@@ -187,7 +193,7 @@ async function carFixesLanded(task: Task, deps: ReviewContextDeps): Promise<Pick
 export async function reviewContext(db: Db, task: Task, deps: ReviewContextDeps = reviewContextDeps): Promise<KindContext> {
   const ref = `${task.item.repo}#${task.item.number}`;
   if (task.scope === "post-merge") {
-    const m = await deps.merged(task.item.repo, task.item.number);
+    const m = await mergedOf(task, deps);
     if (!m.ok) throw new InfraError("github", `what ${ref} landed could not be read: ${m.error}`);
     const fixes = await carFixesLanded(task, deps);
     const reviewed = task.trigger.reviewed;
