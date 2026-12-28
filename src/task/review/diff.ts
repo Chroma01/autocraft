@@ -28,8 +28,10 @@ export type DiffAt = { head: string; branch: string } | { head: string; base: st
  * failed compare), what it would have compared, for git to diff instead. `moved`: the PR's head when it
  * is no longer the wanted one, which no later read changes. `retargeted`: the wanted base branch and the one the PR merges into, when it is
  * another. `mergeBase`: the commit the diff is against, when the read knows it (cachedDiff keeps it to tell a cached diff from a stale one).
+ * `base`: the base branch the diff was read against, when the reader that asked for it says so (the session's own read, src/task/session.ts
+ * InputDeps.prDiff), for a review to keep (TaskResult.base).
  */
-export type DiffResult = { ok: true; text: string; mergeBase?: string } | { ok: false; tooLarge: boolean; error: string; at?: DiffAt; moved?: string; retargeted?: { from: string; to: string } };
+export type DiffResult = { ok: true; text: string; mergeBase?: string; base?: string } | { ok: false; tooLarge: boolean; error: string; at?: DiffAt; moved?: string; retargeted?: { from: string; to: string } };
 /** `head`, `base`: the commit the diff must be of and the branch it must be against; the fetch fails when the PR is no longer at them. */
 export type DiffFetcher = (repo: string, number: number, head?: string, base?: string) => Promise<DiffResult>;
 

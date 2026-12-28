@@ -691,8 +691,9 @@ function preMergeOf(row: ItemRow, head: string, tasks: readonly Task[], edges: r
     const t = pusherOf(tasks, e);
     return !!t && (t.kind === "update" || t.kind === "conflict" || (owesCheck(row, t) && checked.has(t.id)));
   };
-  const covered = tasks.some((t) => readCode(t) && t.scope === "pre-merge" && (() => { const h = coveredHead(t); return h !== null && reachedThrough(edges, h, head, keeps); })());
-  return due || covered ? { due, covered } : undefined;
+  const covering = tasks.filter((t) => readCode(t) && t.scope === "pre-merge" && (() => { const h = coveredHead(t); return h !== null && reachedThrough(edges, h, head, keeps); })());
+  const covered = covering.length > 0, base = covering.reduce<Task | null>((a, t) => (a === null || t.id > a.id ? t : a), null)?.result?.base;
+  return due || covered ? { due, covered, ...(base && { base }) } : undefined;
 }
 
 /**

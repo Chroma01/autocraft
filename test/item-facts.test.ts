@@ -62,6 +62,9 @@ test("the pre-merge review is due after AutoCraft's change, and covers the head 
   const ciFix = pushed(8, "ci-fix", "d", "e");
   assert.deepEqual(at("e", [...tasks, laterChecked, ciFix]), { due: true, covered: false });
   assert.equal(reviewFacts(row(), "b", [full, fix, fixChecked], ownEdges([], [full, fix, fixChecked]), null, true).preMerge, undefined);
+  // The base branch the newest covering review read its diff against comes with the cover.
+  const read = (id: number, base: string) => task(id, { scope: "pre-merge", headAtStart: "b", state: "done", outcome: "replied", result: { summary: "", base } });
+  assert.deepEqual(at("b", [full, fix, fixChecked, read(4, "main"), read(9, "release")]), { due: true, covered: true, base: "release" });
 });
 
 test("CI reads transient only when every failing check timed out or was cancelled, and optional checks do not count", () => {

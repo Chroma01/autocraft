@@ -402,13 +402,23 @@ export const inputDeps: InputDeps = {
     const { item: { repo, number }, headAtStart: head } = task;
     if (!head) return null;
     const base = await baseRefOf(db, task);
-    if (task.kind === "review") return await prDiffOrGit(repo, number, head, base ?? undefined);
-    return base ? await cachedDiff(repo, number, head, base, ghDiff) : await ghDiff(repo, number, head);
+    if (task.kind === "review") {
+      const r = await prDiffOrGit(repo, number, head, base ?? undefined);
+      return r.ok && base ? { ...r, base } : r;
+    }
+    if (!base) return await ghDiff(repo, number, head);
+    const r = await cachedDiff(repo, number, head, base, ghDiff);
+    // GitHub shows the PR on another base branch than the mirror holds (a retarget the sync has not read yet): the session's diff is
+    // against that one, not an infra failure that waits for the sync. A review reconciles the mirror itself (reviewBeforeRun); this does not write it.
+    return !r.ok && r.retargeted ? await cachedDiff(repo, number, head, r.retargeted.to, ghDiff) : r;
   },
   async reviewedDiff(db, taskId) {
     const review = await loadTask(db, taskId);
     if (!review || review.kind !== "review" || !review.headAtStart) return null;
-    const r = await inputDeps.prDiff(db, review);
+    // Against the base branch the review read (TaskResult.base): its diff of that head, not one of the branch the PR is on now. A PR moved
+    // to another base since gives none, so no part is listed from it. A review that recorded none: the one the mirror holds.
+    const { base } = review.result ?? {};
+    const r = base ? await prDiffOrGit(review.item.repo, review.item.number, review.headAtStart, base) : await inputDeps.prDiff(db, review);
     return r?.ok ? r.text : null;
   },
   async ciLogs(db, task) {
