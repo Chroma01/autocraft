@@ -3,6 +3,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ensureItemRow, writeItemRow } from "../src/data/item/index.ts";
+import { setCallContext } from "../src/agents/call.ts";
+import { JobScope } from "../src/runner/job-scope.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { repairGit } from "./helpers/repair-git.ts";
 
@@ -61,6 +63,55 @@ test("a batch's branch is pushed only while a person's approval of a member stan
     assert.equal(refs.get(branch), next, "a branch that is there is put back where the batch stands");
     await gh.push(db, { item, id: 6, sha: main, expect: "first", moveOnly: true });
     assert.equal(refs.get("autocraft/repair-6"), undefined, "one that is not there is not made");
+  } finally {
+    await db.close();
+  }
+});
+
+test("a resumed run of a job puts the branch back to a commit the job's first run pushed back to: that push is not taken for the first one's", async () => {
+  const db = await connectDb(":memory:");
+  try {
+    const { commit, gh, refs } = await repairGit(db);
+    const tip = await commit([], { "a.txt": "one\n" }), x = await commit([tip], { "a.txt": "x\n" }), z = await commit([tip], { "b.txt": "z\n" });
+    const item = { repo: "app", number: 1 }, branch = "autocraft/repair-5";
+    const row = await ensureItemRow(db, item, "pr", AT);
+    const by = { login: "mira", at: AT, via: "github" as const, head: tip };
+    assert.ok(await writeItemRow(db, { ...row, state: "working", goal: "merge", started: by, approved: by }, row.version));
+    const started = new Date(Date.now() - 60_000).toISOString();
+    const job = Number((await db.get(db.k.insertInto("jobs").values({ step: "repair", params: "{}", requested_by: "pipeline", requested_at: started, state: "running", started_at: started }).returning("id")))!.id);
+    const run = (resumes: number, fn: () => Promise<void>) => new JobScope(job, () => {}).run(async () => {
+      setCallContext({ jobId: job, step: "repair", stage: 0, cancelled: async () => false, resumed: resumes > 0 });
+      await fn();
+    });
+    // A job that died after a member's merge x was pushed, and before it was stored: x is on the branch.
+    refs.set(branch, x);
+    await run(0, async () => {
+      await gh.push(db, { item, id: 5, sha: tip, expect: "first" });
+      await gh.push(db, { item, id: 5, sha: z, expect: tip });
+    });
+    assert.equal(refs.get(branch), z, "the first run pushed the next member's merge before it died");
+    await db.run(db.k.updateTable("jobs").set({ resumes: 1, started_at: new Date(Date.now() + 60_000).toISOString() }).where("id", "=", job));
+    await run(1, async () => {
+      await gh.push(db, { item, id: 5, sha: tip, expect: "first" });
+    });
+    assert.equal(refs.get(branch), tip, "the member that left is off the branch again");
+  } finally {
+    await db.close();
+  }
+});
+
+test("a batch's branch is deleted under the grant to clean up AutoCraft's own work when no member's approval stands any more", async () => {
+  const db = await connectDb(":memory:");
+  try {
+    const { commit, gh, refs } = await repairGit(db);
+    const tip = await commit([], { "a.txt": "one\n" });
+    const item = { repo: "app", number: 1 }, branch = "autocraft/repair-5";
+    await ensureItemRow(db, item, "pr", AT);
+    refs.set(branch, tip);
+    await assert.rejects(gh.push(db, { item, id: 5, sha: tip, expect: "first" }), "nobody approved it: the member's grant does not push");
+    await gh.dropBranch(db, "app", 5, [item]);
+    assert.equal(refs.has(branch), false);
+    await gh.dropBranch(db, "app", 5, [item]);
   } finally {
     await db.close();
   }

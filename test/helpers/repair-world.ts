@@ -130,7 +130,7 @@ export async function repairWorld(plan: Plan, check: (w: RepairWorld, r: SimRepo
         return { number: pr.number, url: "" };
       },
       closeOwn: async (_db, pr) => { if (plan.closeRefused) throw new Error("HTTP 403: Resource not accessible by integration"); if (gh.item(pr).state === "open") { await gh.close(pr, SIM_APP); done(); } },
-      dropBranch: async (_db, _repo, id) => { if (plan.dropFailsOnce && !dropTried++) throw new InfraError("github", "GitHub is not answering"); deleted.push(`autocraft/repair-${id}`); branches.delete(`autocraft/repair-${id}`); },
+      dropBranch: async (_db, _repo, id) => { if (plan.dropFailsOnce && !dropTried++) throw new InfraError("github", "GitHub is not answering"); deleted.push(`autocraft/repair-${id}`); branches.delete(`autocraft/repair-${id}`); done(); },
       blame: async (_db, _repo, o) => plan.blame?.(o.members.map((m) => m.number)) ?? new Map(),
     };
     const facts = async (on: Db, items: ItemKey[], now: string) => {

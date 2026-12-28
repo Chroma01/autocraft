@@ -3,6 +3,7 @@
 import type { Db } from "../db/index.ts";
 import { exec as realExec, fixupDir, type Exec } from "../github/git.ts";
 import { InfraError } from "../effects/infra.ts";
+import type { GuardedRepo } from "../github/guard.ts";
 import { ghClosePr, ghDeleteOwnBranch, ghOpenPr, httpStatus, pushRepairBranch, type Writer } from "../github/write.ts";
 import { forkOf } from "../github/fork.ts";
 import { pipelineActor } from "../github/pipeline-account.ts";
@@ -45,7 +46,8 @@ export type RepairGithub = Pick<CarryGithub, "openOn" | "mirror"> & {
   closeOwn(db: Db, pr: ItemKey, text: string): Promise<void>;
   /**
    * Deletes the batch's branch, for a batch that ends before its pull request got the row whose merge or close deletes it. The write is
-   * made under the approval of the first of `items` that still has one; a branch that is gone counts as deleted.
+   * made under the approval of the first of `items` that still has one, else under the grant to clean up AutoCraft's own work; a branch
+   * that is gone counts as deleted.
    */
   dropBranch(db: Db, repo: string, id: number, items: readonly ItemKey[]): Promise<void>;
   /** The members a failure at `locations` of the batch's pull request at `tip` (its head now, which may be past the batch's own) points at, each with why. */
@@ -149,14 +151,16 @@ export function repairGithubOf(o: { exec?: Exec; root?: string; querier?: () => 
 
     async dropBranch(db, repo, id, items) {
       const branch = repairBranch(id);
+      // The first member's approval that still stands; else the grant to clean up AutoCraft's own work, which needs none.
+      let g: GuardedRepo | null = null;
       for (const item of items) {
-        let g;
-        try { g = await grantOf(db, item); } catch (e) { if (e instanceof InfraError) throw e; continue; }
-        const fork = await forkOf(w(db), g, run, (await actorOf(db, repo)).login, repo);
-        const r = await ghDeleteOwnBranch(w(db), g, run, { repo, remote: fork, branch }, { batch: id });
-        if (r.code !== 0) throw failed(`${repo}: the repair batch's branch was not deleted`, r);
-        return;
+        try { g = await grantOf(db, item); break; } catch (e) { if (e instanceof InfraError) throw e; }
       }
+      g ??= await ownGrant(db, repo);
+      if (!g) throw new Error(`${repo}: no grant to delete the repair batch's branch`);
+      const fork = await forkOf(w(db), g, run, (await actorOf(db, repo)).login, repo);
+      const r = await ghDeleteOwnBranch(w(db), g, run, { repo, remote: fork, branch }, { batch: id });
+      if (r.code !== 0) throw failed(`${repo}: the repair batch's branch was not deleted`, r);
     },
 
     async blame(_db, repo, { base, tip, members, locations }) {

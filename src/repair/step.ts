@@ -411,12 +411,13 @@ async function watch(db: Db, b: RepairBatch, seen: Seen[], prs: Awaited<ReturnTy
   // Reopening takes its place as a batch from the row (`reopened`), so the row is not found. Nor is it while the item job has not applied
   // `repair-opened` yet, however long that takes, or once the row is merged or closed before the mirror shows it: the batch waits then.
   const asBatch = row?.repair?.kind === "batch" ? row : null;
-  if (!asBatch) {
-    const how = await batchRowOf(db, pr, b.id);
-    if (how !== "unbatched") return await wait(how === "opening" ? `#${pr.number} is not told it holds the batch yet` : `#${pr.number} ended; GitHub does not show it yet`, BUILD_POLL_MS);
-  }
+  const how = asBatch ? null : await batchRowOf(db, pr, b.id);
+  if (how === "opening" || how === "ended") return await wait(how === "opening" ? `#${pr.number} is not told it holds the batch yet` : `#${pr.number} ended; GitHub does not show it yet`, BUILD_POLL_MS);
+  // An opening the item job gave up on (`failed`) is no wait: nothing makes the pull request the batch's, so it ends and its members come back.
   if (!asBatch || (!asBatch.parked && (asBatch.goal !== "merge" || !asBatch.approved))) {
-    return await end({ why: `#${pr.number} is not approved for merge any more`, failed: false, outs: seen.filter((s) => s.state !== "merged").map((s) => ({ number: s.m.number, why: `#${pr.number}, which held it, is not approved for merge any more` })), next: [] });
+    const why = how === "failed" ? `#${pr.number} could not be made the batch's pull request` : `#${pr.number} is not approved for merge any more`;
+    const out = how === "failed" ? `#${pr.number}, which was to hold it, could not be made the batch's pull request` : `#${pr.number}, which held it, is not approved for merge any more`;
+    return await end({ why, failed: false, outs: seen.filter((s) => s.state !== "merged").map((s) => ({ number: s.m.number, why: out })), next: [] });
   }
   // A member that left stopped the batch's pull request (`repair-left`), whatever it is by now: one merged by hand left it too.
   const left = row?.repair?.kind === "batch" ? row.repair.left ?? [] : [];

@@ -159,3 +159,20 @@ test("the last member of a batch leaves after its resolved merge was pushed: its
     assert.equal(stateOf(r, 1), "parked", told(r));
   });
 });
+
+test("a job that dies after any of its writes, the deletion of a batch's branch included, still deletes the branch of a batch its last member left", async () => {
+  const scenario = { prs: 1, settle: 120, baseConflicts: [1], afterPush: async (w: Parameters<NonNullable<Parameters<typeof repairWorld>[0]["afterPush"]>>[0]) => {
+    await w.world.github.comment(at(1), WHO, `${SIM_MENTION} hold`);
+    throw new InfraError("github", DIED);
+  } };
+  let writes = 0;
+  await repairWorld(scenario, async (_w, _r, n) => { writes = n; });
+  assert.ok(writes >= 2, `${writes} writes`);
+  for (let dieAfter = 1; dieAfter <= writes; dieAfter++) {
+    await repairWorld({ ...scenario, dieAfter }, async (w, r) => {
+      sound(r);
+      assert.ok(w.deleted.includes("autocraft/repair-1"), `after write ${dieAfter}: ${w.deleted.join(",")}${told(r)}`);
+      assert.equal(await live(w), 0, `after write ${dieAfter}`);
+    });
+  }
+});

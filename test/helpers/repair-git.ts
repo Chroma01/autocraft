@@ -48,6 +48,8 @@ export async function repairGit(db: Db, querier?: () => Querier) {
     if (cmd === "gh") {
       if (args.join(" ") === "api user") return { code: 0, stdout: JSON.stringify({ login: "autocraft-box", id: 7, node_id: "N7" }), stderr: "" };
       if (args.includes(".parent.full_name")) return { code: 0, stdout: `${TEST_OWNER}/app\n`, stderr: "" };
+      const del = /git\/refs\/heads\/(.+)$/.exec(args.includes("DELETE") ? args.find((a) => a.includes("/git/refs/heads/")) ?? "" : "")?.[1];
+      if (del) return refs.delete(del) ? { code: 0, stdout: "", stderr: "" } : { code: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)" };
       const ref = /git\/ref\/heads\/(.+)$/.exec(args.find((a) => a.includes("/git/ref/heads/")) ?? "")?.[1];
       if (ref) return refs.has(ref) ? { code: 0, stdout: `${refs.get(ref)}\n`, stderr: "" } : { code: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)" };
       if (args[0] === "pr" && args[1] === "create") {

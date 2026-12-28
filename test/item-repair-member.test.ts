@@ -82,6 +82,8 @@ test("a batch's pull request whose row holds no batch is told from one whose `re
     const opened: ItemEvent = { kind: "repair-opened", item: pr, at: T0, key: "repair-opened:3", batch: 3, head: "h", members: [4], by: by("amy", T0), fullReview: false, weight: 5, parts: [] };
     await addInbox(db, [opened], T0, T0);
     assert.equal(await batchRowOf(db, pr, 3), "opening", "its event waits in the inbox");
+    await db.run(db.k.updateTable("main.item_event_inbox").set({ failed_at: T0 }));
+    assert.equal(await batchRowOf(db, pr, 3), "failed", "the reducer gave up on it: no wait");
     await removeInboxEvents(db, [opened]);
     const r = await ensureItemRow(db, pr, "pr", T0);
     assert.equal(await batchRowOf(db, pr, 3), "unbatched", "reopened: the row holds no batch");
