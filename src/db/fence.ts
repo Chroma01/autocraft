@@ -6,13 +6,22 @@
 //
 // A job the runner claimed runs with its claim's lease (src/runner/job-scope.ts JobScope.lease): each write from inside it
 // also takes the job's fence lock shared and checks that the job's row still has the claim's number (`hold_epoch`) with its
-// holder, or no holder: the writes a job leaves running after its end or park are not refused, since those clear `held_by`
-// and keep the number. Only a claim moves the number, and it takes the job's fence lock exclusive first (jobClaimLock), so
-// each write of a job whose lease another holder claimed committed before the claim or fails.
+// holder, or no holder after the job's own end or park: the writes a job leaves running after those are not refused, since
+// they clear `held_by` and keep the number (a park keeps `started_at`). A take-back (src/runner/lifecycle.ts resumeJobs)
+// clears `held_by` and `started_at` and puts the job back in the queue, keeping the number: a write that finds that row is
+// refused, as is that row once it was cancelled while queued (the rule takenFrom, src/data/jobs/leases.ts, reads a lost
+// lease by). A claim moves the number; it and a take-back both take the job's fence lock exclusive first (jobClaimLock), so
+// each write of a run whose lease was taken back or claimed by another holder committed before that or fails.
+//
+// Work that writes for several jobs at once outside any of them (src/agents/batch.ts) names their leases with withJobFences:
+// its writes then take each job's fence lock shared and check each lease, as a write from inside each job would.
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { Compilable } from "kysely";
+import { holderId } from "../build/holder.ts";
 import { envVar } from "../env.ts";
-import { currentScope } from "../runner/job-scope.ts";
+import { currentScope, scoped } from "../runner/job-scope.ts";
 import type { Db } from "./index.ts";
+import * as kx from "./kx.ts";
 import { queryDb } from "./query-db.ts";
 import { sql } from "./sql.ts";
 
@@ -56,56 +65,96 @@ export function currentFence(): Fence | null {
   return fence;
 }
 
-type JobFence = { jobId: number; holder: string; epoch: number };
+/** A job's lease as the fence checks it: the job, the holder that claimed it and the claim's number. */
+export type JobFence = { readonly jobId: number; readonly holder: string; readonly epoch: number };
 
 /** The lease of the running job (src/runner/job-scope.ts), or null outside a job or in one no claim leased. */
-function jobFence(): JobFence | null {
+export function currentJobLease(): JobFence | null {
   const s = currentScope();
   return s?.lease ? { jobId: s.jobId, holder: s.lease.holder, epoch: s.lease.epoch } : null;
 }
 
+/** Two leases are one when job, holder and number match. */
+export const leaseKey = (l: JobFence): string => `${l.jobId}:${l.epoch}:${l.holder}`;
+
+const named = new AsyncLocalStorage<readonly JobFence[]>();
+
+/**
+ * Runs `fn` with its writes fenced by `leases` as well as by the running job's own lease: each write takes every one of
+ * their jobs' fence locks shared and checks every lease. An inner call replaces the leases an outer one named. The job
+ * scope's other rules (a job that ended refuses its access) do not come with it.
+ */
+export const withJobFences = <T>(leases: readonly JobFence[], fn: () => T): T => named.run(leases, fn);
+
+/** The leases a write checks: the running job's and those withJobFences named, each once, in the order of their job keys. */
+function jobFences(): JobFence[] {
+  const own = currentJobLease();
+  const out = new Map<string, JobFence>();
+  for (const l of [...(own ? [own] : []), ...(named.getStore() ?? [])]) if (!out.has(leaseKey(l))) out.set(leaseKey(l), l);
+  return [...out.values()].sort((a, b) => jobKey(a.jobId) - jobKey(b.jobId) || a.jobId - b.jobId);
+}
+
+/**
+ * The distinct job keys of `leases`, in their order: the job fence locks a write takes, in key order. A claim of several jobs
+ * (claimReady) takes them exclusive in dispatch order, so Postgres can end the claim or the write as a deadlock; each runs
+ * again (retryRows).
+ */
+const jobKeys = (leases: readonly JobFence[]): number[] => [...new Set(leases.map((l) => jobKey(l.jobId)))];
+
 const quoted = (text: string): string => `'${text.replace(/'/g, "''")}'`;
 
 /**
- * The statements a write transaction runs after its other locks (empty when the process has no fence and runs no leased
- * job): the fence lock shared, then the epoch check, which as a statement of its own reads the lease as committed once the
- * lock is held; inside a leased job, then the job's fence lock shared and the check of the job's lease. The role, epochs,
- * job and holder go in as literals (the holder quoted); nothing has parameters, and it runs in the BEGIN round trip.
+ * The condition a job row without a holder must meet for a write of its run to pass: a start that was not cleared. Every claim
+ * sets `started_at` and only a take-back (src/runner/lifecycle.ts resumeJobs) clears it, so a resumed row, and one cancelled
+ * while it was still queued after that, refuse the run's writes; the job's own park or end keeps `started_at` and
+ * passes.
+ */
+const STARTED = `started_at IS NOT NULL`;
+
+/** The error of a write refused because the job's lease is no longer the run's. */
+const lostJob = (id: number): string => `job ${id} is no longer held by this run: it was taken back or another holder claimed it`;
+
+/**
+ * The statements a write transaction runs after its other locks (empty when the process has no fence and checks no job
+ * lease): the fence lock shared, then the epoch check, which as a statement of its own reads the lease as committed once
+ * the lock is held; for the leases it checks (jobFences: inside a leased job its own, and those withJobFences named), then
+ * each of their jobs' fence locks shared, in key order, and the check of each lease. The role, epochs, jobs and holders go
+ * in as literals (the holders quoted); nothing has parameters, and it runs in the BEGIN round trip.
  * A serializable write reads the leases in its snapshot, which it takes after the write gate (src/db/write-mode.ts) and
  * before its first lock wait. The takeover holds the gate exclusive, so that snapshot holds the epoch it committed; a claim
- * does not, so a serializable write (`o.serializable`) takes the job's fence lock before its BEGIN instead
- * (jobFenceSessionSql) and leaves it out here.
+ * does not, so a serializable write (`o.serializable`) takes the jobs' fence locks before its BEGIN instead
+ * (jobFenceSessionSql) and leaves them out here.
  */
 export function fenceSql(o: { serializable?: boolean } = {}): string {
   const f = currentFence();
-  const j = jobFence();
+  const js = jobFences();
   let out = "";
   if (f) {
     out += `; SELECT pg_advisory_xact_lock_shared(${FENCE_LOCK}, ${roleKey(f.role)}); DO $fence$BEGIN IF NOT EXISTS (SELECT 1 FROM leader_leases WHERE role = '${f.role}' AND epoch = ${f.epoch}) THEN `
       + `RAISE EXCEPTION 'this process no longer leads the ${f.role}: another copy took over' USING ERRCODE = '${FENCED_CODE}'; END IF; END$fence$`;
   }
-  if (j) {
-    if (!o.serializable) out += `; SELECT pg_advisory_xact_lock_shared(${JOB_FENCE_LOCK}, ${jobKey(j.jobId)})`;
-    out += `; DO $jobfence$BEGIN IF NOT EXISTS (SELECT 1 FROM jobs WHERE id = ${j.jobId} AND hold_epoch = ${j.epoch} AND (held_by = ${quoted(j.holder)} OR held_by IS NULL)) THEN `
-      + `RAISE EXCEPTION 'job ${j.jobId} is no longer held by this run: another holder claimed it' USING ERRCODE = '${FENCED_CODE}'; END IF; END$jobfence$`;
+  if (!o.serializable) for (const key of jobKeys(js)) out += `; SELECT pg_advisory_xact_lock_shared(${JOB_FENCE_LOCK}, ${key})`;
+  for (const j of js) {
+    out += `; DO $jobfence$BEGIN IF NOT EXISTS (SELECT 1 FROM jobs WHERE id = ${j.jobId} AND hold_epoch = ${j.epoch} AND (held_by = ${quoted(j.holder)} OR (held_by IS NULL AND ${STARTED}))) THEN `
+      + `RAISE EXCEPTION '${lostJob(j.jobId)}' USING ERRCODE = '${FENCED_CODE}'; END IF; END$jobfence$`;
   }
   return out;
 }
 
 /**
- * For a serializable write inside a leased job: the statement that takes the job's fence lock shared as a session lock, run
- * before the write's BEGIN, so its snapshot comes after a claim it waited for; the caller releases it after the COMMIT or
- * ROLLBACK. Empty outside a leased job.
+ * For a serializable write that checks job leases (fenceSql): the statements that take their jobs' fence locks shared as
+ * session locks, in key order, run before the write's BEGIN, so its snapshot comes after a claim it waited for; the caller
+ * releases them after the COMMIT or ROLLBACK. Empty when it checks none.
  */
 export function jobFenceSessionSql(): string {
-  const j = jobFence();
-  return j ? `SELECT pg_advisory_lock_shared(${JOB_FENCE_LOCK}, ${jobKey(j.jobId)})` : "";
+  return jobKeys(jobFences()).map((key) => `SELECT pg_advisory_lock_shared(${JOB_FENCE_LOCK}, ${key})`).join("; ");
 }
 
 /**
- * The statement a claim of job `id` runs before it moves the job's `hold_epoch`, in the same transaction: it takes the job's
- * fence lock exclusive, so it waits for the fenced writes of the job's earlier holder under way, and the writes that holder
- * starts after the claim find the new number and fail. Postgres only.
+ * The statement a claim of job `id` runs before it moves the job's `hold_epoch`, and a take-back (resumeJobs) before it puts
+ * the job back in the queue, in the same transaction: it takes the job's fence lock exclusive, so it waits for the fenced
+ * writes of the job's earlier holder under way, and the writes that holder starts after it find the new number or the
+ * resumed row and fail. Postgres only.
  */
 export const jobClaimLock = (db: Db, id: number): Compilable<unknown> =>
   queryDb(db).k.selectNoFrom(sql.raw<number>(`pg_advisory_xact_lock(${JOB_FENCE_LOCK}, ${jobKey(id)})`).as("locked"));
@@ -117,13 +166,52 @@ export class FencedError extends Error {
   readonly code = FENCED_CODE;
 }
 
+/** How long before a job's lease runs out a read of it no longer answers for it. */
+export const LEASE_MARGIN_MS = 5_000;
+
 /**
- * Throws a FencedError when this process's fence no longer holds, or inside a leased job when another holder claimed the
- * job: for actions outside the database (Kubernetes calls). Does nothing without either or on SQLite, where nothing is fenced.
+ * What the running job has read of its own lease: safe `until` (performance.now()), and whether it gave the lease up itself (its
+ * park). One per job scope, so per job, holder and claim number.
+ */
+const leaseRead = scoped(() => ({ until: -Infinity, givenUp: false }));
+
+/** The running job is about to give its lease up (its park): from now on assertFence reads the job's row again at every call. */
+export function leaseGivenUp(jobId: number): void {
+  if (currentScope()?.jobId === jobId) leaseRead().givenUp = true;
+}
+
+/**
+ * Until when (performance.now()) the running job's lease `j` is known to be good without a read; null when nothing says so.
+ *
+ * Nobody but its holder takes a running job before `held_until`, so a row read as held by this process answers for the job until
+ * then. Every write that moves a job out of `running` is one of these:
+ *  - the job's own park (parkJob), which calls leaseGivenUp before it is sent;
+ *  - the end its host records (src/runner/lifecycle.ts endJob: done, failed, cancelled, or queued again after a stop, a lost
+ *    connection or a handover), written after the job's scope ended; an ended scope is not answered from memory;
+ *  - a take-back (takeBack, of reclaimExpired and recoverJobs) of a job whose lease has run out by the server's clock, checked
+ *    again in the write, or whose
+ *    holder is a process of the taker's machine that has exited (mayRecover). A job's work can outlive its holder only in a child
+ *    process (a pool worker, `runner exec`), so only a job whose holder is this very process is answered from memory.
+ * A cancel (an operator's, the CLI's, the pipeline's switch-off) and a stop at the deadline only mark a running job, and the writes
+ * that end jobs by hand (markCancelQueued, markEndedQueued, failQueued) match queued and waiting rows alone.
+ */
+function leaseKnownUntil(j: JobFence): number | null {
+  const scope = currentScope();
+  if (!scope || scope.ended || j.holder !== holderId()) return null;
+  const known = leaseRead();
+  return known.givenUp ? null : known.until;
+}
+
+/**
+ * Throws a FencedError when this process's fence no longer holds, or inside a leased job when the job was taken back or
+ * another holder claimed it: for actions outside the database (Kubernetes calls). Does nothing without either or on SQLite,
+ * where nothing is fenced. The role's lease is read at every call. The job's is read again only once its last read no longer
+ * answers for it (leaseKnownUntil): that read gives the time the lease still ran on the server's clock, counted here from before
+ * the read was sent, less LEASE_MARGIN_MS.
  */
 export async function assertFence(db: Db): Promise<void> {
   const f = currentFence();
-  const j = jobFence();
+  const j = currentJobLease();
   if ((!f && !j) || db.dialect !== "postgres") return;
   const q = queryDb(db);
   if (f) {
@@ -131,7 +219,13 @@ export async function assertFence(db: Db): Promise<void> {
     if (r === undefined || Number(r.epoch) !== f.epoch) throw new FencedError(`this process no longer leads the ${f.role}: another copy took over`);
   }
   if (j) {
-    const r = await q.get(q.k.selectFrom("jobs").select(["held_by", "hold_epoch"]).where("id", "=", j.jobId));
-    if (r === undefined || Number(r.hold_epoch) !== j.epoch || (r.held_by !== null && r.held_by !== j.holder)) throw new FencedError(`job ${j.jobId} is no longer held by this run: another holder claimed it`);
+    const sent = performance.now();
+    if (sent < (leaseKnownUntil(j) ?? -Infinity)) return;
+    const known = leaseRead();
+    const r = await q.get(q.k.selectFrom("jobs").select(["held_by", "hold_epoch", "started_at", "held_until", kx.serverIso(db).as("now")]).where("id", "=", j.jobId));
+    if (r === undefined || Number(r.hold_epoch) !== j.epoch || (r.held_by !== null && r.held_by !== j.holder)) throw new FencedError(lostJob(j.jobId));
+    // A row without a holder whose start was cleared by a take-back (STARTED).
+    if (r.held_by === null && r.started_at === null) throw new FencedError(lostJob(j.jobId));
+    if (r.held_by === j.holder && r.held_until !== null) known.until = sent + Date.parse(r.held_until) - Date.parse(r.now) - LEASE_MARGIN_MS;
   }
 }

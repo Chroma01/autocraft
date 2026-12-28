@@ -23,6 +23,7 @@ import type { InputFile } from "../src/task/workspace.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
+import { grantWrite } from "./helpers/writers.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "review-steer-"));
@@ -36,9 +37,10 @@ after(async () => {
 const A = "a".repeat(40), B = "b".repeat(40);
 const item = { repo: "photocraft", number: 7 };
 const now = new Date().toISOString();
-await putRepos(db, { name: "photocraft", owner: "storytold", visibility: "public" });
+await putRepos(db, { name: "photocraft", owner: "home-org", visibility: "public" });
 await db.run(db.k.insertInto("items").values({ repo: "photocraft", number: 7, kind: "pr", state: "OPEN", title: "Export loses quality", body: "b", author: "alice", created_at: now, updated_at: now }));
 await addLogin(db, "cli", "bob", "maintainer", null);
+await grantWrite(db, "bob");
 const caller: Caller = { tokenId: (await createToken(db, "bob", "helper", { kind: "runner" })).row.id, login: "bob", role: "maintainer" };
 
 const bundle: Omit<TaskBundle, "callId"> = { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 600, maxTurns: 10, stdin: "review it", system: null, mounts: [], mcpServers: [], keepSession: false, hints: { claude: { args: ["-p", "--model", "opus", "--output-format", "stream-json", "--verbose"] } } };
@@ -109,6 +111,19 @@ test("each live call of a kept review gets one message with the new commits; the
   assert.ok(prompts[0]!.includes(NEW_COMMITS_PATH), "a fresh call gets the note");
   assert.equal(prompts[1], "Review the pull request.", "a follow-up of the steered session gets none");
   assert.equal(await tracker.steeredTo(), B);
+  for (const c of r.calls) await end(c.secret);
+});
+
+test("a review that ends with an earlier call's report because its lint fix turn gave none covers the new head only when that call took it", async () => {
+  const r = await review();
+  await steerKeptReviews(db, item, [r.task.id], B, deps().d);
+  for (const c of r.calls) await leaseHeartbeat(db, c.secret, { phase: "running", steerAck: 1 });
+  const steered = steerTracker(db, r.task, r.run.id);
+  await steered.lintFixLost(String(r.calls[0]!.id));
+  assert.equal(await steered.steeredTo(), B, "the report's call was steered");
+  const unsteered = steerTracker(db, r.task, r.run.id);
+  await unsteered.lintFixLost("900009");
+  assert.equal(await unsteered.steeredTo(), null, "a report written before the steer stays at its own head, so the delta review runs");
   for (const c of r.calls) await end(c.secret);
 });
 
@@ -200,6 +215,14 @@ test("a follow-up that falls back to a fresh call, and a failed read of the reco
   assert.equal(asked[0]!.prompt, "Review the pull request.");
   assert.ok(asked[0]!.fresh?.startsWith("Review the pull request.") && asked[0]!.fresh.includes(NEW_COMMITS_PATH), "the fallback call is told");
   assert.equal(await tracker.steeredTo(), B);
+
+  // A call taken back after a restart, queued before the steer record, falls back too: the fresh call gets the note and counts.
+  const idle = await review({ calls: false });
+  await steerReview(db, idle.task.id, B, deps().d);
+  const resumed = steerTracker(db, idle.task, idle.run.id);
+  await resumed.wrap(seen)({ ...turnOf(idle.task, idle.run), adopt: "900009" });
+  assert.ok(asked[1]!.freshNote?.includes(NEW_COMMITS_PATH), "the fallback call of a call taken back is told");
+  assert.equal(await resumed.steeredTo(), B);
 
   // A record that cannot be read when a turn ends is not covered, though a read at the run's end works.
   let broken = false;

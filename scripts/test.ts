@@ -30,7 +30,8 @@ const { values, positionals } = parseArgs({
   allowPositionals: true,
   options: { concurrency: { type: "string" }, slowest: { type: "string" }, "file-timeout": { type: "string" } },
 });
-const guaranteed = guaranteedCpus();
+// CI runs the SQLite and the Postgres suite side by side in one container, so each takes half of what it is guaranteed.
+const guaranteed = guaranteedCpus(process.env.CI ? 2 : 1);
 const auto = Math.max(2, Math.min(guaranteed?.cpus ?? Infinity, availableParallelism() - 1));
 const concurrency = Number(values.concurrency ?? process.env.AUTOCRAFT_TEST_CONCURRENCY ?? auto);
 // Tests that spread work over processes of their own (test/core-property.test.ts) use as many as the container has CPUs.
@@ -51,9 +52,10 @@ const TIMES = join(CACHE, `times-${pg ? "postgres" : "sqlite"}.json`);
 /**
  * The CPUs this process's container is guaranteed, from its cgroup v2 at the root of its cgroup namespace (a host process
  * sees the host root there, which has neither file): the CPU request behind cpu.weight, capped by the cpu.max quota. A pod
- * on a busy node gets its request, not the CPUs it sees, so more test files at once only slows each one down.
+ * on a busy node gets its request, not the CPUs it sees, so more test files at once only slows each one down. `suites` that
+ * run at the same time share them.
  */
-function guaranteedCpus(): { cpus: number; why: string } | undefined {
+function guaranteedCpus(suites: number): { cpus: number; why: string } | undefined {
   const read = (name: string): string | undefined => {
     try {
       return readFileSync(join("/sys/fs/cgroup", name), "utf8").trim();
@@ -73,7 +75,8 @@ function guaranteedCpus(): { cpus: number; why: string } | undefined {
     const cpus = Number(quota) / Number(period);
     found.push({ cpus: Math.max(1, Math.floor(cpus)), why: `cpu.max quota ${cpus} CPUs` });
   }
-  return found.sort((a, b) => a.cpus - b.cpus)[0];
+  const least = found.sort((a, b) => a.cpus - b.cpus)[0];
+  return least && suites > 1 ? { cpus: Math.max(1, Math.floor(least.cpus / suites)), why: `${least.why}, shared by ${suites} suites` } : least;
 }
 
 /**

@@ -5,6 +5,7 @@ import { forReader, parseItemQuery, PRESETS, type ItemQuery, type QueryKey } fro
 import { loadCards, loadCoreList, loadLabelCounts, VIEW_LABELS } from "../../../data/views/core-items.ts";
 import { coreTerms, countCorePresets, loadRowFacts } from "../../../data/views/core-query.ts";
 import { refsIn } from "../../../commands/read.ts";
+import { keyOfWritten, knownSlug } from "../../../owners.ts";
 import type { ItemKey, ItemKind, ViewLabel } from "../../../item/contract.ts";
 import { views } from "../../../item/view.ts";
 import { HttpError } from "../../server/util.ts";
@@ -22,21 +23,19 @@ const MAX_PAGE = 200;
 const Q_MAX = 6000;
 
 /**
- * The search text as a filter: the items it names, resolved against the repos the reader sees (a bare `name` matches every
- * visible `owner/name`), or, when it names none, the text a title contains.
+ * The search text as a filter: the items it names among the repos the reader sees (`repos`, keys), or, when it names none, the
+ * text a title contains. A ref names its repo as `owner/name`, or bare for the home owner's (keyOfWritten); a bare `#n` is of
+ * `repo`, the list's repo.
  */
 export function searchOf(text: string, repos: readonly string[], repo: string | null): { only: ItemKey[] } | { title: string } | null {
   const q = text.trim();
   if (!q) return null;
-  const refs = refsIn(q, repo ?? undefined);
+  const refs = refsIn(q, (repo !== null && knownSlug(repo)) || undefined);
   if (!refs.length) return { title: q };
   const only: ItemKey[] = [];
   for (const r of refs) {
-    const want = r.repo.toLowerCase();
-    for (const v of repos) {
-      const name = v.toLowerCase();
-      if (name === want || (!want.includes("/") && name.slice(name.indexOf("/") + 1) === want)) only.push({ repo: v, number: r.number });
-    }
+    const key = keyOfWritten(r.repo);
+    if (repos.includes(key)) only.push({ repo: key, number: r.number });
   }
   return { only };
 }
@@ -83,15 +82,19 @@ export async function list(db: Db, req: Req): Promise<ItemsResponse> {
   const text = q.get("q") ?? "";
   if (text.length > Q_MAX) throw new HttpError(400, `q is longer than ${Q_MAX} characters`);
   const r = await reader(db, req);
-  const { query, search, unknown } = readSearch(text, repos, repo, r.staff);
-  const who = { login: req.user.login ?? null, staff: r.staff };
+  // The staff qualifiers say something about quiet pull requests: they apply where the reader sees every searched repo's internals.
+  const staff = repo ? r.inside(repo) : repos.every((x) => r.inside(x));
+  const { query, search, unknown } = readSearch(text, repos, repo, staff);
+  const who = { login: req.user.login ?? null, staff };
   const page = await loadCoreList(db, {
     repos, label: labelParam(q.get("label")), kind: (kind as ItemKind | null) ?? undefined, mine: q.get("mine") === "1" ? req.user.login : undefined, cursor: q.get("cursor") ?? undefined, limit,
     query, reader: who, ...search,
   });
-  const presetQueries = PRESETS.map((p) => ({ id: p.id, query: forReader(parseItemQuery(p.query), r.staff) }));
+  // The preset counts are over every visible repo, so they follow the reader's view of all of them, not of the selected one.
+  const staffAll = all.every((x) => r.inside(x));
+  const presetQueries = PRESETS.map((p) => ({ id: p.id, query: forReader(parseItemQuery(p.query), staffAll) }));
   const [vs, cards, counts, presets, facts] = await Promise.all([
-    views(db, page.items), loadCards(db, page.items), loadLabelCounts(db, all), countCorePresets(db, all, who, presetQueries), loadRowFacts(db, page.items, who),
+    views(db, page.items), loadCards(db, page.items), loadLabelCounts(db, all), countCorePresets(db, all, { ...who, staff: staffAll }, presetQueries), loadRowFacts(db, page.items, who),
   ]);
   const probes = query.terms.some((t) => !VEIL_SAFE.includes(t.key));
   const rows: ItemsRow[] = [];

@@ -1,7 +1,8 @@
 # Toolchain image "rust-stable" for build pods (kubernetes build environments, docs/operations.md "Build pods").
 # The pods cannot build images or install packages, so this image carries what the craft apps' CI gates commonly
-# install: the windowing, GL/Vulkan, GTK, font, audio and D-Bus development packages, plus clippy and rustfmt. A task
-# whose CI gate names a package missing here fails with that package named.
+# install: the windowing, GL/Vulkan, GTK, font, audio and D-Bus development packages, ffmpeg, plus clippy and rustfmt. A
+# task whose CI gate names a package missing here ends on the named `packages:<repo>` wait with the packages named, and
+# stays there until this toolchain's image reference changes (`envs set --toolchain-image`); then it runs once more.
 #
 # Workspace pods (AUTO-27) use the same image: Xvfb and Mesa's software Vulkan (lavapipe) and GL (llvmpipe) to
 # run the app headless, ImageMagick and x11-utils for screenshots, ripgrep for the grep tool, and fallback fonts
@@ -25,16 +26,33 @@
 # or a screenshot sees, not what is compiled. The image holds no
 # AutoCraft code: pods run AutoCraft's phases from the AutoCraft image and its step scripts come with the pod spec.
 #
+# cargo-nextest is here because the pods are offline and the CI gates install it per job: test suites written for its
+# process per test (process-wide state, such as photocraft's spill settings) hang under `cargo test`, where a binary's
+# tests share one process. It changes no compiled output, so it is not in the toolchain file. The uid the pods run as
+# gets a passwd entry: programs that look the user up refuse to start without one, among them dbus-daemon, which
+# D-Bus tests start for a session bus.
+#
+# The base is Debian 13 from Docker Hardened Images (pulling it needs a dhi.io login); toolchain-base.sh adds the build
+# packages and rustup with the pinned Rust release.
+#
 #   podman build -f deploy/container/Containerfile.rust-stable -t rust-stable deploy/container
-FROM docker.io/library/rust:1.100.0-bookworm
+FROM dhi.io/debian-base:trixie-debian13-dev@sha256:d372d0778e3edf15cf6db8d8ff1c3e81e5a527361e961dabeb74fd56245e87ba
+
+# Rust comes from rustup, where the official Rust image keeps it (toolchain-base.sh says why).
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+COPY toolchain-base.sh /tmp/toolchain-base.sh
 
 RUN set -eux; \
+    /tmp/toolchain-base.sh 1.100.0; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
       pkg-config libx11-dev libxcb1-dev libxkbcommon-dev libwayland-dev libxrandr-dev libxi-dev libxcursor-dev \
       libgl1-mesa-dev libegl1 libvulkan1 mesa-vulkan-drivers libgtk-3-dev libfontconfig1-dev libfreetype-dev \
       libasound2-dev libdbus-1-dev poppler-utils qpdf libxkbcommon-x11-0 libxcb-xkb1 \
-      xvfb x11-utils xauth libgl1-mesa-dri imagemagick ripgrep \
+      xvfb x11-utils xauth libgl1-mesa-dri imagemagick ripgrep ffmpeg \
       fonts-dejavu-core fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji; \
     rm -rf /var/lib/apt/lists/*; \
     rustup component add clippy rustfmt; \
@@ -54,6 +72,20 @@ RUN set -eux; \
     install -m 0755 "/tmp/$name/sccache" /usr/local/bin/sccache; \
     rm -rf /tmp/sccache.tar.gz "/tmp/$name"; \
     sccache --version; \
+    nextest=0.9.150; \
+    case "$(uname -m)" in \
+      x86_64) sum=b0959bc64232974224cf9fb22c915845398c0e8668fa7831eb5b43fb1eef781f ;; \
+      aarch64) sum=9164568e9840c6509177086828ac7d3178c2d8feb0658b4d2bff62fa620e98c8 ;; \
+    esac; \
+    name="cargo-nextest-$nextest-$(uname -m)-unknown-linux-gnu.tar.gz"; \
+    curl -fsSL -o "/tmp/$name" "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$nextest/$name"; \
+    echo "$sum  /tmp/$name" | sha256sum -c -; \
+    tar -xzf "/tmp/$name" -C /usr/local/cargo/bin cargo-nextest; \
+    chmod 0755 /usr/local/cargo/bin/cargo-nextest; \
+    rm -f "/tmp/$name"; \
+    cargo nextest --version; \
+    echo 'autocraft:x:10001:10001:autocraft:/tmp:/bin/sh' >> /etc/passwd; \
+    echo 'autocraft:x:10001:' >> /etc/group; \
     mkdir -p /usr/local/share/autocraft; \
     { rustc -vV; rustup component list --installed; rustup target list --installed; sccache --version; \
       dpkg-query -W -f '${binary:Package} ${Version}\n' \

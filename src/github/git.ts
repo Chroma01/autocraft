@@ -2,7 +2,8 @@
 // checkout is untrusted: a bare repository only (no working tree, so no
 // filters, textconv drivers or hooks run), reached over HTTPS with the gh
 // credential helper, with every command given the same locked-down config.
-// The clones are on a shared volume: every file system call here is asynchronous.
+// The clones may be on a network volume that several processes share, or on each pod's own disk (what another process's clone alone
+// holds: src/build/clone-commit.ts): every file system call here is asynchronous.
 import { mkdir, readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -13,13 +14,46 @@ import { clearLeftoverLock, FETCH_LOCK, fetchedSince, noteFetched, sweepInterrup
 export { exec, failReason, type Exec, type ExecOpts, type ExecResult } from "./exec.ts";
 import { failReason, type Exec, type ExecResult } from "./exec.ts";
 
-/** Whether the clone at `dir` holds at least one pack, so a fetch into it brings only what it lacks. */
-async function warmClone(dir: string): Promise<boolean> {
+/**
+ * Whether a git command failed on a pack that was removed while it ran: the clones' compaction (compact.ts) rolls packs up and
+ * deletes them, and on a network volume another client may then see them vanish (a pack that cannot be accessed, a stale file
+ * handle, or SIGBUS on a mapped pack).
+ */
+export function packVanished(r: ExecResult): boolean {
+  if (r.code === 0) return false;
+  return r.signal === "SIGBUS" || /packfile \S+ cannot be accessed|stale file handle|(?:unable|could not) (?:to )?open \S+\.(?:pack|idx)\b/i.test(r.stderr);
+}
+
+/** Whether the clone at `dir` holds at least one pack. */
+async function hasPack(dir: string): Promise<boolean> {
   try {
     return (await readdir(join(dir, "objects", "pack"))).some((n) => n.endsWith(".pack") && !n.startsWith("tmp_"));
   } catch {
     return false;
   }
+}
+
+/** A line that starts with an object id: a loose ref's content, or a ref's line in `packed-refs`. */
+const REF_LINE = /^[0-9a-f]{40}/m;
+
+/** Whether a file under `dir` holds a ref. A `.lock` file is a ref still being written. */
+async function hasLooseRef(dir: string): Promise<boolean> {
+  for (const e of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
+    const p = join(dir, e.name);
+    if (e.isDirectory() ? await hasLooseRef(p) : !e.name.endsWith(".lock") && REF_LINE.test(await readFile(p, "utf8").catch(() => ""))) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether a fetch into the clone at `dir` brings only what it lacks. That takes a pack and a ref: a fetch puts its pack in place
+ * before it sets its refs, and without a ref the next one has nothing to negotiate from and downloads the whole history again.
+ * The refs are read from their files, not asked of git: every fetch waiting on a cold clone looks several times a second, and a
+ * process for each look would load the machine the wait is there to spare.
+ */
+async function warmClone(dir: string): Promise<boolean> {
+  if (!await hasPack(dir)) return false;
+  return REF_LINE.test(await readFile(join(dir, "packed-refs"), "utf8").catch(() => "")) || await hasLooseRef(join(dir, "refs"));
 }
 
 /** Largest file read whole into memory for a conflict. */
@@ -48,6 +82,13 @@ export const HARDENING = [
   "-c", "core.symlinks=false",
   "-c", "submodule.recurse=false",
   "-c", "fetch.recurseSubmodules=false",
+  // A fetch keeps what it receives as one pack, installed whole: a fetch killed mid-write leaves nothing, where loose objects
+  // (git's default for small fetches) can leave a commit without the trees and blobs under it.
+  "-c", "fetch.unpackLimit=1",
+  // AutoCraft compacts the clones itself (compact.ts). git's automatic gc runs detached: ended with its process's pod, it leaves a
+  // gc.pid that holds the next one off for hours, and the packs pile up.
+  "-c", "gc.auto=0",
+  "-c", "maintenance.auto=false",
   "-c", "diff.external=",
   "-c", "credential.helper=",
   "-c", "credential.helper=!gh auth git-credential",
@@ -57,31 +98,57 @@ export const GIT_ENV = { GIT_LFS_SKIP_SMUDGE: "1", GIT_TERMINAL_PROMPT: "0", GIT
 export const gitDirEnv = (dir: string): { GIT_DIR: string } => ({ GIT_DIR: resolve(dir) });
 
 /**
- * How long a network git command (fetch, push, ls-remote) may run. Fetches into a shared clone on a network volume can take
+ * How long a network git command (fetch, push, ls-remote) may run. Fetches into a clone on a network volume can take
  * minutes under load while still progressing; ending them at the default limit lost whole sessions' work at their last step.
  */
 export const NETWORK_GIT_TIMEOUT_MS = 30 * 60_000;
 const NETWORK = new Set(["fetch", "push", "ls-remote"]);
 
+/**
+ * A git command ended by a signal (its time limit sends SIGTERM): the clone or the host stalled, not the work. Named, so
+ * infraLayerOf (src/effects/infra.ts) reads it as the github layer's without loading this module.
+ */
+export class GitKilledError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "GitKilledError";
+  }
+}
+
+type GitOpts = { input?: string; env?: Record<string, string>; app?: { env: Record<string, string> }; timeoutMs?: number; maxOut?: number };
+
 export class Git {
   readonly dir: string;
+  /** How many git processes this instance has started, retries included. */
+  processes = 0;
   private run: Exec;
   constructor(run: Exec, root: string, repo: string) {
     this.run = run;
     this.dir = join(root, repo);
   }
 
+  /** command(): a subclass may prepare the directory first. */
+  async git(args: string[], opts: GitOpts = {}): Promise<ExecResult> {
+    return this.command(args, opts);
+  }
+
   /**
    * git in the bare repository; `env` adds to the locked-down environment. With `app` the credentials are
-   * the installation token's (`app.env` is the child's whole environment) instead of the box account's.
+   * the installation token's (`app.env` is the child's whole environment) instead of the box account's. `timeoutMs` and `maxOut` replace the
+   * command's limits of time and output.
    */
-  async git(args: string[], opts: { input?: string; env?: Record<string, string>; app?: { env: Record<string, string> } } = {}): Promise<ExecResult> {
+  private async command(args: string[], opts: GitOpts = {}): Promise<ExecResult> {
     const app = opts.app;
-    const timeoutMs = NETWORK.has(args[0] ?? "") ? NETWORK_GIT_TIMEOUT_MS : undefined;
+    const timeoutMs = opts.timeoutMs ?? (NETWORK.has(args[0] ?? "") ? NETWORK_GIT_TIMEOUT_MS : undefined);
+    const start: Exec = (cmd, all, o) => { this.processes++; return this.run(cmd, all, { ...o, ...(opts.maxOut !== undefined && { maxOut: opts.maxOut }) }); };
     const go = () => app
-      ? this.run("git", [...HARDENING, ...APP_CREDENTIAL_ARGS, ...args], { cwd: this.dir, input: opts.input, env: { ...app.env, ...GIT_ENV, ...gitDirEnv(this.dir), ...opts.env }, replaceEnv: true, timeoutMs })
-      : this.run("git", [...HARDENING, ...args], { cwd: this.dir, input: opts.input, env: { ...GIT_ENV, ...gitDirEnv(this.dir), ...opts.env }, timeoutMs });
-    const run = () => this.lockRetried(go);
+      ? start("git", [...HARDENING, ...APP_CREDENTIAL_ARGS, ...args], { cwd: this.dir, input: opts.input, env: { ...app.env, ...GIT_ENV, ...gitDirEnv(this.dir), ...opts.env }, replaceEnv: true, timeoutMs })
+      : start("git", [...HARDENING, ...args], { cwd: this.dir, input: opts.input, env: { ...GIT_ENV, ...gitDirEnv(this.dir), ...opts.env }, timeoutMs });
+    // A command that met a pack the clone's compaction just rolled up and removed is run once more: git looks for packs afresh.
+    const run = async () => {
+      const r = await this.lockRetried(go);
+      return args[0] !== "push" && packVanished(r) ? this.lockRetried(go) : r;
+    };
     return args[0] === "fetch" ? this.fetchOnce(args, run) : run();
   }
 
@@ -100,40 +167,51 @@ export class Git {
   }
 
   /**
-   * A fetch that names a commit the clone already has is skipped. Into a warm clone (one that holds a pack) fetches run at
+   * A fetch that names a commit the clone already has is skipped. Into a warm clone (one that holds a pack and a ref) fetches run at
    * once, side by side: each brings only the little it lacks, and git takes them in parallel. Into a cold clone a fetch runs
-   * under the clone's fetch lock (fetch-lock.ts), so the first one downloads the history and the others negotiate from it;
-   * once the lock is held, a fetch that is no longer needed is skipped (the same fetch started after this one was asked
-   * for, or the commit is here now), and what an interrupted fetch left is cleared first.
+   * under the clone's fetch lock (fetch-lock.ts), so the first one downloads the history and the others negotiate from it:
+   * they wait as long as that download may take, and go on side by side once it made the clone warm. After the wait, a fetch
+   * that is no longer needed is skipped (the same fetch started after this one was asked for, or the commit is here now);
+   * under the lock, what an interrupted fetch left is cleared first.
    */
   private async fetchOnce(args: string[], go: () => Promise<ExecResult>): Promise<ExecResult> {
     const asked = Date.now(), key = args.join(" "), record = join(this.dir, "autocraft-fetches.json");
     if (await this.haveWanted(args.at(-1) ?? "")) return { code: 0, stdout: "", stderr: "" };
     if (await warmClone(this.dir)) return await go();
-    return withFileLock(join(this.dir, FETCH_LOCK), async () => {
+    return withFileLock(join(this.dir, FETCH_LOCK), async (held) => {
       if (await fetchedSince(record, key, asked) || await this.haveWanted(args.at(-1) ?? "")) return { code: 0, stdout: "", stderr: "" };
-      await sweepInterruptedFetch(this.dir);
+      // Unlocked, another fetch may be writing the temporary files the sweep would take for leftovers.
+      if (held) await sweepInterruptedFetch(this.dir);
       const started = Date.now();
       const r = await go();
       if (r.code === 0) await noteFetched(record, key, started);
       return r;
-    });
+    }, { maxWaitMs: NETWORK_GIT_TIMEOUT_MS, needless: () => warmClone(this.dir) });
   }
 
   /**
-   * Whether the refspec names a commit by id that the clone already has; its destination ref, if any, is then set
-   * here instead (only for a forced refspec, which a fetch would set whatever it pointed at).
+   * Whether the refspec names a commit by id that the clone already has with its tree; its destination ref, if any, is then set
+   * here instead (only for a forced refspec, which a fetch would set whatever it pointed at). A commit without its tree or a parent (a fetch
+   * cut off partway) is fetched: with no ref on it the fetch brings what it lacks, else src/build/clone-repair.ts repairs it.
    */
   private async haveWanted(refspec: string): Promise<boolean> {
     const m = /^(\+?)([0-9a-f]{40}|[0-9a-f]{64})(?::(refs\/\S+))?$/.exec(refspec);
     if (!m || (m[3] && !m[1])) return false;
-    if ((await this.git(["cat-file", "-e", `${m[2]}^{commit}`])).code !== 0) return false;
+    if ((await this.git(["cat-file", "-e", `${m[2]}^{commit}^{tree}`])).code !== 0) return false;
+    // A parent a fetch cut off partway never wrote leaves the commit unusable as well.
+    const parents = await this.git(["rev-list", "--parents", "-n", "1", m[2]!]);
+    if (parents.code !== 0) return false;
+    for (const p of parents.stdout.trim().split(/\s+/).slice(1)) if ((await this.git(["cat-file", "-e", `${p}^{commit}`])).code !== 0) return false;
     return !m[3] || (await this.git(["update-ref", m[3], m[2]!])).code === 0;
   }
 
-  /** Like git(), failing on a non-zero exit. */
-  async must(args: string[], opts: { input?: string; env?: Record<string, string> } = {}): Promise<string> {
-    const r = await this.git(args, opts);
+  /** Like git(), failing on a non-zero exit; a command ended by a signal throws GitKilledError. */
+  async must(args: string[], opts: { input?: string; env?: Record<string, string>; timeoutMs?: number } = {}): Promise<string> {
+    return this.outputOf(args, await this.git(args, opts));
+  }
+
+  private outputOf(args: string[], r: ExecResult): string {
+    if (r.signal) throw new GitKilledError(`git ${args[0]} failed: ${failReason(r)}`);
     if (r.code !== 0) throw new Error(`git ${args[0]} failed: ${failReason(r)}`);
     return r.stdout;
   }
@@ -141,20 +219,27 @@ export class Git {
   /**
    * Makes the directory a bare repository. A first `git init` cut short (the clone directory outlives the process) leaves a
    * directory git may already take for a repository but without its config; running init again completes it. A missing
-   * repository is made under the fetch lock, so two processes never initialise one clone at once.
+   * repository is made under the fetch lock, so two processes never initialise one clone at once. Its commands run through
+   * command(), not git(), which may call it.
    */
   async init(): Promise<void> {
     await mkdir(this.dir, { recursive: true });
     if (await this.made()) return;
     await withFileLock(join(this.dir, FETCH_LOCK), async () => {
-      if (!(await this.made())) await this.must(["init", "--bare", "--quiet", "."]);
+      const args = ["init", "--bare", "--quiet", "."];
+      if (!(await this.made())) this.outputOf(args, await this.command(args));
     });
   }
 
   /** Whether the directory holds a whole repository: GIT_DIR names it, so rev-parse succeeds only for one, and a whole init wrote `bare = true` beside HEAD. */
   private async made(): Promise<boolean> {
-    if ((await this.git(["rev-parse", "--git-dir"])).code !== 0) return false;
+    if ((await this.command(["rev-parse", "--git-dir"])).code !== 0) return false;
     if (!await stat(join(this.dir, "HEAD")).then(() => true, () => false)) return true;
+    return await this.configured();
+  }
+
+  /** Whether the directory has the config a whole init writes last. Starts no process. */
+  protected async configured(): Promise<boolean> {
     try {
       return /^\s*bare\s*=\s*true\s*$/m.test(await readFile(join(this.dir, "config"), "utf8"));
     } catch {
@@ -181,15 +266,24 @@ export class Git {
    * Whether commit `sha` is in the cache, fetched by its id from `org/repo` when it is not. GitHub serves a commit by id after a force-push
    * took it off every branch, until it is garbage collected; false when it does not have the commit.
    * The commit gets a ref (one of 16, by its first digit): a fetch offers only commits that refs reach as ones it has,
-   * so without it the next fetch would download this commit's history again.
+   * so without it the next fetch would download this commit's history again. `timeoutMs` bounds the fetch.
    */
-  async fetchCommit(org: string, repo: string, sha: string): Promise<boolean> {
+  async fetchCommit(org: string, repo: string, sha: string, o: { timeoutMs?: number } = {}): Promise<boolean> {
+    return (await this.fetchCommitChecked(org, repo, sha, o)).have;
+  }
+
+  /** fetchCommit with the failed fetch's own message, for a caller that tells a missing commit from a fetch that failed (`failed`: null when no fetch ran or it succeeded). */
+  async fetchCommitChecked(org: string, repo: string, sha: string, o: { timeoutMs?: number } = {}): Promise<{ have: boolean; failed: string | null }> {
     await this.init();
     const have = async () => (await this.git(["cat-file", "-e", `${sha}^{commit}`])).code === 0;
-    if (await have()) return true;
+    if (await have()) return { have: true, failed: null };
     const spec = /^([0-9a-f]{40}|[0-9a-f]{64})$/.test(sha) ? `+${sha}:refs/fixup/commit/${sha[0]}` : sha;
-    await this.git(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", `https://github.com/${org}/${repo}.git`, spec]);
-    return have();
+    const r = await this.git(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", `https://github.com/${org}/${repo}.git`, spec], o.timeoutMs === undefined ? {} : { timeoutMs: o.timeoutMs });
+    const failed = r.code !== 0 || r.signal ? `git fetch failed: ${failReason(r)}` : null;
+    const v = await this.git(["cat-file", "-e", `${sha}^{commit}`]);
+    // A check that was killed shows nothing about the commit; only a fetch's own words say GitHub lacks it.
+    if (v.signal && v.code !== 0) return { have: false, failed: failed ?? `git cat-file failed: ${failReason(v)}` };
+    return { have: v.code === 0, failed };
   }
 
   /** The blob at `sha:path` as text with its mode, or why it can't be used. */
@@ -233,10 +327,13 @@ export class Git {
 
   /**
    * The merge of `base` into `head` in memory (`git merge-tree --write-tree`, no working tree): the result tree, and the
-   * conflicted paths when it has conflicts. The tree then holds conflict markers in those files.
+   * conflicted paths when it has conflicts. The tree then holds conflict markers in those files. With `from`, only what `head`
+   * changes since that commit is merged onto `base`, whatever the two share.
    */
-  async mergeTreeOf(head: string, base: string): Promise<{ clean: boolean; tree: string; conflicted: string[] }> {
-    const r = await this.git(["-c", "merge.conflictStyle=merge", "merge-tree", "--write-tree", "--name-only", "-z", head, base]);
+  async mergeTreeOf(head: string, base: string, from?: string): Promise<{ clean: boolean; tree: string; conflicted: string[] }> {
+    const r = await this.git(["-c", "merge.conflictStyle=merge", "merge-tree", "--write-tree", "--name-only", "-z", ...(from ? [`--merge-base=${from}`] : []), head, base]);
+    // A kill also exits 1 (exec.ts), so the signal is read before code 1 counts as a conflict.
+    if (r.signal) throw new GitKilledError(`git merge-tree failed: ${failReason(r)}`);
     if (r.code !== 0 && r.code !== 1) throw new Error(`git merge-tree failed: ${failReason(r)}`);
     const parts = r.stdout.split("\0");
     const tree = parts[0]!.trim();

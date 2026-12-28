@@ -7,7 +7,9 @@
 // dashboard's minute maintenance runs sweepTakers: a queued call with no taker for NO_TAKER_MS is withdrawn, and pipeline-on
 // repos with no taker are recorded for the remote-no-taker health check. Follow-up turns and calls with a pick that counts
 // keep their own rules (calls.ts awaitCall, picks). A call bound to a user (a core task's call, a maintainer's conversation turn)
-// has a taker only in that user's runners. A call with a tier, bound or not, has a taker only in runners that offer that tier.
+// has a taker only in that user's runners (for a workspace session's call, only their claude runners); of those, only an item
+// session's turn whose user's runners reported a hold end within the turn's queue limit is spared the withdrawal until then
+// (sweepTakers). A call with a tier, bound or not, has a taker only in runners that offer that tier.
 import { NO_TAKER_PREFIX } from "./calls.ts";
 import { t, tk } from "../i18n/index.ts";
 import { orderedOf, type Cand } from "./cands.ts";
@@ -27,6 +29,7 @@ import { canWriteOf, freeSlotsOf, heldUntil, isActive, itemFilterIn, loadView, s
 import { itemFilterOf } from "./task-items.ts";
 import { STATUS_FRESH_MS } from "./helpers.ts";
 import { slotsOf } from "./interactive-slots.ts";
+import { keepsForHold, TURN_QUEUE_WAIT_MS } from "../runner/core-route.ts";
 
 /** How long a queued call may have no taker before it is withdrawn, and a pipeline-on repo before the health check warns. */
 export const NO_TAKER_MS = scaled(10 * 60_000);
@@ -46,6 +49,8 @@ export type TakerCall = {
   refusedToken?: number | null;
   /** An unbound call's fallback login (NewCall.fallbackLogin): their runners count as for their started work (StartedCalls.waitersFor). */
   fallbackLogin?: string | null;
+  /** A workspace session's call, which only the claude harness takes (calls.ts leaseOne). */
+  workspace?: boolean;
 };
 
 /**
@@ -70,7 +75,7 @@ export async function takerSignature(db: Db, nowMs: number = Date.now()): Promis
 export function takerTestIn(v: RemoteView): (c: TakerCall) => boolean {
   const runners = takersIn(v), canWrite = canWriteOf(v.snapshot), owner = startedOf(v);
   const bound = (r: Runner, login: string, c: TakerCall): boolean =>
-    r.login.toLowerCase() === login && r.tokenId !== c.refusedToken && (c.tier === undefined || r.tiers.has(c.tier)) && roleFits(r.role, c) && c.repos.every((x) => canWrite(r.login, x));
+    r.login.toLowerCase() === login && r.tokenId !== c.refusedToken && (!c.workspace || r.row.harness === "claude") && (c.tier === undefined || r.tiers.has(c.tier)) && roleFits(r.role, c) && c.repos.every((x) => canWrite(r.login, x));
   return (c) => c.forLogin
     ? runners.some((r) => bound(r, c.forLogin!.toLowerCase(), c))
     : runners.some((r) => (c.tier === undefined || r.tiers.has(c.tier)) && !(c.someTask && r.skip.size >= TASK_CHOICES.length) && !(c.filtered && !r.items) && autoTakes(r, c, canWrite)) || owner.waitersFor(c).size > 0;
@@ -89,7 +94,7 @@ export function freeTakerTestIn(v: RemoteView): (c: TakerCall) => boolean {
     const mine = free.filter((r) => offers(r, c));
     if (c.forLogin) {
       const login = c.forLogin.toLowerCase();
-      return mine.some((r) => r.login.toLowerCase() === login && r.tokenId !== c.refusedToken && roleFits(r.role, c) && c.repos.every((x) => canWrite(r.login, x)));
+      return mine.some((r) => r.login.toLowerCase() === login && r.tokenId !== c.refusedToken && (!c.workspace || r.row.harness === "claude") && roleFits(r.role, c) && c.repos.every((x) => canWrite(r.login, x)));
     }
     if (mine.some((r) => autoTakes(r, c, canWrite))) return true;
     const owners = owner.ownersFor(c);
@@ -209,7 +214,7 @@ export function tierTaker(v: RemoteView, c: TakerCall & { tier: Tier }, exceptTo
   const owners = logins ? null : s.ownersFor({ repos: c.repos, ...(c.refs && { refs: c.refs }), ...(c.step !== undefined && { step: c.step }), tier: c.tier, fallbackLogin: c.fallbackLogin ?? null });
   const asPerson = (r: Runner): boolean => roleFits(r.role, c) && c.repos.every((x) => canWrite(r.login, x));
   return takersIn(v).some((r) => r.tokenId !== exceptToken && r.tiers.has(c.tier) && (logins
-    ? logins.has(r.login.toLowerCase()) && asPerson(r)
+    ? logins.has(r.login.toLowerCase()) && (!c.workspace || r.row.harness === "claude") && asPerson(r)
     : autoTakes(r, c, canWrite) || (owners!.has(r.login.toLowerCase()) && asPerson(r))));
 }
 
@@ -278,14 +283,19 @@ export const noTierReason = (repos: readonly string[], tier: Tier): string =>
 
 /** The error of a bound call withdrawn because none of its user's Task Runners is ready: its caller skips the work (NoTakerError). */
 export const noOwnRunnerReason = (login: string): string => `${NO_TAKER_PREFIX} for ${login}: none of their Task Runners is connected and ready`;
+/** The error of a bound workspace call withdrawn because the user's ready Task Runners do not run the claude harness. */
+export const noOwnHarnessReason = (login: string): string => `${NO_TAKER_PREFIX} for ${login}: none of their ready Task Runners runs the claude harness`;
 
 /**
  * Why no taker takes a call `takes` says no to: its user's runners for a bound call; else its tier when a runner would take it on
  * another tier and no ready runner offers its tier; else, for the runners that offer its tier, its repos (Manual only when such a
  * runner would take them), else its task, else the item choices of the runners that take the rest.
  */
-function whyNoTaker(v: RemoteView, takes: (c: TakerCall) => boolean, c: { prompt_id: string; repos: readonly string[]; step: string; forLogin?: string | null; refs?: readonly ItemRef[]; tier?: Tier; fallbackLogin?: string | null }): string {
-  if (c.forLogin) return noOwnRunnerReason(c.forLogin);
+function whyNoTaker(v: RemoteView, takes: (c: TakerCall) => boolean, c: { prompt_id: string; repos: readonly string[]; step: string; forLogin?: string | null; refs?: readonly ItemRef[]; tier?: Tier; fallbackLogin?: string | null; refusedToken?: number | null; workspace?: boolean }): string {
+  if (c.forLogin) {
+    if (c.workspace && takes({ ...c, workspace: false })) return noOwnHarnessReason(c.forLogin);
+    return noOwnRunnerReason(c.forLogin);
+  }
   const { tier, ...anyTier } = c;
   // The tier is the reason only when no ready runner offers it; when some does, the other reasons are worked out for the runners on that tier.
   const offered = tier !== undefined && takersIn(v).some((r) => r.tiers.has(tier));
@@ -309,12 +319,17 @@ export async function noTakerFor(db: Db, repo: string, step: string, nowMs: numb
   return whyNoTaker(v, takes, { prompt_id: "", repos: [repo], step });
 }
 
+/** A queued call's time in the queue at `nowMs`, as its caller counts it (calls.ts awaitCall): earlier queued spells, plus the current one. */
+const inQueueMs = (c: Cand, nowMs: number): number => c.queuedMs + (c.queuedSince === null ? 0 : nowMs - c.queuedSince);
+
 /**
  * One maintenance pass at `nowMs`. Each pipeline-on repo with no taker whose user takes some task keeps the time it was first seen so
  * (remote_no_taker); one with a taker loses it. Each queued call with a live caller that is no follow-up, has no pick
- * that counts and is not bound to a login whose runners that would take it reported when they are back (heldUntil on its tier) gets the same mark (no_taker_since), and is withdrawn once
+ * that counts and is not an item session's turn kept for its login's known hold gets the same mark (no_taker_since), and is withdrawn once
  * the mark is NO_TAKER_MS old. Before that, queued calls whose items all merged or closed are withdrawn (withdrawGoneCalls), so one the sync
- * did not see close (queued before that rule, say) ends here; their jobs skip the item. One statement, one read wave and one write transaction.
+ * did not see close (queued before that rule, say) ends here; their jobs skip the item. A turn is kept for that hold while its login's runners
+ * reported when they are back (heldUntil) and that end comes before the turn's time in the queue reaches TURN_QUEUE_WAIT_MS (keepsForHold, as its
+ * give-back check keeps it); any other bound call, or a later end, is marked like the rest. One statement, one read wave and one write transaction.
  * Then `stalled` gets the calls that cannot run now (StalledHook). Returns the
  * number of calls withdrawn.
  */
@@ -327,10 +342,14 @@ export async function sweepTakers(db: Db, nowMs: number = Date.now(), o: { stall
   const plan = { insertRepos: untaken, deleteRepos: [...st.noTakerRepos.keys()].filter((r) => !untaken.includes(r)), mark: [] as number[], clear: [] as number[], withdraw: [] as { id: number; reason: string }[] };
   for (const c of orderedOf(st.queue, nowMs).all) {
     const since = st.marked.get(c.id);
-    // A call bound to a login whose runners that would take it (offering its tier; claude for a workspace session) reported when they are
-    // back (a login refresh, a usage hold) waits for that end; a turn's give-back check keeps it the same way (core-route.ts giveBackCheck).
+    // Only an item session's turn bound to a login whose runners that would take it (offering its tier, not its refused credential,
+    // and claude on a helper recent enough for workspaces for a workspace session) reported when they are back (a login refresh, a
+    // usage hold) waits for that end, and only while it comes before the turn has waited TURN_QUEUE_WAIT_MS in the queue: its
+    // give-back check keeps it until then and gives it back at that limit (core-route.ts giveBackCheck).
+    // Any other bound call, or a later end, gets the usual wait.
     const own = c.parent_id !== null || c.seen_at < nowMs - CALLER_STALE_MS || pickCounts(c, nowMs, (who) => pickers.has(who))
-      || (c.forLogin !== null && heldUntil(st.snapshot, c.forLogin, nowMs, { tier: c.tier, accepted, workspace: c.workspace === true }) !== null);
+      || (c.forLogin !== null && c.itemSession === true
+        && keepsForHold(heldUntil(st.snapshot, c.forLogin, nowMs, { tier: c.tier, accepted, workspace: c.workspace === true, refusedToken: c.refusedToken }), nowMs, inQueueMs(c, nowMs), TURN_QUEUE_WAIT_MS));
     if (own || takes(c)) {
       if (since !== undefined) plan.clear.push(c.id);
     } else if (since === undefined) plan.mark.push(c.id);

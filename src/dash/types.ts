@@ -8,11 +8,14 @@ export type Role = "operator" | "maintainer" | "viewer";
 export type User = {
   login: string;
   role: Role;
-  // write, maintain or admin on <owner>/<repo>, checked against GitHub
-  // (cached; re-checked when older than a minute). Handlers call this
-  // before every write a person starts.
+  // A maintainer because GitHub grants write access to a tracked repo (src/dash/server/write-access.ts), not added by an
+  // operator: the maintainer's rights on the repos it may write, none of the account-level ones (src/dash/api/staff.ts).
+  auto?: boolean;
+  // The write level on <owner>/<repo>, checked against GitHub (cached;
+  // re-checked when older than a minute) and not lowered by an operator.
+  // Handlers call this before every write a person starts.
   canWrite(repo: string): Promise<boolean>;
-  // Any permission but none on <owner>/<repo>, from the same cached check.
+  // The read level or better on <owner>/<repo>, from the same cached check and lowering.
   canRead(repo: string): Promise<boolean>;
   // Why the permission on <owner>/<repo> could not be told after a check
   // (GitHub error, no token), or null when the last check got an answer.
@@ -33,6 +36,8 @@ export type Req = {
   /** The client address as the per-address limits see it (trusted proxy depth applied); absent outside the HTTP server. */
   ip?: string;
   nonce: string;                    // put on every <script> and <style> as nonce="..."
+  /** On a route with `items`: spends more of the login's command-item budget, for items the body's text lists; throws a 429 when it has too few. */
+  spendItems?: (n: number) => void;
 };
 
 export type Res = {
@@ -50,6 +55,8 @@ export type Route = {
   operator?: boolean;               // server returns 403 unless user.role is operator
   /** A GET that aggregates the mirror or runs the embedder: it spends the session's expensive-GET budget (for the given query, when a function). */
   expensive?: true | ((query: URLSearchParams) => boolean);
+  /** A POST that applies commands to items: it spends this many from the login's command-item budget before its handler runs. */
+  items?: (json: unknown) => number;
   /** A GET whose handler asks GitHub or the runner: it runs outside `db.together`, whose callers wait on the database only. */
   external?: true;
   /** A GET list narrowed to the web app's picked project (`Req.scope`); every other route sees every repo the requester may see. */

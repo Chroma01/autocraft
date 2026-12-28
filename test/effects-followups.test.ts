@@ -3,17 +3,18 @@ import type { Db } from "../src/db/index.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ensureItemRow, loadItemRow, postMergeFindingOf, writeItemRow } from "../src/data/item/index.ts";
-import { followUpEffects, postMergeEffects, postMergeReviewDue } from "../src/effects/followups.ts";
+import { FollowUpCapError, followUpEffects, postMergeEffects, postMergeReviewDue } from "../src/effects/followups.ts";
 import type { ItemRow } from "../src/item/contract.ts";
 import { insertTask, moveTask } from "../src/data/task/index.ts";
 import { addTrackedRepo, setRepoSwitches, writeSetting } from "../src/data/control/index.ts";
-import { enqueue, mayHaveSent, runOutbox } from "../src/effects/outbox.ts";
+import { claimEffects, dueEffects, releaseEffects } from "../src/data/effects/index.ts";
+import { enqueue, FOLLOW_UP_CAPPED, installEffectWriters, mayHaveSent, outboxBatch, runOutbox, sendEffect } from "../src/effects/outbox.ts";
 import { StoppedError } from "../src/agents/call.ts";
-import { sameDefect } from "../src/effects/followup-dupes.ts";
+import { sameDefect, type DupeReading } from "../src/effects/followup-dupes.ts";
 import { issueBody, locationOf } from "../src/effects/followup-template.ts";
 import { coreWriters } from "../src/effects/writers.ts";
 import { effectsOf } from "../src/data/item/index.ts";
-import type { EffectRow } from "../src/effects/contract.ts";
+import type { Effect, EffectRow } from "../src/effects/contract.ts";
 import type { Exec } from "../src/github/git.ts";
 import { queryDb } from "../src/db/query-db.ts";
 import { reloadRepoOwners } from "../src/repos.ts";
@@ -35,6 +36,50 @@ async function approvedRow(db: Db): Promise<ItemRow> {
   return (await loadItemRow(db, ITEM))!;
 }
 
+test("a listed part the filing refuses is noted on the item and logged, not dropped silently", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  await mergedWith(db, [{ n: 1, title: "AutoCraft retries forever", source: "review", blocking: true, state: "listed" }]);
+  const unfiled: string[] = [];
+  const logged: string[] = [];
+  const log = console.log;
+  console.log = (...args: unknown[]) => { logged.push(args.map(String).join(" ")); };
+  try {
+    assert.deepEqual(await followUpEffects(db, ITEM, AT, [], [], unfiled), []);
+  } finally {
+    console.log = log;
+  }
+  assert.equal(unfiled.length, 1);
+  assert.match(unfiled[0]!, /AutoCraft retries forever/);
+  assert.ok(logged.some((line) => /listed part 1 of .* is not filed/.test(line)), "the refusal is logged");
+  await tdb.close();
+});
+
+test("a listed part's class names its filed issue as a post-merge finding's is, and starts no automatic fix", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  await mergedWith(db, [{ n: 1, title: "Token is written to the log", source: "review", blocking: true, class: "security", state: "listed" }]);
+  const effects = await followUpEffects(db, ITEM, AT);
+  assert.equal(effects.length, 1);
+  const e = effects[0] as Extract<Effect, { kind: "open-issue" }>;
+  assert.equal(e.class, "security");
+  assert.ok(e.title.includes("Token is written to the log") && e.title !== "Token is written to the log", "the title names the class");
+  assert.ok(!e.regression, "a pre-merge part is no regression: no automatic fix starts");
+  await tdb.close();
+});
+
+test("a listed regression part is filed as a regression, so its automatic fix starts as a post-merge one's does", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  await mergedWith(db, [{ n: 1, title: "Drops the last row", source: "review", blocking: true, class: "regression", state: "listed" }]);
+  const effects = await followUpEffects(db, ITEM, AT);
+  assert.equal(effects.length, 1);
+  const e = effects[0] as Extract<Effect, { kind: "open-issue" }>;
+  assert.equal(e.class, "regression");
+  assert.equal(e.regression, true, "a pre-merge regression is a regression: the automatic fix and the daily-cap exemption apply");
+  await tdb.close();
+});
+
 test("a listed part is filed once and a post-merge review is due only after AutoCraft pushed", async () => {
   const tdb = await testDatabase();
   const db = await tdb.open({ app: true });
@@ -44,10 +89,29 @@ test("a listed part is filed once and a post-merge review is due only after Auto
   assert.equal(first.length, 1);
   assert.equal(first[0]!.kind, "open-issue");
   assert.equal(first[0]!.key, again[0]!.key);
-  assert.equal(await postMergeReviewDue(db, row, "abc"), false);
+  assert.equal(await postMergeReviewDue(db, row, "abc"), null);
   const t = await insertTask(db, { item: ITEM, kind: "fix", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: "aaa" }, AT);
   await moveTask(db, t.id, ["queued"], { state: "done", at: "2026-11-29T11:00:00.000Z", outcome: "pushed", pushedHead: "bbb" });
-  assert.equal(await postMergeReviewDue(db, row, "abc"), true);
+  assert.deepEqual(await postMergeReviewDue(db, row, "abc"), {});
+  await tdb.close();
+});
+
+test("no post-merge review runs when the merge landed the head the pre-merge review covered; one reads the difference when it landed more", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  const row = await approvedRow(db);
+  // AutoCraft changed the code after the approval: without a covering pre-merge review the whole merge is reviewed, as before.
+  const t = await insertTask(db, { item: ITEM, kind: "fix", scope: null, pushes: true, instruction: null, trigger: { parts: [1] }, requestedBy: null, headAtStart: "aaa" }, AT);
+  await moveTask(db, t.id, ["queued"], { state: "done", at: "2026-11-29T11:00:00.000Z", outcome: "pushed", pushedHead: "bbb" });
+  assert.deepEqual(await postMergeReviewDue(db, row, "m1", { reviewed: null }), {});
+  // The merge landed exactly the reviewed head: nothing is reviewed after it.
+  assert.equal(await postMergeReviewDue(db, row, "m1", { reviewed: "bbb" }), null);
+  // A conflict resolution or a car fix landed with it: only what it landed beyond the reviewed head is reviewed.
+  assert.deepEqual(await postMergeReviewDue(db, row, "m1", { reviewed: "bbb", combined: true }), { reviewed: "bbb" });
+  assert.deepEqual(await postMergeReviewDue(db, row, "m1", { reviewed: "bbb", carFixed: true }), { reviewed: "bbb" });
+  // A finding the pre-merge review planned and no fix-up made yet is filed by nobody at a hand merge: the whole merge is reviewed.
+  const planned = { ...row, parts: [{ n: 2, title: "Drops the last row", source: "review" as const, blocking: true, state: "planned" as const }] };
+  assert.deepEqual(await postMergeReviewDue(db, planned, "m1", { reviewed: "bbb" }), {});
   await tdb.close();
 });
 
@@ -57,7 +121,7 @@ test("a clean update or a hand-merged item starts no post-merge review and files
   const row = await approvedRow(db);
   const t = await insertTask(db, { item: ITEM, kind: "update", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: "aaa" }, AT);
   await moveTask(db, t.id, ["queued"], { state: "done", at: "2026-11-29T11:00:00.000Z", outcome: "pushed", pushedHead: "bbb" });
-  assert.equal(await postMergeReviewDue(db, row, "abc"), false);
+  assert.equal(await postMergeReviewDue(db, row, "abc"), null);
   const cur = (await loadItemRow(db, ITEM))!;
   assert.ok(await writeItemRow(db, { ...cur, approved: null }, cur.version));
   assert.equal((await followUpEffects(db, ITEM, AT)).length, 0);
@@ -93,7 +157,7 @@ test("a post-merge review's classed blocking findings, security and data loss to
   await enqueue(db, effects, AT);
   // The repo is tracked and the mirror has the issues as they are filed, so the reducer applies each automatic fix's command.
   const q = queryDb(db);
-  await q.run(q.k.insertInto("main.tracked_repos").values({ name: ITEM.repo, added_by: "op", added_at: AT, pipeline: 1 }));
+  await q.run(q.k.insertInto("main.tracked_repos").values({ name: ITEM.repo, added_by: "op", added_at: AT, pipeline: 1, fix_on: 1, merge_on: 1 }));
   for (let i = 41; i <= 45; i++) await q.run(q.k.insertInto("main.items").values({ repo: ITEM.repo, number: i, kind: "issue", state: "OPEN", author: "lee", title: `Issue ${i}`, body: "" }));
   let n = 40;
   const numbers = new Map<string, number>();
@@ -108,6 +172,18 @@ test("a post-merge review's classed blocking findings, security and data loss to
   assert.ok(await loadItemRow(db, securityIssue), "the security issue is taken up for the automatic fix");
   assert.deepEqual(await postMergeFindingOf(db, securityIssue), { merged: ITEM, class: "security" }, "its fix finds the merged PR and the class");
   assert.equal(await postMergeFindingOf(db, { repo: ITEM.repo, number: numbers.get(issues[3]!.title)! }), null, "an unclassed finding's issue is no automatic fix");
+  // A classed filing in another repo whose issue has the same numbers belongs to that repo's issues only.
+  const OTHER = { repo: "acme/other", number: 3 };
+  for (const num of [securityIssue.number, numbers.get(issues[3]!.title)!]) {
+    const other = { item: OTHER, as: null, key: `followup:${OTHER.repo}#${OTHER.number}:postmerge:${num}`, kind: "open-issue", title: "t", body: "b", regression: true, class: "regression" };
+    await q.run(q.k.insertInto("main.effects").values({
+      repo: OTHER.repo, number: OTHER.number, kind: "open-issue", effect_key: other.key, payload: JSON.stringify(other), state: "done", next_at: AT, created_at: AT, done_at: AT,
+      result: JSON.stringify({ number: num, url: "u" }),
+    }));
+    assert.deepEqual(await postMergeFindingOf(db, { repo: OTHER.repo, number: num }), { merged: OTHER, class: "regression" }, "the other repo's issue finds its own filing");
+  }
+  assert.deepEqual(await postMergeFindingOf(db, securityIssue), { merged: ITEM, class: "security" }, "another repo's filing does not answer for this repo's issue");
+  assert.equal(await postMergeFindingOf(db, { repo: ITEM.repo, number: numbers.get(issues[3]!.title)! }), null, "nor makes this repo's unclassed issue an automatic fix");
   // A later review of the item repeating a classed finding's text without its class files nothing again.
   const later = await postMergeEffects(db, ITEM, 6, { summary: "s", findings: [{ title: "Token printed in the log", detail: "Again.", blocking: false }] });
   assert.equal(later.length, 0, "the class prefix does not make the same finding new");
@@ -137,7 +213,7 @@ test("a comment effect sent again after its lease ran out finds the comment its 
   const db = await tdb.open({ app: true });
   await writeSetting(db, "core_v2", "1");
   const q = queryDb(db);
-  await q.run(q.k.insertInto("main.tracked_repos").values({ name: "app", added_by: "op", added_at: AT, pipeline: 1 }));
+  await q.run(q.k.insertInto("main.tracked_repos").values({ name: "app", added_by: "op", added_at: AT, pipeline: 1, fix_on: 1, merge_on: 1 }));
   await q.run(q.k.insertInto("main.repos").values({ name: "app", owner: TEST_OWNER, default_branch: "main" }).onConflict((oc) => oc.column("name").doUpdateSet({ owner: TEST_OWNER, default_branch: "main" })));
   await reloadRepoOwners(db);
   const item = { repo: "app", number: 1 };
@@ -217,6 +293,24 @@ test("code that belongs upstream is a non-blocking finding filed in the upstream
   await putRepos(db, [{ name: "widget", visibility: "public" }, { name: "corelib", visibility: "private" }]);
   const [hidden] = await followUpEffects(db, app, AT);
   assert.ok(hidden?.kind === "open-issue" && !hidden.body.includes("in corelib"), "a public repo's follow-up never names a private upstream");
+  await tdb.close();
+});
+
+test("a regression part filed in an upstream repo starts no automatic fix: that fix targets an issue of the PR's own repo", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  const app = { repo: "widget", number: 9 };
+  await putRepos(db, [{ name: "widget", visibility: "public" }, { name: "corelib", visibility: "public" }]);
+  for (const name of ["widget", "corelib"]) await addTrackedRepo(db, { name, by: "mira" });
+  await writeSetting(db, "pipeline_enabled", "1");
+  await setRepoSwitches(db, [{ repo: "corelib", on: true }], "op");
+  const r = await ensureItemRow(db, app, "pr", AT);
+  const parts = [{ n: 1, title: "The colour parser drops the alpha channel", detail: "Broken.", source: "review" as const, blocking: true, class: "regression" as const, placement: { upstream: "corelib", issueIn: "upstream" as const }, state: "listed" as const }];
+  assert.ok(await writeItemRow(db, { ...r, state: "merged", goal: "merge", approved: MIRA, started: MIRA, parts }, r.version));
+  const [up] = await followUpEffects(db, app, AT);
+  assert.ok(up?.kind === "open-issue" && up.repo === "corelib", "filed upstream");
+  assert.equal(up.class, "regression");
+  assert.ok(!up.regression, "an upstream issue number is no issue of the PR's repo");
   await tdb.close();
 });
 
@@ -306,6 +400,37 @@ test("over the daily cap the higher severity is filed first and the rest wait fo
   await tdb.close();
 });
 
+test("follow-ups that wait for the daily cap hold back neither other effects nor the higher follow-ups behind them", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  await writeSetting(db, "core_v2", "1");
+  await writeSetting(db, "followup_daily_max", "1");
+  const issue = (number: number, title: string, severity: "high" | "medium") => ({ item: { repo: ITEM.repo, number }, as: null, key: `followup:${ITEM.repo}#${number}:a`, kind: "open-issue" as const, title, body: title, severity });
+  const sent: string[] = [];
+  const send = async (_db: Db, row: EffectRow) => {
+    sent.push(row.effect.kind === "open-issue" ? row.effect.title : row.effect.kind);
+    return { ok: true as const, result: { number: 30, url: "u" } };
+  };
+  const mediums = Array.from({ length: 10 }, (_, i) => issue(i + 1, `medium-${i}`, "medium"));
+  const regression = { ...issue(21, "regression", "high"), blocking: true, regression: true };
+  await enqueue(db, [...mediums, issue(20, "high", "high"), regression, { item: { repo: ITEM.repo, number: 21 }, as: null, key: "c", kind: "comment", body: "hi" } as Effect], AT);
+  // While another run sends the item's newer comment, its follow-up waits.
+  const newest = (await effectsOf(db, { repo: ITEM.repo, number: 21 })).at(-1)!;
+  const lease = "2026-11-29T10:10:00.000Z";
+  await claimEffects(db, [newest.id], AT, lease);
+  assert.ok(!(await dueEffects(db, AT, 50)).some((r) => r.effect.item.number === 21));
+  await releaseEffects(db, [newest], lease);
+  // Each run has the time for one row.
+  const run = async () => await runOutbox(db, AT, { send, limit: 5, atOnce: 1, timeUp: async () => true });
+  await run();
+  assert.deepEqual(sent, ["regression"], "a finding the cap does not count keeps its place before the item's newer comment");
+  await run();
+  assert.deepEqual(sent, ["regression", "comment"], "the comment goes before every follow-up under the cap");
+  await run();
+  assert.deepEqual(sent, ["regression", "comment", "high"], "then the high one, which the others wait for");
+  await tdb.close();
+});
+
 test("follow-ups ahead that end as comments leave the day's room to the lower one", async () => {
   const tdb = await testDatabase();
   const db = await tdb.open({ app: true });
@@ -316,13 +441,14 @@ test("follow-ups ahead that end as comments leave the day's room to the lower on
   const send = async (_db: Db, row: EffectRow) => {
     const title = row.effect.kind === "open-issue" ? row.effect.title : "";
     sent.push(title);
+    if (sent.length === 1) return { ok: false as const, error: "GitHub is down", retry: true };
     return { ok: true as const, result: { number: 30, url: "u", ...(title === "high" && { commented: true }) } };
   };
   await enqueue(db, [issue(1, "medium", "medium"), issue(2, "high", "high")], AT);
   await runOutbox(db, AT, { send, atOnce: 1 });
-  assert.deepEqual(sent, ["high"]);
+  assert.deepEqual(sent, ["high"], "the high one is still to be sent, and could take the day's room");
   await runOutbox(db, "2026-11-29T11:00:00.000Z", { send });
-  assert.deepEqual(sent, ["high", "medium"], "sent the same day: the high one filed no issue");
+  assert.deepEqual(sent, ["high", "high", "medium"], "sent the same day: the high one filed no issue");
   await tdb.close();
 });
 
@@ -340,6 +466,11 @@ test("follow-ups without lines in one file are all filed; one left out for its p
   assert.deepEqual(lows, ["Rename the helper"], "once, and not the one that repeats a listed part");
   assert.deepEqual(samePlaces, ["Lease expiry repeats the batch (src/a.ts:12)"]);
   assert.equal(locationOf(issueBody({ number: 1, body: "long ".repeat(2000), file: "src/a.ts", line: 3 }))?.line, 3, "a long body keeps its Location line");
+  const detail = Array.from({ length: 1700 }, (_, i) => `w${i}`).join(" ");
+  assert.ok(issueBody({ number: 1, body: detail, file: null, line: null }).includes(detail), "a finding's detail of 20,000 characters is filed whole");
+  const huge = "long ".repeat(9000);
+  const cut = issueBody({ number: 1, body: huge, file: "src/a.ts", line: 3 });
+  assert.ok(cut.length < huge.length && /cut here/.test(cut) && locationOf(cut)?.line === 3, "a body over the limit says it is cut and keeps its Location line");
   await tdb.close();
 });
 
@@ -348,7 +479,7 @@ test("a follow-up that is the same defect as an open follow-up of its file becom
   const db = await tdb.open({ app: true });
   await writeSetting(db, "core_v2", "1");
   const q = queryDb(db);
-  await q.run(q.k.insertInto("main.tracked_repos").values({ name: "app", added_by: "op", added_at: AT, pipeline: 1 }));
+  await q.run(q.k.insertInto("main.tracked_repos").values({ name: "app", added_by: "op", added_at: AT, pipeline: 1, fix_on: 1, merge_on: 1 }));
   await q.run(q.k.insertInto("main.repos").values({ name: "app", owner: TEST_OWNER, default_branch: "main" }).onConflict((oc) => oc.column("name").doUpdateSet({ owner: TEST_OWNER, default_branch: "main" })));
   await reloadRepoOwners(db);
   await q.run(q.k.insertInto("main.items").values({ repo: "app", number: 30, kind: "issue", state: "OPEN", author: "lee", title: "The drain loops", body: "Follow-up to #2.\n\nLoops.\n\nLocation: `src/a.ts:12`", labels: JSON.stringify(["autocraft-followup"]), created_at: AT }));
@@ -392,5 +523,260 @@ test("a follow-up that is the same defect as an open follow-up of its file becom
   await assert.rejects(sameDefect(db, ask, { jev: stopped, haiku: stopped }), StoppedError, "a stopped job files nothing");
   const never = () => new Promise<never>(() => {});
   assert.equal(await sameDefect(db, ask, { jev: never, haiku: never }, Date.now()), false, "a comparison past its time is given up");
+  await tdb.close();
+});
+
+async function setupCapFixture(o: { max: string; match: (title: string, issue: number) => DupeReading; prs: number[]; limited?: { on: boolean } }) {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  await writeSetting(db, "core_v2", "1");
+  await writeSetting(db, "followup_daily_max", o.max);
+  const q = queryDb(db);
+  await q.run(q.k.insertInto("main.tracked_repos").values({ name: "app", added_by: "op", added_at: AT, pipeline: 1, fix_on: 1, merge_on: 1 }));
+  await q.run(q.k.insertInto("main.repos").values({ name: "app", owner: TEST_OWNER, default_branch: "main" }).onConflict((oc) => oc.column("name").doUpdateSet({ owner: TEST_OWNER, default_branch: "main" })));
+  await reloadRepoOwners(db);
+  await q.run(q.k.insertInto("main.items").values({ repo: "app", number: 30, kind: "issue", state: "OPEN", author: "lee", title: "The drain loops", body: "Follow-up to #2.\n\nLoops.\n\nLocation: `src/a.ts:12`", labels: JSON.stringify(["autocraft-followup"]), created_at: AT }));
+  for (const number of o.prs) {
+    const r = await ensureItemRow(db, { repo: "app", number }, "pr", AT);
+    assert.ok(await writeItemRow(db, { ...r, state: "merged", goal: "merge", approved: MIRA, started: MIRA }, r.version));
+  }
+  const calls: string[][] = [];
+  let created = 40;
+  const exec: Exec = async (_cmd, args) => {
+    calls.push(args);
+    if (o.limited?.on && args[0] === "issue" && args[1] === "comment") return { code: 1, stdout: "", stderr: "API rate limit exceeded" };
+    if (args[0] === "issue" && args[1] === "create") return { code: 0, stdout: `https://github.com/${TEST_OWNER}/app/issues/${++created}\n`, stderr: "" };
+    if (args[0] === "issue" && args[1] === "comment") return { code: 0, stdout: `https://github.com/${TEST_OWNER}/app/issues/${args[2]}#issuecomment-5\n`, stderr: "" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const asked: number[] = [];
+  const labelled = new Set(["app"]);
+  installEffectWriters(coreWriters({
+    exec, labelled: () => labelled,
+    followUpJudge: {
+      jev: async (_db, a) => { asked.push(a.issue.number); return o.match(a.followup.title, a.issue.number); },
+      haiku: async (_db, a) => { const j = o.match(a.followup.title, a.issue.number); return typeof j === "boolean" ? false : j; },
+    },
+  }));
+  return { tdb, db, q, calls, asked, close: async () => { installEffectWriters({}); await tdb.close(); } };
+}
+
+test("over the daily cap a follow-up that duplicates an open issue of its file still comments right away", async () => {
+  const f = await setupCapFixture({ max: "1", match: () => true, prs: [1, 2] });
+  const pr1 = { repo: "app", number: 1 }, pr2 = { repo: "app", number: 2 };
+  try {
+    await enqueue(f.db, [{ item: pr1, as: null, key: "followup:app#1:task:1:0", kind: "open-issue", title: "First issue", body: "Follow-up to #1.\n\nFirst." }], AT);
+    assert.equal((await runOutbox(f.db, AT)).sent, 1);
+    f.calls.length = 0;
+
+    const later = "2026-11-29T15:00:00.000Z";
+    await enqueue(f.db, [{ item: pr2, as: null, key: "followup:app#2:task:2:0", kind: "open-issue", title: "Duplicate drain bug", body: "Follow-up to #2.\n\nSame.\n\nLocation: `src/a.ts:14`", file: "src/a.ts", line: 14 }], later);
+    const out = await runOutbox(f.db, later);
+    assert.deepEqual([out.sent, out.capped ?? 0], [1, 0]);
+    assert.ok(f.calls.some((a) => a[0] === "issue" && a[1] === "comment" && a[2] === "30"), "comment posted on #30 despite the cap");
+    assert.ok(!f.calls.some((a) => a[0] === "issue" && a[1] === "create"), "no new issue created over the cap");
+
+    const [dupRow] = await effectsOf(f.db, pr2);
+    assert.equal(dupRow!.state, "done");
+    assert.equal((dupRow!.result as { commented?: boolean }).commented, true);
+  } finally {
+    await f.close();
+  }
+});
+
+test("over the daily cap a distinct same-file follow-up waits until the next UTC day without counting a try", async () => {
+  const f = await setupCapFixture({ max: "1", match: () => false, prs: [1, 2] });
+  const pr1 = { repo: "app", number: 1 }, pr2 = { repo: "app", number: 2 };
+  try {
+    await enqueue(f.db, [{ item: pr1, as: null, key: "followup:app#1:task:1:0", kind: "open-issue", title: "First issue", body: "Follow-up to #1.\n\nFirst." }], AT);
+    assert.equal((await runOutbox(f.db, AT)).sent, 1);
+    f.calls.length = 0;
+
+    const later = "2026-11-29T15:00:00.000Z";
+    await enqueue(f.db, [{ item: pr2, as: null, key: "followup:app#2:task:2:0", kind: "open-issue", title: "Other bug in same file", body: "Follow-up to #2.\n\nDifferent.\n\nLocation: `src/a.ts:90`", file: "src/a.ts", line: 90 }], later);
+    const out = await runOutbox(f.db, later);
+    assert.deepEqual([out.sent, out.capped], [0, 1]);
+    assert.deepEqual(f.asked, [30]);
+    assert.ok(!f.calls.some((a) => a[0] === "issue" && a[1] === "create"), "no new issue created over the cap");
+
+    const [heldRow] = await effectsOf(f.db, pr2);
+    assert.equal(heldRow!.state, "pending");
+    assert.equal(heldRow!.tries, 0);
+    assert.equal(heldRow!.error, FOLLOW_UP_CAPPED);
+    assert.equal(heldRow!.nextAt, "2026-11-30T00:00:00.000Z");
+    assert.equal(mayHaveSent(heldRow!), false, "held without reaching GitHub");
+  } finally {
+    await f.close();
+  }
+});
+
+test("a capped follow-up files on the next UTC day without re-comparing already checked issues", async () => {
+  const f = await setupCapFixture({ max: "1", match: () => false, prs: [1, 2] });
+  const pr1 = { repo: "app", number: 1 }, pr2 = { repo: "app", number: 2 };
+  try {
+    await enqueue(f.db, [{ item: pr1, as: null, key: "followup:app#1:task:1:0", kind: "open-issue", title: "First issue", body: "Follow-up to #1.\n\nFirst." }], AT);
+    assert.equal((await runOutbox(f.db, AT)).sent, 1);
+    const later = "2026-11-29T15:00:00.000Z";
+    await enqueue(f.db, [{ item: pr2, as: null, key: "followup:app#2:task:2:0", kind: "open-issue", title: "Other bug in same file", body: "Follow-up to #2.\n\nDifferent.\n\nLocation: `src/a.ts:90`", file: "src/a.ts", line: 90 }], later);
+    assert.equal((await runOutbox(f.db, later)).capped, 1);
+
+    f.calls.length = 0;
+    f.asked.length = 0;
+    const nextDay = await runOutbox(f.db, "2026-11-30T00:05:00.000Z");
+    assert.equal(nextDay.sent, 1);
+    assert.deepEqual(f.asked, [], "#30 was already compared before the cap held it");
+    assert.ok(!f.calls.some((a) => a[0] === "api"), "no marker lookup on GitHub");
+    assert.ok(f.calls.some((a) => a[0] === "issue" && a[1] === "create"), "new issue filed once the next day opens");
+  } finally {
+    await f.close();
+  }
+});
+
+test("a capped follow-up compares again an open issue whose earlier comparison was inconclusive", async () => {
+  let reading: DupeReading = "unsure";
+  const f = await setupCapFixture({ max: "1", match: () => reading, prs: [1, 2] });
+  const pr1 = { repo: "app", number: 1 }, pr2 = { repo: "app", number: 2 };
+  try {
+    await enqueue(f.db, [{ item: pr1, as: null, key: "followup:app#1:task:1:0", kind: "open-issue", title: "First issue", body: "Follow-up to #1.\n\nFirst." }], AT);
+    assert.equal((await runOutbox(f.db, AT)).sent, 1);
+    const later = "2026-11-29T15:00:00.000Z";
+    await enqueue(f.db, [{ item: pr2, as: null, key: "followup:app#2:task:2:0", kind: "open-issue", title: "Maybe the drain bug", body: "Follow-up to #2.\n\nMaybe.\n\nLocation: `src/a.ts:20`", file: "src/a.ts", line: 20 }], later);
+    assert.equal((await runOutbox(f.db, later)).capped, 1);
+    assert.deepEqual(f.asked, [30]);
+
+    reading = true;
+    f.calls.length = 0;
+    const nextDay = await runOutbox(f.db, "2026-11-30T00:05:00.000Z");
+    assert.equal(nextDay.sent, 1);
+    assert.deepEqual(f.asked, [30, 30], "#30 is asked again: no reader was sure it was a different defect");
+    assert.ok(f.calls.some((a) => a[0] === "issue" && a[1] === "comment" && a[2] === "30"), "the duplicate comments on #30");
+    assert.ok(!f.calls.some((a) => a[0] === "issue" && a[1] === "create"), "no duplicate issue filed");
+  } finally {
+    await f.close();
+  }
+});
+
+test("a capped follow-up compares again an open issue edited since it was read as a different defect", async () => {
+  const f = await setupCapFixture({ max: "1", match: () => false, prs: [1, 2] });
+  const pr1 = { repo: "app", number: 1 }, pr2 = { repo: "app", number: 2 };
+  try {
+    await enqueue(f.db, [{ item: pr1, as: null, key: "followup:app#1:task:1:0", kind: "open-issue", title: "First issue", body: "Follow-up to #1.\n\nFirst." }], AT);
+    assert.equal((await runOutbox(f.db, AT)).sent, 1);
+    const later = "2026-11-29T15:00:00.000Z";
+    await enqueue(f.db, [{ item: pr2, as: null, key: "followup:app#2:task:2:0", kind: "open-issue", title: "Other bug in same file", body: "Follow-up to #2.\n\nDifferent.\n\nLocation: `src/a.ts:90`", file: "src/a.ts", line: 90 }], later);
+    assert.equal((await runOutbox(f.db, later)).capped, 1);
+    assert.deepEqual(f.asked, [30]);
+
+    await f.q.run(f.q.k.updateTable("main.items").set({ body: "Follow-up to #2.\n\nLoops, and the bug at line 90 too.\n\nLocation: `src/a.ts:12`" }).where("repo", "=", "app").where("number", "=", 30));
+    assert.equal((await runOutbox(f.db, "2026-11-30T00:05:00.000Z")).sent, 1);
+    assert.deepEqual(f.asked, [30, 30], "the edited #30 is compared again");
+  } finally {
+    await f.close();
+  }
+});
+
+test("open-issue enforces the daily cap when sent without a batch clock", async () => {
+  const f = await setupCapFixture({ max: "0", match: () => false, prs: [1] });
+  const pr1 = { repo: "app", number: 1 };
+  try {
+    await enqueue(f.db, [{ item: pr1, as: null, key: "followup:app#1:task:1:0", kind: "open-issue", title: "Other bug in same file", body: "Follow-up to #1.\n\nDifferent.\n\nLocation: `src/a.ts:90`", file: "src/a.ts", line: 90 }], AT);
+    const [row] = await effectsOf(f.db, pr1);
+    await assert.rejects(sendEffect(f.db, row!), FollowUpCapError, "direct sendEffect without a batch still enforces the cap");
+    await assert.rejects(sendEffect(f.db, row!, outboxBatch([row!], f.db)), FollowUpCapError, "a batch built without now still enforces the cap");
+    assert.ok(!f.calls.some((a) => a[0] === "issue" && a[1] === "create"), "no new issue created over the cap");
+  } finally {
+    await f.close();
+  }
+});
+
+test("a capped follow-up skips open issues it already compared, and comments if a newly opened one matches", async () => {
+  const f = await setupCapFixture({ max: "1", match: (_t, issue) => issue === 35, prs: [1, 2] });
+  const pr1 = { repo: "app", number: 1 }, pr2 = { repo: "app", number: 2 };
+  try {
+    // A high-severity follow-up due later holds the medium one behind it for 5 minutes on each pass.
+    await enqueue(f.db, [{ item: pr1, as: null, key: "followup:app#1:task:1:0", kind: "open-issue", title: "High blocker", body: "High.", severity: "high" }], "2026-11-29T12:00:00.000Z");
+    await enqueue(f.db, [{ item: pr2, as: null, key: "followup:app#2:task:2:0", kind: "open-issue", title: "Medium bug", body: "Follow-up to #2.\n\nBug.\n\nLocation: `src/a.ts:40`", file: "src/a.ts", line: 40, severity: "medium" }], AT);
+
+    assert.equal((await runOutbox(f.db, AT)).capped, 1);
+    assert.deepEqual(f.asked, [30]);
+    const [afterFirst] = await effectsOf(f.db, pr2);
+    assert.equal(afterFirst!.nextAt, "2026-11-29T10:05:00.000Z");
+
+    // Five minutes later, still held behind the high one: #30 is not asked again.
+    assert.equal((await runOutbox(f.db, "2026-11-29T10:05:00.000Z")).capped, 1);
+    assert.deepEqual(f.asked, [30]);
+
+    // A new open follow-up #35 in the same file matches: only #35 is asked, and it comments immediately while still behind the high one.
+    await f.q.run(f.q.k.insertInto("main.items").values({ repo: "app", number: 35, kind: "issue", state: "OPEN", author: "lee", title: "Matching issue", body: "Follow-up to #9.\n\nSame.\n\nLocation: `src/a.ts:42`", labels: JSON.stringify(["autocraft-followup"]), created_at: "2026-11-29T10:08:00.000Z" }));
+    const third = await runOutbox(f.db, "2026-11-29T10:10:00.000Z");
+    assert.equal(third.sent, 1);
+    assert.deepEqual(f.asked, [30, 35]);
+    assert.ok(f.calls.some((a) => a[0] === "issue" && a[1] === "comment" && a[2] === "35"));
+    assert.ok(!f.calls.some((a) => a[0] === "api"), "still never looked up markers on GitHub");
+    const [doneRow] = await effectsOf(f.db, pr2);
+    assert.equal(doneRow!.state, "done");
+    assert.equal((doneRow!.result as { commented?: boolean; number?: number }).commented, true);
+  } finally {
+    await f.close();
+  }
+});
+
+test("a comment GitHub's limit holds back keeps the issues a capped follow-up already compared", async () => {
+  const limited = { on: false };
+  const f = await setupCapFixture({ max: "1", match: (_t, issue) => issue === 35, prs: [1, 2], limited });
+  const pr1 = { repo: "app", number: 1 }, pr2 = { repo: "app", number: 2 };
+  try {
+    await enqueue(f.db, [{ item: pr1, as: null, key: "followup:app#1:task:1:0", kind: "open-issue", title: "High blocker", body: "High.", severity: "high" }], "2026-11-29T12:00:00.000Z");
+    await enqueue(f.db, [{ item: pr2, as: null, key: "followup:app#2:task:2:0", kind: "open-issue", title: "Medium bug", body: "Follow-up to #2.\n\nBug.\n\nLocation: `src/a.ts:40`", file: "src/a.ts", line: 40, severity: "medium" }], AT);
+    assert.equal((await runOutbox(f.db, AT)).capped, 1);
+    assert.deepEqual(f.asked, [30]);
+
+    await f.q.run(f.q.k.insertInto("main.items").values({ repo: "app", number: 35, kind: "issue", state: "OPEN", author: "lee", title: "Matching issue", body: "Follow-up to #9.\n\nSame.\n\nLocation: `src/a.ts:42`", labels: JSON.stringify(["autocraft-followup"]), created_at: "2026-11-29T10:08:00.000Z" }));
+    limited.on = true;
+    const paced = await runOutbox(f.db, "2026-11-29T10:10:00.000Z");
+    assert.equal(paced.paced, 1);
+    assert.deepEqual(f.asked, [30, 35]);
+    const [held] = await effectsOf(f.db, pr2);
+    assert.equal(held!.state, "pending");
+    assert.deepEqual((held!.result as { compared?: { number: number }[] }).compared?.map((c) => c.number), [30], "the issue already ruled out stays recorded");
+
+    // Once the limit frees, only the issue not yet compared is asked again.
+    limited.on = false;
+    f.asked.length = 0;
+    const later = new Date(Date.parse(held!.nextAt!) + 1000).toISOString();
+    assert.equal((await runOutbox(f.db, later)).sent, 1);
+    assert.deepEqual(f.asked, [35]);
+  } finally {
+    await f.close();
+  }
+});
+
+test("a listed finding whose author's write access is not confirmed is filed as no issue, also when its filing was queued already", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  await writeSetting(db, "core_v2", "1");
+  await addTrackedRepo(db, { name: ITEM.repo, by: "op" });
+  const part = (access?: "write", login = "eve"): ItemRow["parts"][number] => ({
+    n: 1, title: "Guard the width", source: "outside", blocking: false, severity: "medium", state: "listed", outside: { id: "T1", login, url: null, at: AT, text: "Claim", ...(access && { access }) },
+  });
+  await mergedWith(db, [part("write")]);
+  const [queued] = await followUpEffects(db, ITEM, AT);
+  assert.equal(queued?.kind, "open-issue", "a writer's follow-up is filed");
+  const row = (await loadItemRow(db, ITEM))!;
+  assert.ok(await writeItemRow(db, { ...row, parts: [part()] }, row.version));
+  assert.deepEqual(await followUpEffects(db, ITEM, AT), []);
+  const again = (await loadItemRow(db, ITEM))!;
+  assert.ok(await writeItemRow(db, { ...again, parts: [part(undefined, "coderabbitai")] }, again.version));
+  assert.equal((await followUpEffects(db, ITEM, AT)).length, 1, "the stored app's follow-up, in the fix-up's words, is still filed");
+  const last = (await loadItemRow(db, ITEM))!;
+  assert.ok(await writeItemRow(db, { ...last, parts: [part()] }, last.version));
+  await enqueue(db, [queued!], AT);
+  const sent: string[][] = [];
+  installEffectWriters(coreWriters({ exec: async (_cmd, args) => { sent.push(args); return { code: 1, stdout: "", stderr: "nothing may be sent" }; } }));
+  await runOutbox(db, AT, { send: sendEffect });
+  const [done] = await effectsOf(db, ITEM);
+  assert.equal(done!.state, "done", String(done!.error));
+  assert.match(String((done!.result as { skipped?: string }).skipped), /write access is not confirmed/);
+  assert.deepEqual(sent, []);
   await tdb.close();
 });

@@ -14,7 +14,7 @@ const waits: Wait[] = [
   { kind: "item", ref: "r#2", since, detail: { item: { repo: "r", number: 2 }, why: "blocker" } },
   { kind: "access", ref: "login:bo", since, detail: { login: "bo", write: "merge" } },
   { kind: "paused", ref: "limit:merge", since, until: "2026-11-24T00:00:00.000Z", detail: { by: "limit" } },
-  { kind: "paused", ref: "surge", since, detail: { by: "surge" } },
+  { kind: "paused", ref: "switch:r", since, detail: { by: "switch" } },
   { kind: "backoff", ref: "task:1", since, until: "2026-11-23T14:05:00.000Z", detail: { taskId: 1, infraFailures: 1 } },
   { kind: "infra", ref: "github", since, detail: { layer: "github" } },
   { kind: "infra", ref: "cluster", since, detail: { layer: "cluster", error: "4 infra failures at this head", ends: "check", until: "2026-11-23T14:17:00.000Z" } },
@@ -101,11 +101,13 @@ test("the public form of a runner, pod or infra wait, a held call or running wor
   }
   assert.ok(waiting.slice(0, runnerWaits.length).some((s) => s.line.includes("mira")));
   assert.match(working[0]!.line, /mira/);
-  // A task no Task Runner has claimed has not started: it reads as waiting, not as the work; an update has no runner and reads as its work.
+  // A task no Task Runner has claimed, or whose call is held, has not started: it reads as queued (the item is Working, so not as
+  // waiting), not as the work; an update has no runner and reads as its work.
   const unclaimed = (kind: string) => publicLine(stateSaid(row({ state: "working" }), { ...none, task: { kind, scope: null } as unknown as Task, runner: null }));
-  assert.equal(unclaimed("review"), "Waiting to start.");
-  assert.notEqual(unclaimed("update"), "Waiting to start.");
-  assert.notEqual(publicLine(working[0]!), "Waiting to start.");
+  assert.equal(unclaimed("review"), "Queued to start.");
+  assert.equal(publicLine(working[1]!), unclaimed("review"));
+  assert.notEqual(unclaimed("update"), "Queued to start.");
+  assert.notEqual(publicLine(working[0]!), "Queued to start.");
 });
 
 test("an infra wait names its layer and ends when that layer answers again; AutoCraft's own fault ends at a deploy", () => {

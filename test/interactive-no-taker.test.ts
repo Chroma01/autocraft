@@ -10,6 +10,7 @@ import { parseStatus, storeStatus } from "../src/remote/helpers.ts";
 import { saveUserSettings } from "../src/data/runners/index.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { grantWrite } from "./helpers/writers.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 
@@ -39,6 +40,7 @@ test("warns when no ready runner has an interactive slot, ok when one does or Di
     await storeStatus(db, token, "olga", status("ready"), now - 3600_000);
     assert.equal((await check()).state, "warn");
     await db.run(db.k.insertInto("access").values({ login: "max", role: "maintainer" }));
+    await grantWrite(db, "max");
     const max = (await createToken(db, "max", "helper", { kind: "runner" })).row.id;
     await saveUserSettings(db, "max", { interactiveSlots: 2 }, "max");
     await storeStatus(db, max, "max", status("ready"), now);

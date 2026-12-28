@@ -2,7 +2,7 @@
 // Pod Security `restricted` with nothing added, no credentials and no network (craft.build/network=none). The source
 // arrives over exec stdin; the helper `ws` (deploy/container/ws) is copied from the AutoCraft image by an init container.
 // The labels are not the build tasks': the build launcher's orphan sweep deletes every autocraft-build pod it does not own.
-import { mirrorParts, POD_UID, preferWorkers, quantity, type KubeSettings } from "./pods.ts";
+import { avoiding, mirrorParts, POD_UID, preferWorkers, quantity, type KubeSettings } from "./pods.ts";
 import type { Res } from "./capacity.ts";
 import { toolchainIdParts, warmCopyParts, warmNodeVolume, warmVerifyVolume, WARM_COPY_CONTAINER, type WarmUse } from "./warm-mount.ts";
 import { TOOLCHAIN_ID_CONTAINER } from "../warm/toolchain.ts";
@@ -11,10 +11,23 @@ import { ciStepEnv, LAYOUT_SH, workspaceEnvHash, type WorkspacePrepared } from "
 import { isNodeToolchain, nodeFetchScript, nodeWorkspaceEnv, WORKSPACE_PNPM_DIRS } from "../worker/node.ts";
 
 export const WORKSPACE_APP = "autocraft-workspace";
-/** The PriorityClass of workspace pods: above every build pod's, never preempting, so a session's pod waits for room. */
+/**
+ * The PriorityClass of workspace pods under `workspacePriority` `craft`: above every build pod's, never preempting, so a
+ * session's pod waits for room.
+ */
 export const WORKSPACE_CLASS = "craft-workspace-v2";
-/** The PriorityClass of the short-lived pods a session starts for one command (build, moved build and fetch pods): just below workspaces. */
+/**
+ * The PriorityClass of the short-lived pods a session starts for one command (build, moved build and fetch pods) under
+ * `workspacePriority` `craft`: just below workspaces.
+ */
 export const SESSION_BUILD_CLASS = "craft-session-build";
+
+/** A workspace pod's priority class part: WORKSPACE_CLASS, or none under `cluster-default` (the cluster's default priority). */
+export const workspacePriorityClass = (s: KubeSettings): { priorityClassName?: string } =>
+  (s.workspacePriority === "cluster-default" ? {} : { priorityClassName: WORKSPACE_CLASS });
+/** A session's fetch, build or moved build pod's priority class part: SESSION_BUILD_CLASS, or none under `cluster-default`. */
+export const sessionBuildPriorityClass = (s: KubeSettings): { priorityClassName?: string } =>
+  (s.workspacePriority === "cluster-default" ? {} : { priorityClassName: SESSION_BUILD_CLASS });
 export const WS_CONTAINER = "workspace";
 const COPY_CONTAINER = "ws-helper";
 const LAYOUT_CONTAINER = "ws-layout";
@@ -90,7 +103,8 @@ export function workspacePvcSpec(s: KubeSettings, envId: string, id: number, nam
 export type WorkspaceCiLayout = { checkout: string; prepared: WorkspacePrepared; copy: WarmUse | null };
 
 /** `toolchain`: the one the workspace was made with (workspaces.toolchain); a Node one adds the pnpm settings (nodeWorkspaceEnv). */
-export type WorkspacePodCtx = { s: KubeSettings; envId: string; id: number; appImage: string; toolchainImage: string; toolchain: string; limits: WorkspaceLimits; pod?: string; pvc?: string; ci?: WorkspaceCiLayout };
+/** `avoid`: nodes the pod must not go on (those whose kubelet the API server cannot reach, src/build/lost-nodes.ts). */
+export type WorkspacePodCtx = { s: KubeSettings; envId: string; id: number; appImage: string; toolchainImage: string; toolchain: string; limits: WorkspaceLimits; pod?: string; pvc?: string; ci?: WorkspaceCiLayout; avoid?: readonly string[] };
 
 /** Layout 2's mounts of the workspace volume at the CI paths, beside /work. */
 const ciMounts = (ci: WorkspaceCiLayout | undefined): object[] => (ci ? [
@@ -173,20 +187,20 @@ export function workspacePodSpec(c: WorkspacePodCtx) {
     spec: {
       restartPolicy: "Never", automountServiceAccountToken: false, enableServiceLinks: false,
       activeDeadlineSeconds: Math.max(300, Math.round(c.limits.deadlineSec)), terminationGracePeriodSeconds: 10,
-      priorityClassName: WORKSPACE_CLASS,
+      ...workspacePriorityClass(s),
       nodeSelector: { "kubernetes.io/arch": s.arch === "aarch64" ? "arm64" : "amd64" },
       ...(s.runtimeClassName ? { runtimeClassName: s.runtimeClassName } : {}),
       securityContext: podSecurity,
       // A parked workspace's next pod lands on its volume's node by itself: local-path pins the volume there. A pod that
       // copies a warm version mounts that node's warm claim, which pins it to that node.
-      affinity: preferWorkers({
+      affinity: preferWorkers(avoiding({
         podAntiAffinity: {
           preferredDuringSchedulingIgnoredDuringExecution: [{
             weight: 50,
             podAffinityTerm: { labelSelector: { matchLabels: { "app.kubernetes.io/name": WORKSPACE_APP } }, topologyKey: "kubernetes.io/hostname" },
           }],
         },
-      }),
+      }, c.avoid)),
       volumes: [
         { name: "work", persistentVolumeClaim: { claimName: c.pvc ?? workspaceName(c.id) } },
         { name: "ws-bin", emptyDir: { sizeLimit: "16Mi" } },
@@ -318,7 +332,7 @@ export function workspaceFetchPodSpec(c: FetchPodCtx) {
     spec: {
       restartPolicy: "Never", automountServiceAccountToken: false, enableServiceLinks: false,
       activeDeadlineSeconds: FETCH_DEADLINE_SEC, terminationGracePeriodSeconds: 5,
-      priorityClassName: SESSION_BUILD_CLASS,
+      ...sessionBuildPriorityClass(s),
       nodeSelector: { "kubernetes.io/arch": s.arch === "aarch64" ? "arm64" : "amd64" },
       affinity: preferWorkers(),
       ...(s.runtimeClassName ? { runtimeClassName: s.runtimeClassName } : {}),
@@ -405,7 +419,7 @@ export type BuildPodCtx = {
 
 /**
  * A short-lived pod on the workspace's volume that runs one heavy shell command of its session (src/build/workspace-build.ts):
- * the workspace pod's mounts, working directory, env, uid and network class (none), SESSION_BUILD_CLASS (an agent workspace's build
+ * the workspace pod's mounts, working directory, env, uid and network class (none), the session pods' priority (sessionBuildPriorityClass; an agent workspace's build
  * pod also carries its login's AGENT_BUILD_LABEL), no credentials and no service account token, with a CPU and memory request of its own (the repository's build size), so the workspace keeps its idle
  * size. The volume is local-path, so the scheduler puts it on the workspace's node, beside its pod. The command's call
  * files are on the volume, where the workspace pod's helper reads its status and output as for a command of its own.
@@ -428,7 +442,7 @@ export function workspaceBuildPodSpec(c: BuildPodCtx) {
     spec: {
       restartPolicy: "Never", automountServiceAccountToken: false, enableServiceLinks: false,
       activeDeadlineSeconds: c.limitSec + BUILD_DEADLINE_ROOM_SEC, terminationGracePeriodSeconds: 10,
-      priorityClassName: SESSION_BUILD_CLASS,
+      ...sessionBuildPriorityClass(s),
       nodeSelector: { "kubernetes.io/arch": s.arch === "aarch64" ? "arm64" : "amd64" },
       affinity: preferWorkers(),
       ...(s.runtimeClassName ? { runtimeClassName: s.runtimeClassName } : {}),
@@ -513,7 +527,7 @@ export function movedBuildPodSpec(c: MovedBuildPodCtx) {
     spec: {
       restartPolicy: "Never", automountServiceAccountToken: false, enableServiceLinks: false,
       activeDeadlineSeconds: c.limitSec + BUILD_DEADLINE_ROOM_SEC + MOVED_DEADLINE_ROOM_SEC, terminationGracePeriodSeconds: 10,
-      priorityClassName: SESSION_BUILD_CLASS,
+      ...sessionBuildPriorityClass(s),
       nodeSelector: { "kubernetes.io/arch": s.arch === "aarch64" ? "arm64" : "amd64" },
       affinity: { nodeAffinity: { requiredDuringSchedulingIgnoredDuringExecution: { nodeSelectorTerms: [{ matchExpressions: [{ key: "kubernetes.io/hostname", operator: "In", values: [use.node] }] }] } } },
       ...(s.runtimeClassName ? { runtimeClassName: s.runtimeClassName } : {}),

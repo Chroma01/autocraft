@@ -12,20 +12,22 @@ import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { watchRepoOwners } from "../src/repos.ts";
 import { rowid } from "../src/db/kx.ts";
+import { grantWrite } from "./helpers/writers.ts";
 
 process.env.AUTOCRAFT_EXTRA_STEPS = fileURLToPath(new URL("./runner-steps.ts", import.meta.url));
 
 const { connect } = await import("../src/db.ts");
 const { enqueue, getJob, jobDetail, requestCancel } = await import("../src/runner/jobs.ts");
 const { computeChecks } = await import("../src/health-checks.ts");
-const { DEFAULT_MAX_JOBS, Runner } = await import("../src/runner/runner.ts");
+const { DEFAULT_MAX_JOBS, HEARTBEAT_MARK, Runner, deadlineError } = await import("../src/runner/runner.ts");
 const { STEPS } = await import("../src/runner/steps.ts");
 const { FAKE_TOKEN } = await import("./runner-steps.ts");
 const { inputHash } = await import("../src/runner/classify.ts");
-const { RUNNER_STOPPED, endJob } = await import("../src/runner/jobs.ts");
+const { RUNNER_CRASH_LIMIT, RUNNER_STOPPED, endJob } = await import("../src/runner/jobs.ts");
 const { noteStopping, reclaimExpired, resumeJob } = await import("../src/runner/lifecycle.ts");
-const { beatJobWorker, claimJob } = await import("../src/data/jobs/index.ts");
+const { beatJobWorker, claimJob, removeJobWorker } = await import("../src/data/jobs/index.ts");
 const { saveSettings } = await import("../src/data/control/settings.ts");
+const { queueCommands } = await import("../src/data/github/index.ts");
 const { createToken } = await import("../src/dash/mcp/tokens.ts");
 const { claimCall, submitCall } = await import("../src/remote/calls.ts");
 const { PROTOCOL_VERSION } = await import("../src/remote/protocol.ts");
@@ -115,8 +117,9 @@ describe("runner", () => {
 
   test("a job stopped by a runner stop resumes under the same id and reads the reply its Task Runner sent meanwhile", async () => {
     await db.run(db.k.insertInto("access").values({ login: "bob", role: "maintainer" }));
+    await grantWrite(db, "bob");
     const bob = { tokenId: (await createToken(db, "bob", "helper", { kind: "runner" })).row.id, login: "bob", role: "maintainer" as const };
-    const opts = { db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 2000, log: () => {} };
+    const opts = { db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 60_000, log: () => {} };
     const first = new Runner(opts);
     const job = await enqueue(db, "test-remote", {}, "boss");
     const callOf = async () => await db.all(db.k.selectFrom("remote_calls").select(["id", "state", "run_id"]).where("job_id", "=", job.id));
@@ -158,7 +161,7 @@ describe("runner", () => {
     assert.equal((await getJob(db, left)).state, "queued");
     await db.run(db.k.updateTable("jobs").set({ state: "running" }).where("id", "=", left));
     await second.recover();
-    assert.equal((await getJob(db, left)).error, RUNNER_STOPPED);
+    assert.equal((await getJob(db, left)).error, RUNNER_CRASH_LIMIT, "past its crash limit the job fails with an error the planner counts");
     // A command-line run is not resumed: its process belongs to the command, which may still be running it.
     const cli = Number((await db.get(db.k.insertInto("jobs").values({ step: "test-echo", params: "{}", requested_by: "cli", requested_at: new Date().toISOString(), state: "running", started_at: new Date().toISOString() }).returning("id")))!.id);
     await second.recover();
@@ -183,7 +186,7 @@ describe("runner", () => {
     assert.equal((await getJob(db, id)).state, "queued", "a handover is no crash");
     await db.run(db.k.updateTable("jobs").set({ state: "running" }).where("id", "=", id));
     await new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 2000, log: () => {} }).recover();
-    assert.equal((await getJob(db, id)).error, RUNNER_STOPPED, "with no stop begun, a runner that is gone crashed");
+    assert.equal((await getJob(db, id)).error, RUNNER_CRASH_LIMIT, "with no stop begun, a runner that is gone crashed");
   });
 
   test("a runner start leaves a job another live process holds, with its work leases, and the runner takes it back once its lease runs out", async () => {
@@ -233,17 +236,29 @@ describe("runner", () => {
     assert.equal((await db.get(db.k.selectFrom("jobs").select("resumes").where("id", "=", waiting)))!.resumes, 13);
     assert.equal((await endJob(db, running, 143, null, null, true))?.state, "failed");
     assert.equal((await getJob(db, running)).error, RUNNER_STOPPED);
+    // A job told to stop at its deadline does not resume: its end keeps the deadline's error and withdraws its calls, also one an open task run waits on.
+    const late = await mk("leased");
+    const callId = (await db.get(db.k.selectFrom("remote_calls").select("id").where("job_id", "=", late)))!.id;
+    await db.run(db.k.insertInto("task_runs").values({ task_id: 1, try: 1, claimed_at: new Date().toISOString(), call_id: String(callId) }));
+    const deadline = deadlineError(30);
+    await db.run(db.k.updateTable("jobs").set({ resumes: 0, error: deadline }).where("id", "=", late));
+    assert.equal((await endJob(db, late, 143, null, null, true))?.state, "failed");
+    assert.equal((await getJob(db, late)).error, deadline);
+    assert.notEqual((await db.get(db.k.selectFrom("remote_calls").select("state").where("id", "=", callId)))!.state, "leased");
+    await db.run(db.k.deleteFrom("task_runs").where("call_id", "=", String(callId)));
   });
 
   test("a runner stop while a step writes lets the write finish, and the write it refuses is no failed item: the job resumes", async () => {
-    const stopper = new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 5000, log: () => {} });
+    const stopper = new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 60_000, log: () => {} });
     const job = await enqueue(db, "test-writes", { n: 5 }, "boss");
     const states = async () => (await db.all(db.k.selectFrom("audit").select("details").orderBy(rowid("audit")))).map((r) => JSON.parse(r.details || "{}") as { jobId?: number; state?: string }).filter((d) => d.jobId === job.id).map((d) => d.state!);
-    for (let i = 0, end = Date.now() + WAIT_MS; Date.now() < end && !(await states()).includes("started"); i++) {
+    // One read decides: the write may end before a second one.
+    let writing = false;
+    for (const end = Date.now() + WAIT_MS; Date.now() < end && !writing; writing = (await states()).includes("started")) {
       await stopper.tick();
       await new Promise((r) => setTimeout(r, 20));
     }
-    assert.ok((await states()).includes("started"), "a comment is being written");
+    assert.ok(writing, "a comment is being written");
     await stopper.stop();
     const j = await jobDetail(db, job.id);
     assert.equal(j.state, "queued", j.log ?? "");
@@ -254,7 +269,7 @@ describe("runner", () => {
   });
 
   test("a job stopped by its runner keeps the items and counts it held in memory", async () => {
-    const stopper = new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 5000, log: () => {} });
+    const stopper = new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 60_000, log: () => {} });
     const job = await enqueue(db, "test-notes", {}, "boss");
     const noted = async () => { try { return readFileSync(join(dir, "logs", `job-${job.id}.log`), "utf8").includes("handled before the stop"); } catch { return false; } };
     for (let i = 0, end = Date.now() + WAIT_MS; Date.now() < end && !await noted(); i++) {
@@ -311,22 +326,34 @@ describe("runner", () => {
     let detect: () => Promise<{ proposals: []; logs: [] }> = async () => ({ proposals: [], logs: [] });
     const r = new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 2000, log: (l) => lines.push(l), detect: () => detect() });
     const check = async () => (await computeChecks(db, Date.now() + 90_000)).find((c) => c.id === "runner")!;
-    const webhooksDue = () => { (r as unknown as { webhookAt: number }).webhookAt = 0; };
+    // The command loop runs every 2 seconds, so the passes between its runs do not run it; with a command waiting, its GitHub
+    // client fails to start.
+    const commandsDue = () => { (r as unknown as { commandAt: number }).commandAt = 0; };
     const planAgain = () => db.run(db.k.deleteFrom("lane_state").where("kind", "=", "mark").where("step", "=", "planned_at"));
-    const pass = async () => { await r.tick(); await new Promise((ok) => setTimeout(ok, 20)); };
+    // A pass also waits for the command loop and the planner it started, which run off the tick: on a slower database they take
+    // longer than a fixed pause, and a drain still running would record its failure after the check that expects it gone.
+    const offTick = r as unknown as { commanding: Promise<void> | null; planning: Promise<void> | null };
+    const pass = async () => {
+      await r.tick();
+      await offTick.commanding;
+      await offTick.planning;
+      await new Promise((ok) => setTimeout(ok, 20));
+    };
     await pass();
-    const broken = t.mock.method(r as unknown as { webhookWork: () => Promise<unknown> }, "webhookWork", async () => { throw new Error("no webhook reads"); });
-    webhooksDue();
+    await queueCommands(db, [{ comment_id: 9_001, repo: "app", number: 1, pr: 1, login: "maint", github_id: 5, created_at: new Date().toISOString(), requested_at: new Date().toISOString(), parsed: "{}" }]);
+    const broken = t.mock.method(r as unknown as { newClient: () => Promise<unknown> }, "newClient", async () => { throw new Error("no command reads"); });
+    commandsDue();
     for (let i = 0; i < 3; i++) await pass();
     const { since } = await check();
     assert.ok(since);
-    webhooksDue();
+    commandsDue();
     for (let i = 0; i < 3; i++) await pass();
     const bad = await check();
     assert.deepEqual([bad.state, bad.since], ["warn", since]);
-    assert.match(bad.text, /no webhook reads/);
+    assert.match(bad.text, /no command reads/);
     broken.mock.restore();
-    webhooksDue();
+    await db.run(db.k.deleteFrom("github_commands").where("comment_id", "=", 9_001));
+    commandsDue();
     await pass();
     await pass();
     assert.equal((await check()).state, "ok");
@@ -368,7 +395,8 @@ describe("runner", () => {
     const run = db.run.bind(db);
     let refused = 0;
     t.mock.method(db, "run", async (q: Parameters<typeof db.run>[0]) => {
-      if (!refused && q.compile().sql.includes("lane_state")) { refused++; throw new Error("lock timeout"); }
+      const c = q.compile();
+      if (!refused && c.sql.includes("lane_state") && c.parameters.includes(HEARTBEAT_MARK)) { refused++; throw new Error("lock timeout"); }
       return await run(q);
     });
     try { await r.tick(); } finally { t.mock.restoreAll(); }
@@ -396,10 +424,15 @@ describe("runner", () => {
       await beat(2, now());
       await w.tick();
       assert.deepEqual(await dispatched(), [], "a worker over its limits claims nothing, so its free room takes nothing");
+      // A draining worker (a rolling update) with a running job: neither that job nor its free room takes the healthy worker's room.
+      await beatJobWorker(wDb, { id: "pod-d:1", version: "v", saved_version: 1, started_at: now(), beat_at: now(), active: 1, room: 3, rss_mb: 100, lag_ms: 0, draining: true, over_since: null });
+      const drained = Number((await wDb.get(wDb.k.insertInto("jobs").values({ step: "test-notes", params: "{}", requested_by: "boss", requested_at: now(), state: "running", started_at: now(), held_by: "pod-d:1", held_until: new Date(Date.now() + 60_000).toISOString(), hold_epoch: 1 }).returning("id")))!.id);
       await beat(2);
       await w.tick();
       const first = await dispatched();
-      assert.equal(first.length, 2, "dispatched up to the workers' room");
+      assert.equal(first.length, 2, "dispatched up to the healthy worker's room, beside a draining worker's running job");
+      await wDb.run(wDb.k.updateTable("jobs").set({ state: "cancelled" }).where("id", "=", drained));
+      await removeJobWorker(wDb, "pod-d:1");
       assert.ok(first.every((r) => r.dispatch_rank !== null), "each with its place in the order");
       assert.equal(w.running.size, 0, "the runner runs nothing");
       assert.ok((await rows()).every((r) => r.state === "queued" && r.held_by === null), "and claims nothing");
@@ -467,7 +500,7 @@ describe("runner", () => {
     setCallContext({ jobId: id, step: "test-echo", stage: 2, cancelled: async () => false });
     try {
       let posts = 0;
-      const exec = async () => { posts++; return { code: 0, stdout: `https://github.com/storytold/app/issues/3#issuecomment-${posts}\n`, stderr: "" }; };
+      const exec = async () => { posts++; return { code: 0, stdout: `https://github.com/home-org/app/issues/3#issuecomment-${posts}\n`, stderr: "" }; };
       const g = { scope: "item", action: { kind: "act" }, repo: "app", number: 3, as: "app" } as unknown as GuardedItem;
       const comment = (text: string) => ghComment({ db, login: "act" }, g, exec, "act-comment", { repo: "app", number: 3, pr: false }, { by: "fixed" } as never, text);
       await comment("hello");
@@ -491,7 +524,7 @@ describe("runner", () => {
       const retry = (seen: string | null) => ghComment({ db, login: "act" }, g, on(seen), "act-comment", { repo: "app", number: 3, pr: false }, { by: "fixed" } as never, "hello");
       for (const state of ["started", "failed"] as const) {
         await outcome(state);
-        const r = await retry(`${JSON.stringify({ url: "https://github.com/storytold/app/issues/3#issuecomment-77", body: was.text, at: new Date().toISOString() })}\n`);
+        const r = await retry(`${JSON.stringify({ url: "https://github.com/home-org/app/issues/3#issuecomment-77", body: was.text, at: new Date().toISOString() })}\n`);
         assert.match(r.stdout, /issuecomment-77/);
         assert.equal(posts, 2, "a comment GitHub already shows is not posted again");
       }
@@ -506,7 +539,7 @@ describe("runner", () => {
       const act = (text: string, e: Parameters<typeof ghComment>[2], o: { action?: number } = {}) => ghComment({ db, login: "act" }, g, e, "act-comment", { repo: "app", number: 3, pr: false }, { by: "fixed" } as never, text, o);
       assert.notEqual((await act("later", async () => ({ code: 1, stdout: "", stderr: "timeout" }))).code, 0);
       const lost = JSON.parse((await db.get(db.k.selectFrom("audit").select("details").where("action", "=", "act-comment").where("details", "like", "%later%")))!.details!) as { text: string };
-      const shown = `${JSON.stringify({ url: "https://github.com/storytold/app/issues/3#issuecomment-88", body: lost.text, at: new Date().toISOString() })}\n`;
+      const shown = `${JSON.stringify({ url: "https://github.com/home-org/app/issues/3#issuecomment-88", body: lost.text, at: new Date().toISOString() })}\n`;
       assert.match((await act("later", on(shown))).stdout, /issuecomment-88/);
       assert.equal(posts, 3);
       await act("later", on(null));
@@ -519,7 +552,7 @@ describe("runner", () => {
       let send = (): void => {};
       let sending = (): void => {};
       const sent = new Promise<void>((r) => { sending = r; });
-      const slow = async () => { const answer = new Promise<void>((r) => { send = r; }); sending(); await answer; return { code: 0, stdout: "https://github.com/storytold/app/issues/3#issuecomment-9\n", stderr: "" }; };
+      const slow = async () => { const answer = new Promise<void>((r) => { send = r; }); sending(); await answer; return { code: 0, stdout: "https://github.com/home-org/app/issues/3#issuecomment-9\n", stderr: "" }; };
       const inFlight = ghComment({ db, login: "act" }, g, slow, "act-comment", { repo: "app", number: 3, pr: false }, { by: "fixed" } as never, "in flight");
       // The stop comes once the write is on its way to GitHub: a write still being recorded when the stop comes is not made, and never settles.
       await sent;

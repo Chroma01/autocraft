@@ -1,23 +1,23 @@
 // The item core's schedule (core v2): the runner queues the core's jobs from its tick, while the core_v2 setting is on and
 // whatever the pipeline switch says (the switches gate only automatic work, which the facts read). One `item` job when a
-// wait comes due by time, new code is to release faults or a layer's health check is due; one `effects` job when writes
-// are due, or a merge queue or batch is waiting or a PR's CI read is due (at most once a minute for those alone: CI and
-// mergeable state move outside AutoCraft); a `sweep` job every SWEEP_EVERY_MS, and at once when new code runs; an `estimates` job every ESTIMATES_EVERY_MS
-// (src/sched/estimates.ts); and one `task` job per task a Task Runner may take now or whose run is open.
+// wait comes due by time, new code is to release faults or a layer's health check is due; one `merge` job per repo whose merge lane
+// is due (a merge wake, or the poll of a merge queue or car: CI and mergeable state move outside AutoCraft); one `ci-read` job when
+// a PR's CI read is due, at most once a minute; one `effects` job when other writes are due; one `status`
+// job once a merge, CI read or effects job that acted, failed, was cancelled or was resumed has ended since the last one, or a row changed
+// since (at most once a minute for those alone), or the last one failed (after a minute); a `sweep` job every SWEEP_EVERY_MS, and at once
+// when new code runs; an `estimates` job every ESTIMATES_EVERY_MS (src/sched/estimates.ts); and one `task` job per task a
+// Task Runner may take now, with the login the routing bound it to, or whose run is open.
 import type { Db } from "../db/index.ts";
 import { enqueueJobs, loadLastJobPerStep, loadLiveJobs, loadSweepVersion, saveSweepVersion, type NewJob } from "../data/jobs/index.ts";
 import { SWEEP_EVERY_MS } from "../item/sweep.ts";
-import { CI_READ_MS } from "../item/ci-poll.ts";
+import { CI_READ_MS, ciReadWork } from "../item/ci-poll.ts";
 import { ESTIMATES_EVERY_MS } from "../sched/estimates.ts";
-import { coreOn, effectsWork, itemWork, taskWork } from "./core-steps.ts";
+import { CORE_USER, coreOn, effectsWork, itemWork, scheduleMerges, statusDue, taskWork } from "./core-steps.ts";
+export { CORE_USER, QUEUE_POLL_MS } from "./core-steps.ts";
 import { codeVersion } from "./core-health.ts";
 import { APPROVED_LANE } from "./steps.ts";
 
-/** Who the core's jobs are requested by: not the autopilot, so they run while the pipeline switch is off. */
-export const CORE_USER = "core";
-/** Least time between two effects jobs that only poll the merge queues. */
-export const QUEUE_POLL_MS = 60_000;
-/** Least time between two effects jobs that only read CI (src/item/ci-poll.ts). */
+/** Least time between two CI read jobs (src/item/ci-poll.ts). */
 export { CI_READ_MS };
 
 /** Queues the core's due jobs; returns how many were queued. `version` is the running code's (codeVersion when absent). */
@@ -26,7 +26,7 @@ export async function scheduleCore(db: Db, nowMs: number = Date.now(), version?:
   const now = new Date(nowMs).toISOString();
   const live = await loadLiveJobs(db);
   const has = (step: string) => live.some((j) => j.step === step);
-  const last = await loadLastJobPerStep(db, ["effects", "sweep", "estimates"]);
+  const last = await loadLastJobPerStep(db, ["ci-read", "effects", "status", "sweep", "estimates"]);
   const ago = (step: string) => {
     const at = last.get(step)?.requested_at;
     return at ? nowMs - Date.parse(at) : Infinity;
@@ -35,10 +35,10 @@ export async function scheduleCore(db: Db, nowMs: number = Date.now(), version?:
   const job = (step: string, params: Record<string, unknown> = {}, repo: string | null = null) => jobs.push({ step, params, repo, by: CORE_USER });
 
   if (!has("item") && (await itemWork(db, now))) job("item");
-  if (!has("effects")) {
-    const since = ago("effects");
-    if (await effectsWork(db, now, { queues: since >= QUEUE_POLL_MS, ci: since >= CI_READ_MS })) job("effects");
-  }
+  const merges = await scheduleMerges(db, now);
+  if (!has("ci-read") && ago("ci-read") >= CI_READ_MS && (await ciReadWork(db, now))) job("ci-read");
+  if (!has("effects") && (await effectsWork(db, now))) job("effects");
+  if (!has("status") && await statusDue(db, nowMs, last.get("status"))) job("status");
   // New code re-runs every swept item at once: a reducer change can change the wait of an item no event will touch. Once per
   // version, whatever that sweep's outcome, so a failing sweep is not queued again on every tick.
   let newVersion: string | null = null;
@@ -49,14 +49,14 @@ export async function scheduleCore(db: Db, nowMs: number = Date.now(), version?:
   }
   if (!has("estimates") && ago("estimates") >= ESTIMATES_EVERY_MS) job("estimates");
   const taken = new Set(live.filter((j) => j.step === "task").map((j) => taskOfParams(j.params)));
-  for (const t of await taskWork(db, now)) {
+  for (const { task: t, login } of await taskWork(db, now)) {
     if (taken.has(t.id)) continue;
-    job("task", { repo: t.item.repo, number: t.item.number, task: t.id, lane: APPROVED_LANE }, t.item.repo);
+    job("task", { repo: t.item.repo, number: t.item.number, task: t.id, lane: APPROVED_LANE, ...(login !== null && { login }) }, t.item.repo);
   }
-  if (!jobs.length) return 0;
+  if (!jobs.length) return merges;
   const queued = (await enqueueJobs(db, jobs)).queued.size;
   if (newVersion !== null) await saveSweepVersion(db, newVersion);
-  return queued;
+  return merges + queued;
 }
 
 function taskOfParams(params: string): number | null {

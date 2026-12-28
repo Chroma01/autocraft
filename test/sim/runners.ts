@@ -8,16 +8,15 @@ import { taskChoiceOf } from "../../src/remote/my-tasks.ts";
 
 const CORE_TASK_CHOICES = ["review", "fixup", "fix", "postmerge"];
 import type { EarlierCall, SessionDeps, TurnReply, TurnRequest } from "../../src/task/session.ts";
-import { TURN_QUEUE_WAIT_MS } from "../../src/task/session.ts";
 import type { InfraLayer, SessionReport, TaskKind } from "../../src/task/contract.ts";
 import type { FakeRunners, SessionWork, SimEnd } from "./contract.ts";
 import type { SimPods } from "./pods.ts";
 import { SESSION_LIMIT_DEFAULTS } from "../../src/task/contract.ts";
 import { LOGIN_CUT_MIN_MS, LOGIN_ROOM_SLACK_MS } from "../../src/remote/view.ts";
-import { GIVE_BACK_AFTER_MS } from "../../src/runner/core-route.ts";
+import { GIVE_BACK_AFTER_MS, TURN_QUEUE_WAIT_MS } from "../../src/runner/core-route.ts";
 import { markLoginRenewal } from "../../src/data/runners/index.ts";
 import { claudeLoginRoom, claudeLoginToken } from "../../worker/autocraft.mjs";
-import { pairKey, send, type SimState } from "./world.ts";
+import { callerProcess, pairKey, send, type SimState } from "./world.ts";
 
 /** A Claude login that expires (`lifetimeMs` after each refresh), as the Task Runner's harness login; `gen` counts its schedules. */
 export type LoginSim = { expiresAt: number; lifetimeMs: number; gen: number };
@@ -210,7 +209,8 @@ export function fakeRunners(state: SimState, pods: SimPods): SimRunners {
     },
 
     async turn(o) {
-      const process = state.process;
+      const process = callerProcess(state);
+      if (process !== state.process) return await never();
       if (o.adopt !== undefined) {
         const c = calls.get(o.adopt);
         if (!c) throw new InfraError("call", `sim: no call ${o.adopt}`);
