@@ -121,8 +121,7 @@ export function checkLabel(name: string): string {
  * Main's failures at its red head `sha`, read once and kept; `why` while a log cannot be read, `permanent` when GitHub no longer
  * serves one. `lateUnread`: the kept ones lack a check that failed after they were read, whose log cannot be read yet.
  */
-async function mainFailures(db: Db, gh: Gh, repo: string, sha: string, optional: string[], at: string): Promise<{ keys: HeadFailures; lateUnread?: true } | { why: string; permanent: boolean }> {
-  const view = await MainView.load(db, repo);
+async function mainFailures(db: Db, gh: Gh, repo: string, sha: string, optional: string[], at: string, view: MainView): Promise<{ keys: HeadFailures; lateUnread?: true } | { why: string; permanent: boolean }> {
   const stored = view.failures(sha);
   // A head turns red at its first failed gate check, while the rest still run: a check that failed after the read is read again.
   const isOptional = optionalMatcher(optional);
@@ -226,10 +225,12 @@ export const UNREAD_BOUND_MS = 24 * 3600_000;
  * Core v2 (design 4.3): reads the failing tests and locations of the default-branch head `sha` once and stores them (keyed by test id
  * or location, whatever check reported them). The emitter calls it when a head settles red; a log that cannot be read is stored
  * unread and read again when this runs again. `unread` also while the log of a check that failed after the stored read cannot be
- * read: what is stored stays as it is until then.
+ * read: what is stored stays as it is until then. A caller that reads many heads gives `loaded`, the repo's view and optional
+ * checks as it read them for all of them, so each head costs no read of them (the view is as stored when it was loaded: it must
+ * be loaded after any earlier read of the same head).
  */
-export async function recordMainFailures(db: Db, gh: Gh, repo: string, sha: string, now: Date = new Date()): Promise<"read" | "unread" | "gone"> {
-  const r = await mainFailures(db, gh, repo, sha, await optionalChecks(db, repo), now.toISOString());
+export async function recordMainFailures(db: Db, gh: Gh, repo: string, sha: string, now: Date = new Date(), loaded?: { view: MainView; optional: string[] }): Promise<"read" | "unread" | "gone"> {
+  const r = await mainFailures(db, gh, repo, sha, loaded?.optional ?? await optionalChecks(db, repo), now.toISOString(), loaded?.view ?? await MainView.load(db, repo));
   if ("keys" in r) return r.lateUnread ? "unread" : "read";
   return r.permanent ? "gone" : "unread";
 }

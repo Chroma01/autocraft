@@ -4,14 +4,15 @@
 // first, which re-plans those items too: a PR red only with an older head's failures goes on without waiting for that CI.
 import type { Db } from "../db/index.ts";
 import { freshConfig, SETTINGS } from "../data/control/index.ts";
-import { failuresFrom, failuresKey, loadMainFailuresOf, loadMainRereads, type MainFailures } from "../data/merge/index.ts";
+import { failuresFrom, failuresKey, loadMainFailuresOf, loadMainCiViews, loadMainRereads, type MainFailures } from "../data/merge/index.ts";
 import { loadDecidingHeads, loadLatestMainHeads, loadSettledRedFailureRows } from "../data/mirror/index.ts";
 import { emitOn } from "../item/events.ts";
 import { failuresOf } from "../item/facts.ts";
 import { refs, type Event, type FailingTest } from "../item/contract.ts";
 import { ghExec, type Gh } from "../github/gh.ts";
 import { settledFrom } from "./index.ts";
-import { recordMainFailures, UNREAD_BOUND_MS } from "./no-new.ts";
+import { optionalChecksOf } from "../optional-checks.ts";
+import { MainView, recordMainFailures, UNREAD_BOUND_MS } from "./no-new.ts";
 
 /** The head and colour each repo's event was last sent for in this process; a restart sends each once more (the re-check is idempotent). */
 const sent = new Map<string, string>();
@@ -100,10 +101,16 @@ export async function emitMainCi(db: Db, o: { gh?: Gh; nowMs?: number; coreOn?: 
   }
   // Array.sort is stable: heads tried alike stay in the stored order.
   const order = wanted.map((r, i) => ({ r, i })).sort((a, b) => (rereadUnread.get(keyOf(a.r)) ?? -1) - (rereadUnread.get(keyOf(b.r)) ?? -1) || a.i - b.i);
+  const taken = order.slice(0, REREADS_PER_POLL).map((x) => x.r);
+  if (!taken.length) return events.length;
+  // The heads' repos and their optional checks are read once for all of them, after the reads above stored what they did.
+  const views = await loadMainCiViews(db, [...new Set(taken.map((r) => r.repo))]);
+  const optional = await optionalChecksOf(db);
   let failed: { e: unknown } | null = null;
-  for (const { r } of order.slice(0, REREADS_PER_POLL)) {
+  for (const r of taken) {
     try {
-      if ((await recordMainFailures(db, gh, r.repo, r.headSha, new Date(nowMs))) === "unread") rereadUnread.set(keyOf(r), nowMs);
+      const loaded = { view: MainView.of(views.get(r.repo)!), optional: optional(r.repo) };
+      if ((await recordMainFailures(db, gh, r.repo, r.headSha, new Date(nowMs), loaded)) === "unread") rereadUnread.set(keyOf(r), nowMs);
       else rereadUnread.delete(keyOf(r));
     } catch (e) {
       // A head GitHub failed to serve goes behind the others too; the first error is thrown once the others were taken.
