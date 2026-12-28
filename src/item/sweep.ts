@@ -168,7 +168,7 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
 }
 
 /**
- * The re-runs, from `o.from` on in batches of CURSOR_EVERY: each batch's facts in one preload, then each item's step. Past the
+ * The re-runs, from `o.from` on in batches of CURSOR_EVERY: each batch's facts in one preload (rerunBatch), then each item's step. Past the
  * last item the pass is whole (`report.full`); a job that began after the first item then goes on from the first, up to where
  * it began. The time check comes before each batch after the first. Returns the items re-run, by itemId.
  */
@@ -216,6 +216,11 @@ async function rerunFromCursor(db: Db, d: SweepDeps, now: string, o: SweepOption
   return reached;
 }
 
+/**
+ * One batch's re-runs on its preloaded facts. Those also hold other rows (linked items, tasks, CI), which the item's own row
+ * version does not cover: once a re-run changes something, or a row is no longer the one preloaded, the rest of the batch
+ * loads its own facts.
+ */
 async function rerunBatch(db: Db, d: SweepDeps, now: string, batch: ItemKey[], c: { timing: Partial<ReduceDeps>; report: SweepReport; reached: Set<string>; log?: (line: string) => void }): Promise<void> {
   const { report } = c;
   const phases = report.phases!;
@@ -232,8 +237,12 @@ async function rerunBatch(db: Db, d: SweepDeps, now: string, batch: ItemKey[], c
     const t1 = performance.now();
     phases.row += t1 - t0;
     if (!before) continue;
+    const loaded = pre.get(itemId(item));
+    // Written since the preload. Its step may then change the item in a follow-up run its result does not report.
+    if (loaded && loaded.row.version !== before.version) pre.clear();
     const facts0 = phases.facts, plan0 = phases.plan;
     const { value: r, locks } = await watchWriteLocks(() => d.recheckItem(db, item, now, { facts: pre.get(itemId(item)), deps: c.timing }));
+    if (r.changed) pre.clear();
     phases.lockWait += locks.waitMs;
     phases.rest += Math.max(0, performance.now() - t1 - (phases.facts - facts0) - (phases.plan - plan0) - locks.waitMs);
     c.reached.add(itemId(item));

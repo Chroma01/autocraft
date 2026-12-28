@@ -328,6 +328,18 @@ test("a sweep that used its time slice stops after a batch, and the next sweep j
   assert.equal(saves.at(-1), null, "the cursor is dropped");
 });
 
+test("after a re-run that changed something, or a row written since the preload, the rest of the batch loads its own facts", async () => {
+  const changed = fakeSweep(5);
+  const recheck = changed.deps.recheckItem!;
+  await sweep(changed.db, at(10), { ...changed.deps, recheckItem: async (db, item, now, o) => ({ ...await recheck(db, item, now, o), changed: item.number === 2 }) });
+  assert.deepEqual(changed.given, [1, 2, null, null, null]);
+
+  const written = fakeSweep(5);
+  const load = written.deps.loadItemRow!;
+  await sweep(written.db, at(10), { ...written.deps, loadItemRow: async (db, item) => ({ ...(await load(db, item))!, version: item.number === 3 ? 2 : 1 }) });
+  assert.deepEqual(written.given, [1, 2, null, null, null]);
+});
+
 test("a re-check with preloaded facts uses them while the row has their version, and loads its own once the row changed", async () => {
   const t = await testDatabase("", "sqlite");
   try {
