@@ -435,10 +435,10 @@ export const WORLDS: Readonly<Record<string, (k: number) => Promise<JobWorld>>> 
       return { text: "I looked at the change.", sessionId: `s-${b.callId}` };
     }, "op", "operator", {
       helperVersion: STEER_HELPER,
-      // The runner takes a call once the job's wait has looked at it queued, so the wait's reads do not depend on which comes first.
+      // The runner takes a call once the job's wait has looked at it queued, so the wait's reads do not depend on which comes first (none while no call is queued: a claim sent just before the call was queued would take it unseen).
       claimWhen: async () => {
         const queued = await db.get(db.k.selectFrom("remote_calls").select("room_seen_at").where("state", "=", "queued").orderBy("id", "desc").limit(1));
-        return !queued || queued.room_seen_at !== null;
+        return queued != null && queued.room_seen_at !== null;
       },
     });
     const task = await insertTask(db, { item: { repo: "app", number: 1 }, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: head }, T1);

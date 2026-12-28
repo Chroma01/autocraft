@@ -78,7 +78,7 @@ export function exec(cmd: string, args: string[], input: string, cwd?: string, t
     const p = spawn(cmd, args, { cwd, stdio: ["pipe", "pipe", "pipe"], timeout: timeoutMs, windowsHide: true, ...(env && { env: exactEnv ? env : { ...process.env, ...env } }) });
     let stdout = "", stderr = "";
     let partial = "";
-    p.stdout.on("data", (d) => {
+    p.stdout.setEncoding("utf8").on("data", (d) => {
       stdout += d;
       if (!onLine) return;
       partial += d;
@@ -86,7 +86,7 @@ export function exec(cmd: string, args: string[], input: string, cwd?: string, t
       partial = lines.pop()!;
       for (const l of lines) try { onLine(l); } catch { /* progress is best effort */ }
     });
-    p.stderr.on("data", (d) => { stderr += d; });
+    p.stderr.setEncoding("utf8").on("data", (d) => { stderr += d; });
     p.on("error", (e) => resolve({ code: -1, stdout, stderr: String(e) }));
     p.on("close", (code) => resolve({ code, stdout, stderr }));
     p.stdin.on("error", () => {});

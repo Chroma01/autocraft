@@ -327,10 +327,11 @@ export class Git {
 
   /**
    * The merge of `base` into `head` in memory (`git merge-tree --write-tree`, no working tree): the result tree, and the
-   * conflicted paths when it has conflicts. The tree then holds conflict markers in those files.
+   * conflicted paths when it has conflicts. The tree then holds conflict markers in those files. With `from`, only what `head`
+   * changes since that commit is merged onto `base`, whatever the two share.
    */
-  async mergeTreeOf(head: string, base: string): Promise<{ clean: boolean; tree: string; conflicted: string[] }> {
-    const r = await this.git(["-c", "merge.conflictStyle=merge", "merge-tree", "--write-tree", "--name-only", "-z", head, base]);
+  async mergeTreeOf(head: string, base: string, from?: string): Promise<{ clean: boolean; tree: string; conflicted: string[] }> {
+    const r = await this.git(["-c", "merge.conflictStyle=merge", "merge-tree", "--write-tree", "--name-only", "-z", ...(from ? [`--merge-base=${from}`] : []), head, base]);
     // A kill also exits 1 (exec.ts), so the signal is read before code 1 counts as a conflict.
     if (r.signal) throw new GitKilledError(`git merge-tree failed: ${failReason(r)}`);
     if (r.code !== 0 && r.code !== 1) throw new Error(`git merge-tree failed: ${failReason(r)}`);
