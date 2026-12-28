@@ -53,7 +53,10 @@ const must = (cmd: string, args: string[], o: { input?: string; timeoutMs?: numb
 // ---- the run's directories and environment, set before any AutoCraft module reads them ------------------------------------
 
 const ROOT = join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "review-replay");
-const live = JSON.parse(must("gh", ["api", `repos/${owner}/${name}/pulls/${number}`, "--jq", "{head: .head.sha, base: .base.sha, baseRef: .base.ref}"])) as { head: string; base: string; baseRef: string };
+const live = JSON.parse(must("gh", ["api", `repos/${owner}/${name}/pulls/${number}`, "--jq", "{head: .head.sha, base: .base.sha, baseRef: .base.ref, state: .state}"])) as { head: string; base: string; baseRef: string; state: string };
+// What an earlier head's diff is against: the given base; else, for an open PR, the base branch as it is now; else the base commit GitHub stored, since
+// the base branch may hold a closed PR's head by now and give an empty diff.
+const diffBase = a.base ?? (live.state === "open" ? live.baseRef : live.base);
 const head = a.head ?? live.head;
 if (!SHA.test(head)) throw new Error(`--head must be a full commit sha, not ${head}`);
 const runId = `${name}-${number}-${head.slice(0, 8)}-${new Date().toISOString().replace(/[-:]/g, "").slice(0, 15)}`;
@@ -413,14 +416,13 @@ const task: Task = {
   state: "running", outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: at, endedAt: null,
 };
 const run: TaskRun = { id: 1, taskId: 1, try: 1, runner: { login: "replay", helper: helper.HELPER_VERSION }, callId: null, workspaceId: null, claimedAt: at, endedAt: null, end: null, gate: [], turns: 0, cost: 0, transcript: null };
-// A head that is no longer the PR's: its diff against its merge base with the base branch as it is now, as production reads a PR's diff
-// (only at the live head), not against the base commit GitHub stored for the PR.
-const prDiff = head === live.head ? undefined : async () => await cachedDiff(name, number, head, a.base ?? live.baseRef, async () => {
-  const base = a.base ?? live.baseRef;
-  const r = sh("gh", ["api", "-H", "Accept: application/vnd.github.diff", `repos/${owner}/${name}/compare/${base}...${head}`], { timeoutMs: 120_000 });
+// A head that is no longer the PR's: its diff against its merge base with the base branch as it is now for an open PR, as production reads a
+// PR's diff (only at the live head), and against the base commit GitHub stored for a PR that is closed (diffBase).
+const prDiff = head === live.head ? undefined : async () => await cachedDiff(name, number, head, diffBase, async () => {
+  const r = sh("gh", ["api", "-H", "Accept: application/vnd.github.diff", `repos/${owner}/${name}/compare/${diffBase}...${head}`], { timeoutMs: 120_000 });
   return r.code === 0 ? { ok: true, text: r.out } : { ok: false, tooLarge: /too_large|406/.test(r.err), error: r.err.trim().slice(0, 300) };
 });
-if (prDiff) gaps.push(`The head is not the PR's current head (${live.head.slice(0, 8)}): its diff is compared against ${a.base ? `the given base ${a.base.slice(0, 8)}` : `its merge base with ${live.baseRef} as it is now`}, and the discussion is read as it is now.`);
+if (prDiff) gaps.push(`The head is not the PR's current head (${live.head.slice(0, 8)}): its diff is compared against ${a.base ? `the given base ${a.base.slice(0, 8)}` : live.state === "open" ? `its merge base with ${live.baseRef} as it is now` : `the PR's stored base ${live.base.slice(0, 8)}, the PR being closed`}, and the discussion is read as it is now.`);
 const kind = { ...reviewKind, context: (d: Parameters<typeof reviewContext>[0], t: Task) => reviewContext(d, t, { ...reviewContextDeps, ...(facts && { upstreams: async () => facts.upstreams }) }) };
 const deps: import("../src/task/session.ts").SessionDeps = {
   turn, workspace, taskState: async () => "running",

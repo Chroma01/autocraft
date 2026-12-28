@@ -1,13 +1,13 @@
 // A PR diff GitHub does not serve after reading the pull request is read from git; one GitHub could not read the pull request for is not.
 import { test } from "node:test";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import assert from "node:assert/strict";
 import { SCRATCH } from "./scratch.ts";
 import { exec } from "../src/github/exec.ts";
 import { Git } from "../src/github/git.ts";
 import { loadOwners } from "../src/owners.ts";
-import { cachedOrGit, gitPrDiff, landedVersionDiff, orGit } from "../src/task/review/own-diffs.ts";
+import { cachedOrGit, gitPrDiff, isRefBranch, landedVersionDiff, orGit } from "../src/task/review/own-diffs.ts";
 import { diffCacheDir, ghDiff, type DiffAt, type DiffResult } from "../src/task/review/diff.ts";
 import { diffSize, RULE_LINE_CAP } from "../src/core/diff-size.ts";
 import { sensitiveReader } from "../src/core/sensitive-read.ts";
@@ -161,4 +161,47 @@ esac
   } finally {
     process.env.PATH = path;
   }
+});
+
+test("a cached diff is used only while GitHub gives the merge base it was read against: a stacked PR whose parent lands is read again", async () => {
+  loadOwners(() => ({ rows: [{ name: "demo", owner: "acme" }], home: "acme" }));
+  const head = "d".repeat(40), parent = "e".repeat(40), root = "f".repeat(40);
+  const bin = join(SCRATCH, `gh-stacked-${process.pid}`), path = process.env.PATH;
+  mkdirSync(bin, { recursive: true });
+  const reads = join(bin, "reads"), merged = join(bin, "merged"), down = join(bin, "down");
+  writeFileSync(reads, "");
+  // GitHub: the PR is stacked on a parent's commit. While `main` lacks it, the merge base is the root and the diff holds the parent's file;
+  // once the parent has landed, the merge base is the parent's commit and the diff is the PR's own.
+  writeFileSync(join(bin, "gh"), `#!/bin/sh
+case "$*" in
+  *pulls/11*) echo "${head} main open ${root}";;
+  *vnd.github.diff*) echo x >> ${reads}; if [ -f ${merged} ]; then echo "diff --git a/own.rs b/own.rs"; else printf 'diff --git a/parent.rs b/parent.rs\\ndiff --git a/own.rs b/own.rs\\n'; fi;;
+  *compare/main...*) if [ -f ${down} ]; then echo "HTTP 502" >&2; exit 1; fi; if [ -f ${merged} ]; then echo "${parent} 1 1"; else echo "${root} 2 2"; fi;;
+  *) exit 1;;
+esac
+`, { mode: 0o755 });
+  process.env.PATH = `${bin}:${path}`;
+  const read = async () => { const r = await cachedOrGit("demo", 11, head, "main"); assert.ok(r.ok, JSON.stringify(r)); return r.text; };
+  const diffReads = () => readFileSync(reads, "utf8").split("\n").filter(Boolean).length;
+  try {
+    assert.match(await read(), /parent\.rs/);
+    assert.match(await read(), /parent\.rs/, "served from the cache while the merge base is the same");
+    assert.equal(diffReads(), 1);
+    writeFileSync(down, "");
+    assert.match(await read(), /parent\.rs/, "GitHub that cannot say leaves the cached diff standing");
+    rmSync(down);
+    writeFileSync(merged, "");
+    const after = await read();
+    assert.doesNotMatch(after, /parent\.rs/, "the parent landed: its file is no longer this PR's");
+    assert.equal(diffReads(), 2);
+    assert.equal(await read(), after);
+    assert.equal(diffReads(), 2, "the new diff is cached under the new merge base");
+  } finally {
+    process.env.PATH = path;
+  }
+});
+
+test("a base branch name outside the conflict merge's allowlist is read from git, and one git would refuse is not", () => {
+  for (const ok of ["main", "release+ci", "feature/a_b-1.x", "v1.0"]) assert.ok(isRefBranch(ok), ok);
+  for (const bad of ["", "a..b", "a b", "a:b", "-x/..", "x/.hidden", "x.lock", "a//b", "/a", "a/", "a.", "a@{b", "a~1", "a^", "a?", "a*", "a[", "a\\b", "@"]) assert.ok(!isRefBranch(bad), bad);
 });
