@@ -46,6 +46,7 @@ import { CREATE_PUBLIC_THREADS, READ_MESSAGE_HISTORY, SEND_MESSAGES_IN_THREADS, 
 import { answerAndFollow, followOf, replyTarget, threadTarget, type Follow, type ThreadRest } from "./threads.ts";
 import { WindowLimits } from "./window-limit.ts";
 import { discordRequest, publicShown, type Shown } from "./request-v2.ts";
+import { keyOrWritten, shownRef } from "../owners.ts";
 
 /** The least time between two refusal replies to one sender. */
 export const REFUSAL_GAP_MS = 10 * 60_000;
@@ -70,7 +71,8 @@ export function statusRest(text: string): string | null {
   return withoutRefs(m[1]!).replace(/\b(?:of|for|and|on)\b|[\s,.:;!?&]/gi, "") ? null : m[1]!;
 }
 
-function startsWithCommandWord(text: string): boolean {
+/** Whether the text starts with a command word or alias, or is `ask <question>`. */
+export function startsWithCommandWord(text: string): boolean {
   if (askedQuestion(text) !== null) return true;
   const words = text.toLowerCase().replace(/[‘’]/g, "'").split(/[\s,.:;!]+/).filter(Boolean);
   for (let n = Math.min(4, words.length); n > 0; n--) if (commandOf(words.slice(0, n).join(" "))) return true;
@@ -94,7 +96,7 @@ export type AtDeps = {
   followed?: () => void;
 };
 
-const refOf = (i: ItemRef): string => `${i.repo.split("/").pop()!}#${i.number}`;
+const refOf = (i: ItemRef): string => shownRef(keyOrWritten(i.repo), i.number);
 
 /** The command as the thread name and the follow rows show it. */
 function commandLabel(p: Parsed): string {
@@ -174,9 +176,9 @@ export class AtCommands {
     if (withoutRefs(rest) !== rest) items = parseRefs(rest, await trackedRepos(db));
     else {
       const seen = new Set<string>();
-      items = [...ours.map((i) => ({ repo: i.repo.split("/").pop()!, number: i.number })), ...(repliedId ? await messageItems(db, keys, repliedId, m.referenced_message) : [])]
+      items = [...ours.map((i) => ({ repo: keyOrWritten(i.repo), number: i.number })), ...(repliedId ? await messageItems(db, keys, repliedId, m.referenced_message) : [])]
         .filter((i) => !seen.has(`${i.repo}#${i.number}`) && !!seen.add(`${i.repo}#${i.number}`));
-      if (!items.length) items = thread.map((i) => ({ repo: i.repo.split("/").pop()!, number: i.number }));
+      if (!items.length) items = thread.map((i) => ({ repo: keyOrWritten(i.repo), number: i.number }));
     }
     const { content, components } = await statusReply(db, items);
     await discord.createMessage(m.channel_id, { content, components, allowed_mentions: { parse: [] }, message_reference: { message_id: m.id, fail_if_not_exists: false } });

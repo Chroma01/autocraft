@@ -7,20 +7,17 @@ import type { Job, JobState, PipelineOverview, PipelineStage, PipelineState, Pip
 import { enqueue, getJob, jobDetail, jobRow, JobError, JOB_STATES, listJobs, requestCancel, toJobs } from "../../runner/jobs.ts";
 import { ackDeadline, LimitError, pipelineState as rawPipelineState, resetLimitCount, setEnabled, setLimit } from "../../runner/autopilot.ts";
 import { HEARTBEAT_MARK } from "../../runner/runner.ts";
-import { loadLaneState } from "../../data/jobs/index.ts";
+import { loadJobs, loadLaneState } from "../../data/jobs/index.ts";
 import { loadSteps, type StepDef } from "../../runner/steps.ts";
 import { audit } from "../audit.ts";
 import { outsideState } from "../../outside.ts";
-import { mayResumeTrip, mergeBreakerRepo, resumeStage, TripError } from "../../data/control/index.ts";
+import { mergeBreakerRepo, resumeStage, TripError } from "../../data/control/index.ts";
 import { HttpError } from "../server/util.ts";
 import type { Req } from "../types.ts";
-import { blankIfHidden, hiddenRepos, visibleRepos } from "./visible.ts";
+import { blankIfHidden, hiddenInternals, hiddenRepos, internalRepos, isWriter, quietHidden, seesInternals, visibleRepos } from "./visible.ts";
 import { isHiddenRepo, type HiddenRepos } from "../../data/control/index.ts";
 import { loadPipelineOverview } from "../../data/views/pipeline.ts";
-import { loadQuiet } from "../../data/security/index.ts";
-import { canSeeInternals } from "./staff.ts";
 import { SECURITY_PREFIX, SECURITY_STEP } from "../../security/rules.ts";
-import { mapSeq } from "../../async-seq.ts";
 import type { Db } from "../../db/index.ts";
 import { stageOfStep, stagesInOrder } from "../../stages/registry.ts";
 
@@ -44,14 +41,23 @@ async function pipelineState(db: Db, req: Req): Promise<PipelineState> {
   return { ...s, outside, limits };
 }
 
-/** Viewers read that a job failed, not why: the error carries log and command text. */
+/** Who reads a job's or a sync's error text: `of` takes the job's repo (null: it names none); `hidden` are the repos it may not quote. */
+type Errors = { of: (repo: string | null) => boolean; hidden: HiddenRepos };
+
+async function errorsFor(db: Db, req: Req): Promise<Errors> {
+  const writer = await isWriter(db, req);
+  const inside = req.user.role === "operator" ? null : await internalRepos(db, req);
+  return { of: (repo) => writer && (repo === null || !inside || inside.has(repo)), hidden: await hiddenInternals(db, req) };
+}
+
 /**
- * A job as the reader may see it: viewers get "failed" for an error; no reader gets a summary, progress or error that names a repo
- * hidden from them (a job without a repo works across repos), and an error left out that way reads "failed". Operators hide nothing.
+ * A job as the reader may see it: an error carries log and command text, so only one who sees the internals of its repo reads it,
+ * and others read "failed". No reader gets a summary, progress or error that names a repo hidden from them (a job without a repo
+ * works across repos), and an error left out that way reads "failed". Operators hide nothing.
  */
-const forViewer = (req: Req, hidden: HiddenRepos) => (j: Job): Job => ({
+const forViewer = (hidden: HiddenRepos, errors: Errors, repo: string | null) => (j: Job): Job => ({
   ...j, summary: blankIfHidden(j.summary, hidden) || null, progress: blankIfHidden(j.progress, hidden) || null,
-  error: j.error && (canSeeInternals(req) ? blankIfHidden(j.error, hidden) || "failed" : "failed"),
+  error: j.error && (errors.of(repo) ? blankIfHidden(j.error, errors.hidden) || "failed" : "failed"),
 });
 
 const wrap = async <T>(f: () => Promise<T | Promise<T>>): Promise<T> => {
@@ -71,8 +77,8 @@ function wireParams(s: StepDef, repos: string[]): StepParam[] {
       case "repo": return [{ ...base, kind: "repo", options: repos }];
       case "int": return [{ ...base, kind: "int", min: p.min, max: p.max, default: p.default }];
       case "run-id": return [{ ...base, kind: "run-id", default: p.default }];
-      // A commit id is set by the planner, never typed in the form.
-      case "sha": return [];
+      // A commit id and a login are set by the planner, never typed in the form.
+      case "sha": case "login": return [];
     }
   });
 }
@@ -84,7 +90,8 @@ function stageState(fromJobs: PipelineStage["state"], syncFailed: boolean | null
 }
 
 export async function overview(db: Db, req: Req): Promise<PipelineOverview> {
-  const all = [...(await loadSteps()).values()].filter((s) => s.name !== SECURITY_STEP || canSeeInternals(req));
+  const writer = await isWriter(db, req);
+  const all = [...(await loadSteps()).values()].filter((s) => s.name !== SECURITY_STEP || writer);
   const [repos, hidden] = await Promise.all([visibleRepos(db, req), hiddenRepos(db, req)]);
   const stageSteps = STAGES.map((st) => ({ n: st.n, steps: all.filter((s) => stageNOf(s.name) === st.n).map((s) => s.name) }));
   const [facts, marks] = await db.together(() => Promise.all([
@@ -94,19 +101,19 @@ export async function overview(db: Db, req: Req): Promise<PipelineOverview> {
   const lastRows = [...facts.lastJobs.values()];
   const lastJobs = new Map(lastRows.map((r, i) => [r.id, i]));
   const jobsOf = await toJobs(db, lastRows);
-  const view = forViewer(req, hidden);
+  const errors = await errorsFor(db, req);
   const steps: PipelineStep[] = all.map((s) => {
     const row = facts.lastJobs.get(s.name);
     return {
       name: s.name, title: s.title, description: s.description, stage: s.stage, requires: s.requires,
       params: wireParams(s, repos), unavailable: s.available?.() ?? null,
-      lastJob: row ? view(jobsOf[lastJobs.get(row.id)!]!) : null,
+      lastJob: row ? forViewer(hidden, errors, jobRepo(row.repo))(jobsOf[lastJobs.get(row.id)!]!) : null,
     };
   });
   const raw = facts.syncRuns.map((r) => ({ startedAt: r.started_at, endedAt: r.ended_at, mode: r.mode, items: r.items, error: r.error }));
   const lastSync = raw.find((r) => r.endedAt);
-  // A sync error can quote GitHub's answer about any repo: staff read it unless it names a repo hidden from them, viewers read "failed".
-  const runs = raw.map((r) => ({ ...r, error: r.error && (canSeeInternals(req) ? blankIfHidden(r.error, hidden) || "failed" : "failed") }));
+  // A sync error can quote GitHub's answer about any repo: a writer reads it unless it names a repo whose internals it does not see.
+  const runs = raw.map((r) => ({ ...r, error: r.error && (errors.of(null) ? blankIfHidden(r.error, errors.hidden) || "failed" : "failed") }));
   const high = facts.settings.get("org_high_water") ?? null;
   const stages: PipelineStage[] = STAGES.map((st) => {
     const names = steps.filter((s) => stageNOf(s.name) === st.n).map((s) => s.name);
@@ -134,8 +141,12 @@ export async function jobs(db: Db, req: Req) {
   const state = req.query.get("state") || undefined;
   if (state && !JOB_STATES.includes(state as JobState)) throw new HttpError(400, "unknown state");
   const hidden = await hiddenRepos(db, req);
-  const list = await listJobs(db, { step: req.query.get("step") || undefined, state: state as JobState | undefined, limit: intQuery(req, "limit"), offset: intQuery(req, "offset") }, hidden);
-  return { ...list, jobs: list.jobs.map(forViewer(req, hidden)) };
+  // `db=1`: each job's database statements by call site, for writers.
+  const withDb = req.query.get("db") === "1" && await isWriter(db, req);
+  const list = await listJobs(db, { step: req.query.get("step") || undefined, state: state as JobState | undefined, limit: intQuery(req, "limit"), offset: intQuery(req, "offset") }, hidden, { db: withDb });
+  const errors = await errorsFor(db, req);
+  const rows = await loadJobs(db, list.jobs.filter((j) => j.error).map((j) => j.id));
+  return { ...list, jobs: list.jobs.map((j) => forViewer(hidden, errors, jobRepo(rows.get(j.id)?.repo))(j)) };
 }
 
 const jobId = (req: Req): number => {
@@ -147,13 +158,18 @@ const jobId = (req: Req): number => {
 export const job = async (db: Db, req: Req) => wrap(async () => {
   const hidden = await hiddenRepos(db, req);
   const id = jobId(req);
-  const d = await jobDetail(db, id, { hidden, logs: canSeeInternals(req) });
   const repo = jobRepo((await jobRow(db, id))?.repo);
+  // A job tied to no repo logs items of every repo, left out by name only: its log takes the internals of every tracked repo.
+  const internals = await seesInternals(db, req, repo);
+  const view = forViewer(hidden, await errorsFor(db, req), repo);
+  const d = await jobDetail(db, id, { hidden, logs: internals });
   d.canCancel = req.user.role === "operator" || (!!repo && await mayRunRepo(req.user, repo));
-  if (canSeeInternals(req)) return forViewer(req, hidden)(d) as typeof d;
-  // An item's outcome reads "failed: <reason>" or carries notes: viewers get the leading state word, and nothing for a quiet pull request.
-  const items = await mapSeq(d.items, async (i) => ({ ...i, outcome: (await loadQuiet(db, [`${i.repo}#${i.number}`])).size > 0 ? null : /^[A-Za-z-]+/.exec(i.outcome ?? "")?.[0] ?? null }));
-  return { ...forViewer(req, hidden)(d) as typeof d, items };
+  const quiet = await quietHidden(db, req, d.items.map((i) => `${i.repo}#${i.number}`));
+  if (internals && !quiet.size) return view(d) as typeof d;
+  // An item's outcome reads "failed: <reason>" or carries notes: a reader without the log gets the leading state word, and nothing
+  // for a quiet pull request it may not see. A job that handled one gives no log either.
+  const items = d.items.map((i) => ({ ...i, outcome: quiet.has(`${i.repo}#${i.number}`) ? null : /^[A-Za-z-]+/.exec(i.outcome ?? "")?.[0] ?? null }));
+  return { ...view(d) as typeof d, items, log: null, logTruncated: false, db: null };
 });
 
 function body(req: Req): Record<string, unknown> {
@@ -215,10 +231,10 @@ export async function putLimit(db: Db, req: Req) {
   return (await pipelineState(db, req)).limits.find((l) => l.step === req.params.step)!;
 }
 
-/** An operator clears a breaker; a maintainer with write permission also their repo's merge breaker. */
+/** An operator, or a maintainer with write permission on its repo, clears a repo's merge breaker. */
 export async function resumeTrip(db: Db, req: Req) {
   const repo = mergeBreakerRepo(req.params.stage);
-  if (!(repo === null ? mayResumeTrip(req.user) : await mayRunRepo(req.user, repo))) throw new HttpError(403, "only an operator, or a maintainer of its repo for a merge breaker, resumes the breaker");
+  if (repo !== null && !(await mayRunRepo(req.user, repo))) throw new HttpError(403, "only an operator, or a maintainer of its repo, switches its merge train on");
   try {
     await resumeStage(db, req.params.stage, req.user.login);
   } catch (e) {
@@ -240,7 +256,7 @@ export async function resetLimit(db: Db, req: Req) {
   return pipelineState(db, req);
 }
 
-/** An operator acknowledges the deadline stops of a step, which clears their warning in the header. */
+/** An operator acknowledges the deadline stops and crash-limit ends of a step, which clears their warning in the header; an eval held by one is queued again. */
 export async function ackStepDeadline(db: Db, req: Req) {
   requireOperator(req);
   const step = req.params.step!;

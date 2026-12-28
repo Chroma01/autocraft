@@ -1,8 +1,9 @@
 // Mock of the new core's dashboard API: a few items in different states, and a request call that answers with a confirmation line.
 import type { Api } from "../client";
+import { MOCK_HOME, MOCK_USERS } from "./fixtures";
 import { nowMs } from "../../lib/format";
 import { mockRole } from "./mockApi";
-import { parseItemQuery, PRESETS } from "../../../../src/core/item-query.ts";
+import { parseItemQuery, PRESETS, updatedRange } from "../../../../src/core/item-query.ts";
 import type { CostResponse, HeadlineResponse, HomeResponse, OverviewResponse, RatesResponse, SpendTotals, ItemEntry, ItemEventsResponse, ItemResponse, ItemsResponse, ItemsRow, CarFeedEntry, CarLanding, QueueCarShape, QueueCheckShape, QueueEntryShape, QueueResponse, QuestionShape, RequestResult, RowFacts, ViewLabel } from "../v2";
 
 const wait = <T,>(v: T, ms = 60) => new Promise<T>((r) => setTimeout(() => r(structuredClone(v)), ms));
@@ -11,6 +12,13 @@ const LABELS: ViewLabel[] = ["Not started", "Working", "Waiting for author", "Wa
 const question: QuestionShape = {
   id: 7, askedAt: "2026-11-29T01:00:00Z", kind: "decision", text: "The review found one blocking problem in src/parse.ts: the new branch never reads the trailing byte.",
   yesRuns: [{ word: "fix", parts: null }, { word: "merge", fullReview: false }], yesLine: "Fix the parser, then merge it when CI is green.", options: [],
+};
+/** The question of a planned issue's plan: words that are no command change the plan at once. */
+const planQuestion: QuestionShape = {
+  id: 9, askedAt: "2026-11-29T03:00:00Z", kind: "recommendation", text: "Plan revision 2 is ready (size S). Implement it as planned? Or reply with changes to the plan.",
+  yesRuns: [{ word: "implement", thenMerge: false }], yesLine: "Implement plan revision 2.",
+  options: [{ label: "Implement", commands: [{ word: "implement", thenMerge: false }] }, { label: "Implement and merge", commands: [{ word: "implement", thenMerge: true }] }, { label: "Backlog", commands: [{ word: "backlog" }] }, { label: "Close", commands: [{ word: "close" }] }],
+  planFeedback: true,
 };
 const base = { head: null, goal: null, fullReview: false, weight: 5, people: { startedBy: null, approvedBy: null, heldBy: null, answeredBy: null }, queue: null, task: null, delayed: false };
 const rowFacts = { priority: null, size: null, ci: null, comments: 0, reactions: 0, discord: 0, linked: null, labels: [] as string[], team: false, asksYou: false, waitsForRunner: false, duplicate: false };
@@ -22,13 +30,15 @@ const task = (id: number, kind: "review" | "implement" | "ci-fix" | "fix", runne
 const rows: ItemsRow[] = [
   row("photocraft", 12031, "pr", "Fix trailing byte in the PNG chunk reader", "mira", { state: "asking" as never, label: "Needs answer", line: "Needs an answer: fix the parser, then merge it when CI is green.", question, people: { ...base.people, startedBy: "mira" } },
     { asksYou: true, priority: "P1", size: "S", ci: "green", comments: 6, reactions: 2, discord: 3, linked: 12029, labels: ["bug", "png"], updatedAt: "2026-11-29T10:31:00Z" }),
+  row("designcraft", 1497, "issue", "CSV export has no header row", "ana", { state: "asking" as never, label: "Needs answer", goal: "review", line: "Needs an answer: implement plan revision 2.", question: planQuestion, people: { ...base.people, startedBy: "mira" } },
+    { asksYou: true, priority: "P2", comments: 2, labels: ["export"], updatedAt: "2026-11-29T10:25:00Z" }),
   row("photocraft", 12040, "pr", "Add a crop tool shortcut", "lee", { state: "working" as never, label: "Working", line: "mira's Task Runner is reviewing 3f2a1c0", task: task(3, "review", "mira") },
     { priority: "P3", size: "S", ci: "pending", comments: 1, labels: ["enhancement"], team: true, updatedAt: "2026-11-29T10:20:00Z" }),
   row("designcraft", 1484, "issue", "Palette export loses alpha", "sam", { label: "Not started", line: "Not started. Say review, implement or merge to start it." },
     { priority: "P2", comments: 4, reactions: 7, discord: 1, labels: ["bug", "export", "color", "needs-repro"], updatedAt: "2026-11-29T09:58:00Z" }),
   row("photocraft", 12025, "pr", "Rework layer blending", "jo", { state: "parked" as never, label: "Waiting", delayed: true, line: "Waiting for mira's Task Runner (offline since 11-23 14:02)", task: task(4, "review", "mira") },
     { waitsForRunner: true, priority: "P2", size: "L", ci: "green", comments: 12, reactions: 1, labels: ["rendering"], team: true, updatedAt: "2026-11-29T09:40:00Z" }),
-  row("craft-libs", 902, "pr", "Bump the image decoder to 0.25 and drop the vendored copy", "david", { state: "merging" as never, label: "Working", line: "Waiting for CI on car 2 (#131) (3 of 5 checks running); ends when the checks settle.", queue: { place: 2, of: 5, batch: 41, car: { index: 2, of: 3, minutesLeft: 10, pr: { number: 131, url: "https://github.com/storytold/craft-libs/pull/131" } } } },
+  row("craft-libs", 902, "pr", "Bump the image decoder to 0.25 and drop the vendored copy", "david", { state: "merging" as never, label: "Working", line: "Waiting for CI on car 2 (#131) (3 of 5 checks running); ends when the checks settle.", queue: { place: 2, of: 5, batch: 41, car: { index: 2, of: 3, minutesLeft: 10, pr: { number: 131, url: "https://github.com/acme/craft-libs/pull/131" } } } },
     { priority: "P1", size: "M", ci: "pending", comments: 2, linked: 897, labels: ["dependencies"], team: true, updatedAt: "2026-11-29T09:31:00Z" }),
   row("texturecraft", 861, "pr", "Normal map baking leaves seams on mirrored UVs", "rin", { state: "author" as never, label: "Waiting for author", line: "Waiting for rin: the review asks for a test scene that shows the seam." },
     { priority: "P2", size: "M", ci: "red", comments: 5, labels: ["bug", "baking"], updatedAt: "2026-11-29T09:12:00Z" }),
@@ -44,6 +54,10 @@ const rows: ItemsRow[] = [
     { priority: "P2", size: "S", ci: "red", comments: 3, linked: 11990, labels: ["export"], updatedAt: "2026-11-28T17:30:00Z" }),
   row("texturecraft", 858, "pr", "Draft: procedural noise node graph", "rin", { label: "Not started", line: "Not started. Say review, implement or merge to start it." },
     { size: "XL", draft: true, updatedAt: "2026-11-28T15:12:00Z" }),
+  row("font-preview-service", 44, "pr", "Render previews of variable fonts at their default axes", "noor", { label: "Not started", line: "Not started. Say review, implement or merge to start it." },
+    { priority: "P3", size: "S", ci: "green", comments: 1, labels: ["preview"], updatedAt: "2026-11-28T14:05:00Z" }),
+  row("craft-anything", 73, "issue", "Sandbox loses its scratch files on restart", "kai", { label: "Not started", line: "Not started. Say review, implement or merge to start it." },
+    { priority: "P3", comments: 2, labels: ["bug"], updatedAt: "2026-11-28T12:40:00Z" }),
 ];
 const GH_BODY = `The chunk reader stops one byte short when a chunk ends exactly on a buffer boundary, so the CRC check reads the next chunk's length byte.
 
@@ -97,15 +111,18 @@ const INVESTIGATION: NonNullable<ItemResponse["investigation"]> = {
   },
 };
 
+/** Whether the signed-in mock user may act on the repo's items: an operator anywhere, others where they may run work. */
+const mayAct = (repo: string): boolean => mockRole() === "operator" || MOCK_USERS[mockRole()].runRepos.includes(repo);
+
 const detail = (r: ItemsRow): ItemResponse => ({
-  ...r, head: r.kind === "pr" ? "3f2a1c0" : null, parts: [{ n: 1, title: "Read the trailing byte", state: "planned" }, { n: 2, title: "Add a regression test", state: "planned" }] as never, link: null, canAct: mockRole() !== "viewer", heldOutside: r.item.number === 12040,
+  ...r, head: r.kind === "pr" ? "3f2a1c0" : null, parts: [{ n: 1, title: "Read the trailing byte", state: "planned" }, { n: 2, title: "Add a regression test", state: "planned" }] as never, link: null, canAct: mayAct(r.item.repo), heldOutside: r.item.number === 12040,
   plan: r.kind === "issue" ? PLAN : null, planned: r.kind === "issue", investigation: r.kind === "issue" ? INVESTIGATION : null,
-  breaks: r.kind === "pr" ? [{ consumer: "photocraft", uses: 12 }] : [],
-  wait: r.label === "Waiting" ? { text: "Waiting for a build pod: #7 of 31, all 80 busy.", order: mockRole() === "viewer" ? null : "Order: priority -5, waited 40 min." } : null,
-  // One item of each composer state: a runner of the sender's own, other users' Interactive slots all in use, and none. Viewers get none.
-  talk: mockRole() === "viewer" ? null : r.item.number === 12025 ? { state: "none", changes: false } : r.item.number === 12040 ? { state: "busy", ahead: 3, changes: false } : { state: "own", changes: true },
+  breaks: r.kind === "pr" ? [{ consumer: "photocraft", uses: 12 }] : [], reassign: null,
+  wait: r.label === "Waiting" ? { text: "Waiting for a build pod: #7 of 31, all 80 busy.", order: !mayAct(r.item.repo) ? null : "Order: priority -5, waited 40 min." } : null,
+  // One item of each composer state: a runner of the sender's own, other users' Interactive slots all in use, and none. Someone who may not act on the repo gets none.
+  talk: !mayAct(r.item.repo) ? null : r.item.number === 12025 ? { state: "none", changes: false } : r.item.number === 12040 ? { state: "busy", ahead: 3, changes: false } : { state: "own", changes: true },
   // Staff see why each Task Runner does or does not take a queued task: one item whose review waits for a runner.
-  ...(mockRole() !== "viewer" && r.item.number === 12025 && { runners: MOCK_RUNNERS }),
+  ...(mayAct(r.item.repo) && r.item.number === 12025 && { runners: MOCK_RUNNERS }),
   duplicates: r.item.number === 12031 ? [
     { item: { repo: "photocraft", number: 11987 }, kind: "pr", title: "PNG reader drops the last byte of a chunk", state: "open", draft: false, main: true },
     { item: { repo: "photocraft", number: 12044 }, kind: "pr", title: "Fix off-by-one in chunk length", state: "closed", draft: false, main: false },
@@ -151,9 +168,19 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
     v2: {
       enabled: () => wait({ on: true }, 10),
       items: (q) => {
-        // The mock applies the label and the search's words; qualifiers are the server's (src/data/views/core-query.ts).
-        const words = q.q ? parseItemQuery(q.q).text.toLowerCase() : "";
-        const shown = rows.filter((r) => (!q.label || r.label === q.label) && (!words || `${r.item.repo}#${r.item.number} ${r.title}`.toLowerCase().includes(words)));
+        // The mock applies the label, the search's words, `updated:` and `sort:activity`; the other qualifiers are the server's (src/data/views/core-query.ts).
+        const query = q.q ? parseItemQuery(q.q) : null;
+        const words = query ? query.text.toLowerCase() : "";
+        const inRange = (at: string | null, v: string) => {
+          const { gte, lt } = updatedRange(v);
+          return at !== null && (!gte || at >= gte) && (!lt || at < lt);
+        };
+        const updated = (r: ItemsRow) => (query?.terms ?? []).every((t) => t.key !== "updated" || t.values.some((v) => inRange(r.updatedAt, v)) !== t.not);
+        const shown = rows.filter((r) => (!q.label || r.label === q.label) && (!words || `${r.item.repo}#${r.item.number} ${r.title}`.toLowerCase().includes(words)) && updated(r));
+        if (query?.sort.by === "activity") {
+          const dir = query.sort.asc ? 1 : -1;
+          shown.sort((a, b) => dir * (a.updatedAt ?? "").localeCompare(b.updatedAt ?? "") || a.item.repo.localeCompare(b.item.repo) || b.item.number - a.item.number);
+        }
         const presets = Object.fromEntries(PRESETS.map((p) => [p.id, p.id === "needs" ? rows.filter((r) => r.question).length : rows.length]));
         return wait<ItemsResponse>({ rows: shown, counts, presets, unknown: [], repos: [...new Set(rows.map((r) => r.item.repo))], next: null });
       },
@@ -178,6 +205,7 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
         return wait<ItemEventsResponse>({ item: { repo, number }, entries, older: !before && cut > 0 ? "older" : null, cost: all.reduce((s, e) => s + (e.cost ?? 0), 0) });
       },
       notesRead: () => wait({ read: 0 }),
+      reassign: (_repo, _number, body) => wait({ line: `${body.to} now has the decision.`, item: null }),
       withdraw: (_repo, _number, key) => {
         const i = LOG.findIndex((e) => e.kind === "said" && e.key === key);
         const e = LOG[i];
@@ -351,7 +379,7 @@ function mockOverview(staff: boolean): OverviewResponse {
   return {
     now: new Date(now).toISOString(),
     capacity: {
-      runners: staff ? c(5, "/runner") : null,
+      runners: staff ? c(5, "/connect") : null,
       slots: staff ? slots(40, 17, 14.2, 9.8) : null,
       families: staff ? [{ harness: "claude", runners: 4, ...slots(32, 15, 12.6, 8.9) }, { harness: "codex", runners: 1, ...slots(8, 2, 1.6, 0.9) }] : null,
       waiting: { ...c(3, "/agents"), oldest: ago(7) },
@@ -387,7 +415,7 @@ function mockOverview(staff: boolean): OverviewResponse {
       tasks: { queued: c(9, "/agents"), running: c(17, "/agents") },
       jobs: { queued: 4, running: 38, ceiling: staff ? 60 : null },
       effects: { n: 2, oldest: ago(1) },
-      writeBudget: staff ? [{ identity: "app", owner: "storytold", used: 212, limit: 500 }, { identity: "user:mira", owner: "storytold", used: 18, limit: 500 }] : null,
+      writeBudget: staff ? [{ identity: "app", owner: MOCK_HOME, used: 212, limit: 500 }, { identity: "user:mira", owner: MOCK_HOME, used: 18, limit: 500 }] : null,
       failedJobs: [{ step: "review", n: 2, link: "/pipeline?state=failed" }],
       breakers: [],
     },

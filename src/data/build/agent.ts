@@ -17,6 +17,21 @@ export async function loadOwnedWorkspaceIds(db: Db, f: { ownerPrefix: string; ow
   return rows.map((r) => Number(r.id));
 }
 
+/** The repos each owner under `ownerPrefix` has live workspaces of. */
+export async function loadLiveOwnerRepos(db: Db, ownerPrefix: string): Promise<Map<string, string[]>> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.workspaces").select(["owner", "repo"]).distinct().where((eb) => kx.like(db, "owner", eb.val(`${kx.likeEscape(ownerPrefix)}%`), "\\"))
+    .where("state", "in", LIVE_STATES));
+  const out = new Map<string, string[]>();
+  for (const r of rows) {
+    if (r.owner === null || r.repo === null) continue;
+    const list = out.get(r.owner);
+    if (list) list.push(r.repo);
+    else out.set(r.owner, [r.repo]);
+  }
+  return out;
+}
+
 /** The workspace's newest `limit` agent calls, newest first, without the rows a build runs for its lines. 1 statement. */
 export async function loadAgentCalls(db: Db, workspaceId: number, limit: number): Promise<Pick<WorkspaceCallRow, "id" | "tool" | "state" | "created_at" | "finished_at" | "result" | "progress">[]> {
   const q = queryDb(db);

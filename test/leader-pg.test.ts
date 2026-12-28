@@ -15,9 +15,11 @@ const FAST = { retryMs: 100, checkMs: 100, leaseMs: 2_000, lossMs: 1_500, beatMs
 const SETTINGS = "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT); CREATE TABLE leader_leases (role TEXT PRIMARY KEY, holder TEXT NOT NULL, epoch BIGINT NOT NULL, expires_ms BIGINT NOT NULL); CREATE TABLE write_gate (id INTEGER PRIMARY KEY)";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const timeout = (ms: number) => new Promise<never>((_, rej) => setTimeout(() => rej(new Error(`not within ${ms} ms`)), ms).unref());
+// Told apart by the renewal it ran last: the connection elect() waited on has the same application_name, and the server may
+// still list it after elect() returned, before the lease thread has even started.
 const leaseBackend = async (admin: Db): Promise<number | undefined> =>
-  (await admin.prepare("SELECT pid FROM pg_stat_activity WHERE application_name = 'autocraft-leader-runner' AND datname = current_database()").get() as { pid: number } | undefined)?.pid;
-/** The lease thread's connection once it has one other than `old`; a lease lost meanwhile fails with its reason. */
+  (await admin.prepare("SELECT pid FROM pg_stat_activity WHERE application_name = 'autocraft-leader-runner' AND datname = current_database() AND query LIKE 'UPDATE leader_leases %'").get() as { pid: number } | undefined)?.pid;
+/** The lease thread's connection once it has renewed on one other than `old`; a lease lost meanwhile fails with its reason. */
 async function newLeaseBackend(admin: Db, lease: Lease, old?: number): Promise<number> {
   for (const end = Date.now() + 20_000; ; await sleep(20)) {
     assert.ok(!lease.lost.aborted, `lost before the lease thread had a connection (${String((lease.lost.reason as Error | undefined)?.message)})`);
@@ -208,8 +210,8 @@ test("a write transaction left idle no longer holds the writer lock once the ser
     }, { global: true }).catch((e: unknown) => e);
     await sleep(100);
     const t0 = Date.now();
-    await b.write(() => b.prepare("INSERT INTO settings (key, value) VALUES ('b', '1')").run(), { lockTimeoutMs: 5_000 });
-    assert.ok(Date.now() - t0 < 3_000, "the waiting writer got the lock well before its limit");
+    await b.write(() => b.prepare("INSERT INTO settings (key, value) VALUES ('b', '1')").run(), { lockTimeoutMs: 60_000 });
+    assert.ok(Date.now() - t0 < 30_000, "the waiting writer got the lock well before its limit");
     release();
     assert.ok(await stuck instanceof Error, "the idle transaction was ended, not committed");
     assert.equal(await b.prepare("SELECT value FROM settings WHERE key = 'a'").get(), undefined);

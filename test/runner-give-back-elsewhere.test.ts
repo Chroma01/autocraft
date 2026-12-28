@@ -42,7 +42,7 @@ both("a fresh first turn bound to a full runner goes back after the give-back wa
   const { q, fullToken, at } = await world(db);
   const late = NOW + GIVE_BACK_AFTER_MS;
   await at(NOW);
-  const first = giveBackCheck(db, "u0", ITEM.repo, turnTier(), "slots", HOLD, roomElsewhere(db, task, "u0"));
+  const first = giveBackCheck(db, "u0", ITEM.repo, turnTier(), "slots", HOLD, false, roomElsewhere(db, task, "u0"));
   const followUp = giveBackCheck(db, "u0", ITEM.repo, turnTier(), "slots", HOLD);
   assert.equal(await first(NOW, 0), null, "the give-back wait has only started");
   assert.equal(first.unable(), true, "the job keeps looking instead of parking");
@@ -62,7 +62,7 @@ both("a fresh first turn stays with its full runner while no other runner would 
   const { q, other, at } = await world(db);
   const kept = async (label: string) => {
     await at(NOW);
-    const check = giveBackCheck(db, "u0", ITEM.repo, turnTier(), "slots", HOLD, roomElsewhere(db, task, "u0"));
+    const check = giveBackCheck(db, "u0", ITEM.repo, turnTier(), "slots", HOLD, false, roomElsewhere(db, task, "u0"));
     assert.equal(await check(NOW, 0), null, label);
     await at(NOW + GIVE_BACK_AFTER_MS + 15_000);
     assert.equal(await check(NOW + GIVE_BACK_AFTER_MS + 15_000, GIVE_BACK_AFTER_MS + 15_000), null, label);
@@ -78,7 +78,7 @@ both("a fresh first turn stays with its full runner while no other runner would 
 
 both("time on a full runner counts nothing toward the give-back wait of a runner that then stops taking calls", async ({ db }) => {
   const { q, fullToken, at } = await world(db);
-  const check = giveBackCheck(db, "u0", ITEM.repo, turnTier(), "slots", HOLD, roomElsewhere(db, task, "u0"));
+  const check = giveBackCheck(db, "u0", ITEM.repo, turnTier(), "slots", HOLD, false, roomElsewhere(db, task, "u0"));
   await at(NOW);
   assert.equal(await check(NOW, 0), null);
   const stopped = NOW + GIVE_BACK_AFTER_MS;

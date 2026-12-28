@@ -10,7 +10,7 @@ import { WEIGHT_NORMAL, WEIGHT_WORDS, type Control, type Entry, type WeightWord 
 /** The command words the parser reads today (vocab.ts COMMANDS). */
 export type CommandWord = "review" | "investigate" | "fix-up" | "implement" | "plan" | "merge" | "drop" | "fix" | "ask-author" | "backlog" | "close" | "hold" | "resume" | "take" | "release" | "autorepin" | "ignore" | "update";
 
-export type SkillId = CommandWord | "plan" | "weight";
+export type SkillId = CommandWord | "plan" | "weight" | "after";
 export type SequenceId = "review and merge" | "review and plan" | "review and plan and merge" | "review and implement" | "investigate and implement" | "investigate and implement and merge" | "fix-up and merge" | "implement and merge";
 export type OutcomeId = "ask" | "do";
 
@@ -24,9 +24,10 @@ export type Applies = { kinds: readonly ItemKind[]; needs?: "parts" | "held" | "
 
 /**
  * What an entry accepts besides the item: the person's instructions for the model, part numbers, the item it names (a pull
- * request for autorepin and ignore), a close reason, the person's own words for the author, or a weight.
+ * request for autorepin, the issue or pull request ignore stops waiting for), the items it waits for (after), a close reason,
+ * the person's own words for the author, or a weight.
  */
-export type Take = "instructions" | "parts" | "item" | "reason" | "words" | "weight";
+export type Take = "instructions" | "parts" | "item" | "items" | "reason" | "words" | "weight";
 
 /** A task of a workflow, as the item's history and the confirmations name it. */
 export type Task = "review" | "investigate" | "plan" | "implement" | "fix-up" | "pre-merge check" | "ci" | "merge" | "close" | "post to author" | "wait for author" | "repin" | "answer" | "do" | "update";
@@ -152,7 +153,7 @@ export const SKILLS: readonly SkillDef[] = [
   {
     kind: "skill", id: "drop", word: "drop", name: "drop", usage: "drop <part>", aliases: ["skip", "leave out"], entry: null, answer: true,
     summary: tk("Remove a finding or change from the plan."),
-    does: tk("Leaves one finding or change out, named by its number or by words from its title. Words that match no part or several parts run nothing."),
+    does: tk("Leaves one finding or change out, named by its number or by words from its title. Words that match no part or several parts run nothing. A blocker a review classed as a regression, a security problem or data loss is first read afresh at the head: a review that finds no such defect drops it, with the reason recorded; one that confirms it holds the merge until someone merges with a written reason on the pull request."),
     back: tk("As the plan said before."),
     example: "drop 2",
     routerHint: "Leaves one or more numbered findings or changes out of the item's plan. People say: drop 2, skip the export change, leave 3 out, all but 1. Only on an item with listed parts; it starts no new work by itself.",
@@ -251,20 +252,29 @@ export const SKILLS: readonly SkillDef[] = [
   {
     kind: "skill", id: "autorepin", word: "autorepin", name: "autorepin", usage: "autorepin <pull request> [via <branch>]", aliases: ["auto-repin", "auto repin"], entry: null, more: true,
     summary: tk("Repin this pull request's Cargo dependencies on another pull request once that one merges."),
-    does: tk("Waits for the named pull request of a tracked repository to merge, then repins this pull request's Cargo dependencies on it to the merge commit, or with via, to the first commit of that branch that holds it, and rebuilds the lockfile. autorepin off ends the autorepins people asked for on this pull request, waiting or running. AutoCraft does the same by itself for a merged pull request the head pins."),
-    back: tk("Never."),
+    does: tk("Waits for the named pull request of a tracked repository to merge, then repins this pull request's Cargo dependencies on it to the merge commit, or with via, to the first commit of that branch that holds it, and rebuilds the lockfile. No model takes part: AutoCraft sets the pins in every manifest, a build task rebuilds the lockfile, and one commit goes through the push checks. A pull request approved for merge whose pins on that repository are all commits on its default branch is not repinned here: its merge-train car repins it once with the others. autorepin off ends the autorepins people asked for on this pull request, waiting or running. AutoCraft does the same by itself for a merged pull request whose branch the head pins."),
+    back: tk("A reply when it is done, or why nothing was repinned."),
     example: "autorepin photocraft#812",
     routerHint: "Waits for a named pull request of another tracked repository to merge, then repins this pull request's Cargo dependencies on it and rebuilds the lockfile. People say: autorepin lib#12, repin on lib#12 once it lands, autorepin off. Not a merge of this pull request.",
     applies: { kinds: PR }, takes: ["item"], steps: [{ task: "repin" }], approvesMerge: false, risk: "medium", who: STAFF, available: true,
   },
   {
-    kind: "skill", id: "ignore", word: "ignore", name: "ignore", usage: "ignore <pull request> | [owner/]<repo>@<commit>", aliases: [], entry: null, more: true,
-    summary: tk("Go on without waiting for a pull request the description names, or for a pinned commit to reach its default branch."),
-    does: tk("This pull request stops waiting for the named pull request of another repository: for good when its description says it depends on it, and while the head stays as it is when Cargo.toml pins it. With <repo>@<commit>, it stops waiting for that pinned commit to reach the repository's default branch, while the head stays as it is. A new push that still pins it waits again."),
+    kind: "skill", id: "ignore", word: "ignore", name: "ignore", usage: "ignore <item> | [owner/]<repo>@<commit>", aliases: [], entry: null, more: true,
+    summary: tk("Go on without waiting for an item the issue or pull request waits on, or for a pinned commit to reach its default branch."),
+    does: tk("The issue or pull request stops waiting for the named item: for good when its text says it depends on it (a Depends on line) or an after named it, and while the head stays as it is when Cargo.toml pins it. With <repo>@<commit>, a pull request stops waiting for that pinned commit to reach the repository's default branch, while the head stays as it is. A new push that still pins it waits again."),
     back: tk("As the plan said before."),
     example: "ignore lib#212",
-    routerHint: "Lets this pull request go on without waiting for a named pull request of another repository that it depends on, or for a commit it pins to reach that repository's default branch. People say: ignore lib#212, don't wait for lib#212, go on without it, ignore lib@1a2b3c4, keep the branch pin. Only for a pull request or pin this one waits on.",
-    applies: { kinds: PR }, takes: ["item"], steps: [], approvesMerge: false, risk: "medium", who: STAFF, available: true,
+    routerHint: "Lets this issue or pull request go on without waiting for an issue or pull request it waits on (one its text says it depends on, or one an after named), or, on a pull request, for a commit it pins to reach that repository's default branch. People say: ignore lib#212, don't wait for lib#212, go on without #12 (after a dependency closed without landing), ignore lib@1a2b3c4, keep the branch pin. The target is the item as written (#12, repo#12); only for an item or pin this one waits on.",
+    applies: { kinds: ANY }, takes: ["item"], steps: [], approvesMerge: false, risk: "medium", who: STAFF, available: true,
+  },
+  {
+    kind: "skill", id: "after", name: "after", usage: "after <item>[, <item> …]", aliases: [], entry: null, more: true,
+    summary: tk("Hold the work a command starts until the named issues or pull requests have landed."),
+    does: tk("Written at the end of goal work (review, plan, implement, fix-up, fix or merge), never alone: the work the same message starts waits until each named issue or pull request has landed (a pull request merged, an issue closed as completed), then runs. Items are #n for this repository, or owner/repo#n. A later command with goal or pushing work and no after ends the wait; ignore <item> stops waiting for one of them."),
+    back: tk("As the work it holds says, once the items have landed."),
+    example: "review, implement and merge after #443",
+    routerHint: "Holds the goal work asked for in the same message until the named issues or pull requests have landed. People say: implement and merge after issue 443, merge once lib#12 lands, review it after #20 and #21 are merged. Only beside review, plan, implement, fix-up, fix or merge, never alone. Not hold (which stops all work until someone resumes it), and not a wait for a time, for CI or for a person.",
+    applies: { kinds: ANY }, takes: ["items"], steps: [], approvesMerge: false, risk: "low", who: STAFF, available: true,
   },
 ];
 
@@ -376,12 +386,12 @@ export function entryNamed(text: string): RegistryEntry | null {
   return REGISTRY.find((e) => e.name === s || e.id === s || ("word" in e && e.word === s)) ?? REGISTRY.find((e) => e.aliases.includes(s)) ?? null;
 }
 
-/** Answers that run the open recommendation as it stands, lower case and without punctuation. */
+/** Answers that run the open recommendation as it stands, lower case and without punctuation; the plain 👍 counts as one. */
 export const YES_WORDS: readonly string[] = [
-  "yes", "y", "yep", "yeah", "yup", "ok", "okay", "approve", "approved", "lgtm", "looks good", "looks good to me", "looks great", "go", "go ahead", "go for it", "sounds good", "do it", "proceed", "continue",
+  "yes", "y", "yep", "yeah", "yup", "ok", "okay", "approve", "approved", "lgtm", "looks good", "looks good to me", "looks great", "go", "go ahead", "go for it", "sounds good", "do it", "proceed", "continue", "sure", "great", "👍", "sure thing",
 ];
-/** Words a yes may carry after it without changing it: "yes please", "lgtm, thanks". */
-export const YES_TRAILERS: readonly string[] = ["please", "thanks", "thank you", "thx"];
+/** Words a yes may carry after it without changing it: "yes please", "lgtm, thanks", "lgtm 👍". */
+export const YES_TRAILERS: readonly string[] = ["please", "thanks", "thank you", "thx", "👍"];
 
 export const WEIGHT_HELP: readonly { word: string; weight: string }[] = [
   { word: "urgent", weight: tk("10, first in every queue") },
@@ -402,7 +412,7 @@ export type ControlDef = { control: Control; name: string; short: string };
 
 /** State changes panels need beyond the skills; each is a registered command, so the agent can do it too. */
 export const CONTROLS: readonly ControlDef[] = [
-  { control: "resume-breaker", name: tk("Resume"), short: tk("Resume a step its circuit breaker paused.") },
+  { control: "resume-breaker", name: tk("Turn merge train on"), short: tk("Switch a repo's merge train back on.") },
   { control: "release-outside", name: tk("Release"), short: tk("Release an outside author's held items.") },
   { control: "set-automatic", name: tk("Automatic"), short: tk("Turn automatic work on a repository on or off.") },
   { control: "runner-settings", name: tk("Task Runner settings"), short: tk("Choose what your Task Runner takes.") },

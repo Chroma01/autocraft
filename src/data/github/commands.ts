@@ -45,6 +45,13 @@ export async function loadCommandWork(db: Db, o: { limit: number; retryBefore?: 
     .limit(o.limit)) as CommandRow[];
 }
 
+/** When the oldest queued command's comment was created (null: none queued), whatever its retry delay or place in the drain. */
+export async function oldestQueuedCommandAt(db: Db): Promise<string | null> {
+  const q = queryDb(db);
+  const row = await q.get(q.k.selectFrom(T).select((eb) => eb.fn.min<string | null>("created_at").as("at")).where("state", "=", "queued"));
+  return row?.at ?? null;
+}
+
 /** Existence probe for the runner tick. */
 export async function hasCommandWork(db: Db): Promise<boolean> {
   const q = queryDb(db);
@@ -88,6 +95,19 @@ export async function saveCommandProgress(db: Db, rows: CommandProgress[]): Prom
   });
 }
 
+/**
+ * The comment and settle times of the commands settled at or after `since`, for the comment-to-command latency. Commands settled
+ * unanswered as `ignored` (no bound AutoCraft login, a deleted or changed comment) are left out: they are not a maintainer's
+ * command carried out. So are `expired` ones: a command expires only after an hour, which would pull the figure toward an hour.
+ * One statement.
+ */
+export async function loadCommandLatencies(db: Db, since: string): Promise<{ created_at: string; done_at: string }[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom(T).select(["created_at", "done_at"])
+    .where("state", "not in", ["queued", "ignored", "expired"]).where("done_at", "is not", null).where("done_at", ">=", since));
+  return rows.map((r) => ({ created_at: r.created_at, done_at: r.done_at! }));
+}
+
 /** Deletes settled commands older than the keep time; returns the rows deleted. */
 export async function pruneCommands(db: Db, nowMs: number): Promise<number> {
   const q = queryDb(db);
@@ -116,3 +136,12 @@ export async function recordNudges(db: Db, rows: { login: string; at: string }[]
 }
 
 
+
+/** Whether a refusal from `repo` to the GitHub id was answered (or is still to be) since `since`, other than comment `except`'s. */
+export async function refusalAnsweredSince(db: Db, r: { repo: string; githubId: number; since: string; except: number }): Promise<boolean> {
+  const q = queryDb(db);
+  const row = await q.get(q.k.selectFrom(T).select("comment_id")
+    .where("state", "=", "refused").where("repo", "=", r.repo).where("github_id", "=", r.githubId).where("done_at", ">=", r.since)
+    .where("comment_id", "<>", r.except).where((w) => w.or([w("reply", "is", null), w("reply", "<>", "none")])).limit(1));
+  return !!row;
+}

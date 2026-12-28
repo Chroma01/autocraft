@@ -4,7 +4,7 @@ import * as kx from "../../db/kx.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { EndpointStatus, StoredCaches, UpdateSpec, WorkerUpdate } from "./types.ts";
-import { ENDPOINT_KEY, PENDING_UPDATE_KEY, UPDATE_FAILURES_KEY, WARM_GC_KEY, WARM_REPORT_KEY, WARM_TRIMMED_KEY, mirrorSourcesKey, repoToolchainKey, warmBytesKey, warmReflinkKey } from "./warm-key.ts";
+import { ENDPOINT_KEY, PENDING_UPDATE_KEY, UPDATE_FAILURES_KEY, WARM_GC_KEY, WARM_REPORT_KEY, WARM_TRIMMED_KEY, mirrorSourcesKey, repoToolchainKey, warmBytesKey, warmKeyOfRepo, warmReflinkKey } from "./warm-key.ts";
 
 /** The warm gc runs in one producer pod at most this often, and a failed one is due again after `WARM_GC_RETRY_MS`. */
 export const WARM_GC_EVERY_MS = 24 * 3600_000;
@@ -204,10 +204,28 @@ export async function loadRepoToolchains(db: Db, repos: string[]): Promise<Map<s
   const out = new Map<string, StoredToolchain>();
   const byKey = new Map(repos.map((r) => [repoToolchainKey(r), r]));
   for (const [key, v] of await values(db, [...byKey.keys()])) {
-    const s = parse<StoredToolchain>(v);
-    if (s && typeof s.sha === "string" && (s.toolchain === null || typeof s.toolchain === "string") && typeof s.why === "string") out.set(byKey.get(key)!, { sha: s.sha, toolchain: s.toolchain, why: s.why, ...(Array.isArray(s.scripts) ? { scripts: s.scripts.filter((x) => typeof x === "string") } : {}) });
+    const read = storedToolchainOf(v);
+    if (read) out.set(byKey.get(key)!, read);
   }
   return out;
+}
+
+/** A stored toolchain read; null when there is none or it is not valid. */
+function storedToolchainOf(v: string | undefined): StoredToolchain | null {
+  const s = parse<StoredToolchain>(v);
+  if (!s || typeof s.sha !== "string" || (s.toolchain !== null && typeof s.toolchain !== "string") || typeof s.why !== "string") return null;
+  return { sha: s.sha, toolchain: s.toolchain, why: s.why, ...(Array.isArray(s.scripts) ? { scripts: s.scripts.filter((x) => typeof x === "string") } : {}) };
+}
+
+/** The query of `repo`'s stored toolchain read and published warm size, for a statement that reads it beside its own; repoStateOf maps its rows. */
+export const repoStateQuery = (db: Db, repo: string) =>
+  queryDb(db).k.selectFrom("main.build_state").select(["key", "value"]).where("key", "in", [repoToolchainKey(repo), warmBytesKey(warmKeyOfRepo(repo))]);
+
+/** What repoStateQuery's rows say of `repo`: its toolchain read (loadRepoToolchains) and its warm size (loadWarmBytes), null for none. Pure. */
+export function repoStateOf(rows: readonly Record<string, unknown>[], repo: string): { toolchain: StoredToolchain | null; warmBytes: number | null } {
+  const of = new Map(rows.map((r) => [String(r.key), String(r.value)]));
+  const bytes = Number(of.get(warmBytesKey(warmKeyOfRepo(repo))));
+  return { toolchain: storedToolchainOf(of.get(repoToolchainKey(repo))), warmBytes: validBytes(bytes) ? bytes : null };
 }
 
 /** Stores repos' toolchain reads. 1 statement. */

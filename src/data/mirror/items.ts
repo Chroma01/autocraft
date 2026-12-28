@@ -6,6 +6,7 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { parseSearch } from "../../db/search.ts";
 import { hiddenRepos } from "../control/fragments.ts";
+import { storedOf } from "../item/sensitive.ts";
 import { inScopeExpr } from "../control/started.ts";
 import type { KeySource } from "../keys.ts";
 import { joinKeys, keyChunks, presetColumns, qualified, refKey, splitKey, type AnyQ } from "./shared.ts";
@@ -16,10 +17,18 @@ const select = <Q extends AnyQ>(q: Q, columns: readonly string[]): Q => q.select
 /** Rows of the preset's columns for each key; a missing key is absent. One statement (one per 10,000 refs for a list). With `alone` a whole-repo `text` or `full` load is never fused into a `together` wave. */
 export async function loadItems<P extends ItemPreset>(db: Db, keys: KeySource, preset: P, opts?: { alone?: boolean }): Promise<Map<RefKey, ItemOf<P>>> {
   const q = queryDb(db);
-  const cols = qualified("i", presetColumns(preset));
-  const parts = await Promise.all(keyChunks(keys).map((k) => q.all(select(joinKeys(db, q.k.selectFrom("items as i"), k, "i"), cols), { alone: opts?.alone, label: "mirror.loadItems" })));
+  const parts = await Promise.all(keyChunks(keys).map((k) => q.all(itemsQuery(db, k, preset), { alone: opts?.alone, label: "mirror.loadItems" })));
   const out = new Map<RefKey, ItemOf<P>>();
-  for (const rows of parts) for (const r of rows as ItemRef[]) out.set(refKey(r.repo, r.number), r as ItemOf<P>);
+  for (const rows of parts) itemsFrom<P>(rows, out);
+  return out;
+}
+
+/** loadItems' statement for one chunk of keys. */
+export const itemsQuery = (db: Db, keys: KeySource, preset: ItemPreset) => select(joinKeys(db, queryDb(db).k.selectFrom("items as i"), keys, "i"), qualified("i", presetColumns(preset)));
+
+/** Adds the rows of itemsQuery to `out`, by ref. */
+export function itemsFrom<P extends ItemPreset>(rows: readonly unknown[], out = new Map<RefKey, ItemOf<P>>()): Map<RefKey, ItemOf<P>> {
+  for (const r of rows as ItemRef[]) out.set(refKey(r.repo, Number(r.number)), r as ItemOf<P>);
   return out;
 }
 
@@ -76,23 +85,39 @@ export async function loadOpenNumbers(db: Db, repos: string[], kind?: ItemKind):
 /** The `pr` preset joined to `pr_checks`; `checks.checks` text only when `overall` is failure. */
 export async function loadPrMirror(db: Db, keys: KeySource): Promise<Map<RefKey, PrMirror>> {
   const q = queryDb(db);
+  const parts = await Promise.all(keyChunks(keys).map((k) => q.all(prMirrorQuery(db, k), { label: "mirror.loadPrMirror" })));
+  const out = new Map<RefKey, PrMirror>();
+  for (const rows of parts) prMirrorFrom(rows, out);
+  return out;
+}
+
+const SENSITIVE = ["head", "base", "rules", "reasons", "at", "unread", "barred"] as const;
+
+/** loadPrMirror's statement for one chunk of keys. */
+export function prMirrorQuery(db: Db, keys: KeySource) {
+  const q = queryDb(db);
   const itemCols = presetColumns("pr");
-  const parts = await Promise.all(keyChunks(keys).map((k) => q.all(
-    joinKeys(db, q.k.selectFrom("items as i"), k, "i")
+  return joinKeys(db, q.k.selectFrom("items as i"), keys, "i")
       .leftJoin("pr_checks as pc", (j) => j.onRef("pc.repo", "=", "i.repo").onRef("pc.number", "=", "i.number"))
+      .leftJoin("sensitive_answers as sa", (j) => j.onRef("sa.repo", "=", "i.repo").onRef("sa.number", "=", "i.number"))
       .select((eb) => [
+        ...SENSITIVE.map((c) => eb.ref(`sa.${c}`).as(`s_${c}`)),
         ...qualified("i", itemCols).map((c) => eb.ref(c as "i.repo").as(`i_${c.slice(2)}`)),
         eb.ref("pc.head_oid").as("c_head_oid"), eb.ref("pc.state").as("c_state"), eb.ref("pc.is_draft").as("c_is_draft"), eb.ref("pc.overall").as("c_overall"),
         eb.case().when("pc.overall", "in", ["failure", "pending"]).then(eb.ref("pc.checks")).end().as("c_checks"),
         eb.ref("pc.mergeable").as("c_mergeable"), eb.ref("pc.merge_state").as("c_merge_state"), eb.ref("pc.maintainer_can_modify").as("c_mcm"), eb.ref("pc.fetched_at").as("c_fetched_at"),
-      ]), { label: "mirror.loadPrMirror" })));
-  const out = new Map<RefKey, PrMirror>();
-  for (const rows of parts) for (const r of rows as Record<string, any>[]) {
+      ]);
+}
+
+/** Adds the rows of prMirrorQuery to `out`, by ref. */
+export function prMirrorFrom(rows: readonly unknown[], out = new Map<RefKey, PrMirror>()): Map<RefKey, PrMirror> {
+  const itemCols = presetColumns("pr");
+  for (const r of rows as Record<string, any>[]) {
     const item = Object.fromEntries(itemCols.map((c) => [c, r[`i_${c}`]])) as unknown as ItemOf<"pr">;
     const checks = r.c_overall === null || r.c_overall === undefined ? null
       : { repo: item.repo, number: item.number, head_oid: r.c_head_oid, state: r.c_state, is_draft: r.c_is_draft, overall: r.c_overall, checks: r.c_checks ?? null,
           mergeable: r.c_mergeable, merge_state: r.c_merge_state ?? null, maintainer_can_modify: r.c_mcm, fetched_at: r.c_fetched_at };
-    out.set(refKey(item.repo, item.number), { item, checks });
+    out.set(refKey(item.repo, item.number), { item, checks, sensitive: storedOf(Object.fromEntries(SENSITIVE.map((c) => [c, r[`s_${c}`]]))) });
   }
   return out;
 }
@@ -155,6 +180,16 @@ export async function searchItems(db: Db, search: string, opts: { repos?: string
     ref: refKey(r.repo, r.number), score: r.score,
     ...(opts.snippets ? { snippets: [r.title_snippet, r.body_snippet].filter((x): x is string => !!x && x.includes(MARKS.open)) } : {}),
   }));
+}
+
+/** The open PRs of `repo` that change one of these files at their current head, by file. One statement. */
+export async function openPrsChanging(db: Db, repo: string, paths: readonly string[]): Promise<Map<string, number[]>> {
+  if (!paths.length) return new Map();
+  const rows = await queryDb(db).all(queryDb(db).k.selectFrom("pr_files as f")
+    .innerJoin("items as i", (j) => j.onRef("i.repo", "=", "f.repo").onRef("i.number", "=", "f.number").onRef("i.head_oid", "=", "f.head"))
+    .select(["f.path", "f.number"]).where("f.repo", "=", repo).where("i.kind", "=", "pr").where("i.state", "=", "OPEN").where(kx.inList(db, "f.path", [...new Set(paths)]))
+    .orderBy("f.path").orderBy("f.number"), { label: "mirror.openPrsChanging" });
+  return new Map([...Map.groupBy(rows, (row) => row.path)].map(([path, all]) => [path, all.map((row) => Number(row.number))]));
 }
 
 /**

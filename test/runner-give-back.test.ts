@@ -6,6 +6,8 @@ import { mock } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { queryDb } from "../src/db/query-db.ts";
 import { dropSnapshotCache } from "../src/data/runners/snapshot-cache.ts";
+import { dropQueueCache } from "../src/data/runners/calls-shared.ts";
+import { loadCallPolls } from "../src/data/runners/calls-read.ts";
 import { DROP_DEDUPE_MS, DROP_LIMIT } from "../src/remote/cooloff.ts";
 import { GIVE_BACK_AFTER_MS, giveBackCheck } from "../src/runner/core-route.ts";
 import { both, NOW, seedCall, seedRunners } from "./data/runners-helpers.ts";
@@ -20,6 +22,9 @@ import { insertRun, insertTask, moveTask } from "../src/data/task/index.ts";
 import { InfraError } from "../src/effects/infra.ts";
 import { parseStatus, storeStatus } from "../src/remote/helpers.ts";
 import { queueView } from "../src/remote/queue-view.ts";
+import { noteRoomSeen } from "../src/data/runners/calls-queue.ts";
+import { unlease } from "../src/data/runners/calls-unlease.ts";
+import { withoutListen } from "./helpers/local-notify.ts";
 
 both("giveBackCheck: repeated not-ready give-backs cool the runner's credential off; a busy runner's waiting call is not given back", async ({ db }) => {
   const q = queryDb(db);
@@ -141,24 +146,34 @@ both("giveBackCheck: a runner that stops taking calls during a hold, or a hold t
   assert.match((await open(late + 2 * MIN + GIVE_BACK_AFTER_MS, 31 * MIN + GIVE_BACK_AFTER_MS)) ?? "", /quota-held/);
 });
 
-both("giveBackCheck: a hold's end reported by a runner of the login that would not take the turn (another harness, or without its tier) does not keep it", async ({ db }) => {
+both("giveBackCheck: a hold's end reported by a runner of the login that would not take the turn (another harness, without its tier, a helper too old for workspaces, or the credential that declined the call) does not keep it", async ({ db }) => {
   const q = queryDb(db);
   const HOLD = 30 * 60_000, MIN = 60_000, at = NOW, iso = (ms: number) => new Date(ms).toISOString();
-  // u0 and u1 each have a claude runner offering the top tier, held for its reserve with no known end.
-  const held = await seedRunners(db, 2);
+  // u0..u3 each have a claude runner offering the top tier, held for its reserve with no known end.
+  const held = await seedRunners(db, 4);
   await q.run(q.k.updateTable("main.remote_helpers").set({ readiness: "quota-held", until: null }).where("token_id", "in", held));
-  // Each login's second runner reports a login refresh that ends in 10 minutes: u0's runs codex, u1's is claude without the top tier.
-  const others = [{ login: "u0", harness: "codex", models: { top: "gpt-6-astra", small: "gpt-6-mini" } }, { login: "u1", harness: "claude", models: { small: "claude-haiku-4" } }];
+  // Each login's second runner reports a login refresh that ends in 10 minutes: u0's runs codex, u1's is claude without the top tier,
+  // u2's helper is too old for workspaces, and u3's is the credential that declined the call.
+  const others: { login: string; harness: string; models: Record<string, string>; helperVersion?: string; refused?: boolean }[] = [
+    { login: "u0", harness: "codex", models: { top: "gpt-6-astra", small: "gpt-6-mini" } },
+    { login: "u1", harness: "claude", models: { small: "claude-haiku-4" } },
+    { login: "u2", harness: "claude", models: { top: "claude-opus-4" }, helperVersion: "1.3.2" },
+    { login: "u3", harness: "claude", models: { top: "claude-opus-4" }, refused: true },
+  ];
+  const refusedByLogin = new Map<string, number>();
   for (const o of others) {
     const id = Number((await q.get(q.k.insertInto("main.mcp_tokens").values({ login: o.login, token_hash: `h2-${o.login}`, kind: "runner", created_at: "2026-05-01T00:00:00.000Z", expires_at: "2099-01-01T00:00:00.000Z" }).returning("id")))!.id);
+    if (o.refused) refusedByLogin.set(o.login, id);
     await q.run(q.k.insertInto("main.remote_helpers").values({ token_id: id, login: o.login, readiness: "login-refresh", until: iso(at + 10 * MIN), harness: o.harness, models: JSON.stringify(o.models),
-      reserve: JSON.stringify({ fiveHour: 20, weekly: 20 }), reported_at: at, slots: 3, busy: 0 }));
+      helper_version: o.helperVersion ?? null, reserve: JSON.stringify({ fiveHour: 20, weekly: 20 }), reported_at: at, slots: 3, busy: 0 }));
   }
   await q.run(q.k.updateTable("main.remote_helpers").set({ reported_at: at }).where("token_id", "in", held));
   dropSnapshotCache(db);
 
-  for (const login of ["u0", "u1"]) {
+  for (const login of ["u0", "u1", "u2", "u3"]) {
     const check = giveBackCheck(db, login, "org/b", "top", "slots", HOLD);
+    const refused = refusedByLogin.get(login) ?? null;
+    if (refused !== null) check.watch(1, null, refused);
     assert.equal(await check(at, 0), null, `${login}: the hold has just begun`);
     assert.equal(check.holding(), false, `${login}: no runner that takes the turn named an end`);
     assert.match((await check(at + GIVE_BACK_AFTER_MS, GIVE_BACK_AFTER_MS)) ?? "", /quota-held/, `${login}: given back by the 2-minute rule`);
@@ -166,7 +181,7 @@ both("giveBackCheck: a hold's end reported by a runner of the login that would n
   }
 });
 
-both("a bound call whose runner holds for its usage limit until a known time names that wait", async ({ db }) => {
+both("a bound call whose runner holds for its usage limit until a known time within the turn's queue limit names that wait", async ({ db }) => {
   const q = queryDb(db);
   await q.run(q.k.insertInto("main.access").values({ login: "olga", role: "operator" }));
   const tokenId = (await createToken(db, "olga", "helper", { kind: "runner" })).row.id;
@@ -181,6 +196,40 @@ both("a bound call whose runner holds for its usage limit until a known time nam
   const held = await why();
   assert.match(held, /olga's Task Runner \(usage limit until \d\d:\d\d UTC\)/, "the hold and when it ends");
   assert.doesNotMatch(held, /not ready/);
+  // An end past the turn's queue limit: the turn gives the call back instead of waiting, so the hold is not named.
+  await status({ readiness: "quota-held", until: new Date(Date.now() + 3 * 60 * 60_000).toISOString() });
+  const far = await why();
+  assert.match(far, /not ready/, "a hold ending hours away: the runner is not ready");
+  assert.doesNotMatch(far, /usage limit/);
+  // A sooner end reported by runners that would not take the turn (another harness, without its tier, a helper too old for workspaces, or the credential that declined the call) is not the turn's hold.
+  const otherRunners: readonly [string, { harness: string; models: Record<string, string>; helperVersion?: string; refused?: boolean }][] = [
+    ["codex", { harness: "codex", models: { top: "gpt-6-astra" } }],
+    ["haiku", { harness: "claude", models: { small: "claude-haiku-4" } }],
+    ["old-helper", { harness: "claude", models: { top: "opus" }, helperVersion: "1.3.2" }],
+    ["refused", { harness: "claude", models: { top: "opus" }, refused: true }],
+  ];
+  for (const [n, other] of otherRunners) {
+    const otherId = (await createToken(db, "olga", `helper-${n}`, { kind: "runner" })).row.id;
+    if (other.refused) {
+      await q.run(q.k.updateTable("main.remote_calls").set({ refused_token: otherId }).where("id", "=", id));
+      dropQueueCache(db);
+      assert.equal((await loadCallPolls(db, [id], Date.now())).get(id)?.queued?.refusedToken, otherId, "loadCallPolls reports refused_token on queued calls");
+    }
+    await storeStatus(db, otherId, "olga", parseStatus({ slots: 2, busy: 0, reserve: { fiveHour: 0, weekly: 0 }, harness: other.harness, models: other.models, ...(other.helperVersion && { helperVersion: other.helperVersion }), readiness: "quota-held", until: new Date(Date.now() + 20 * 60_000).toISOString() }));
+    const text = await why();
+    assert.match(text, /not ready/, `${n}: the hold the turn waits for ends hours away`);
+    assert.doesNotMatch(text, /usage limit/, `${n}: the other runner's end is not named`);
+    // When the runner that would take the turn has a hold within the limit, a sooner end on an excluded runner does not hide it.
+    await status({ readiness: "quota-held", until: new Date(Date.now() + 25 * 60_000).toISOString() });
+    const kept = await why();
+    assert.match(kept, /olga's Task Runner \(usage limit until \d\d:\d\d UTC\)/, `${n}: the taking runner's hold is still named`);
+    await status({ readiness: "quota-held", until: new Date(Date.now() + 3 * 60 * 60_000).toISOString() });
+    if (other.refused) {
+      await q.run(q.k.updateTable("main.remote_calls").set({ refused_token: null }).where("id", "=", id));
+      dropQueueCache(db);
+    }
+    await storeStatus(db, otherId, "olga", parseStatus({ slots: 2, busy: 0, reserve: { fiveHour: 0, weekly: 0 }, harness: other.harness, models: other.models, readiness: "paused" }));
+  }
 });
 
 both("a turn whose bound runner stays full until its queue limit is given back and retried at once; one whose runner had room ends at the wait limit naming its state", async ({ db }) => {
@@ -277,7 +326,8 @@ both("a push check whose bound runner stays full until its queue limit, or is of
     const check = (task: Awaited<ReturnType<typeof running>>) => {
       const s = { done: false };
       started.push(s);
-      return askTaskRunner(db, task, PUSH_CHECK_ID,
+      // Polled: the offline rule below is made due by the clock moved by hand, which a wait on wakes (read at its fallback) does not follow.
+      return askTaskRunner(withoutListen(db), task, PUSH_CHECK_ID,
         [{ ref: `org/b#${task.item.number}`, kind: "conflict", scope: "Resolve the conflict.", title: "t", files: [{ path: "a.ts", status: "modified" }], diff: "+x\n" }], "push check")
         .then(() => null, (x: unknown) => x)
         .finally(() => { s.done = true; });
@@ -321,9 +371,10 @@ both("a push check whose bound runner stays full until its queue limit, or is of
       const offlineId = await queuedCheck();
       while (!done && shift < PUSH_CHECK_QUEUE_WAIT_MS) {
         shift += 5_000;
-        await sleep(20);
+        // Past the rule's time the clock goes slower, so a slow machine's check looks before the queue limit.
+        await sleep(shift < GIVE_BACK_AFTER_MS ? 20 : 300);
       }
-      for (let i = 0; i < 500 && !done; i++) await sleep(10);
+      for (let i = 0; i < 6_000 && !done; i++) await sleep(10);
       assert.ok(shift >= GIVE_BACK_AFTER_MS, "not given back before the runner was offline for GIVE_BACK_AFTER_MS");
       assert.ok(shift < PUSH_CHECK_QUEUE_WAIT_MS, "given back before the queue limit");
       assert.ok(out instanceof InfraError && out.layer === "runner", `a runner infra error, not ${String(out)}`);
@@ -344,4 +395,74 @@ both("a push check whose bound runner stays full until its queue limit, or is of
     }
     allocation.pollMs = poll;
   }
+});
+
+both("a turn whose runner had room before its job parked ends at the wait limit naming its state, not as stayed full; one full in both runs is still given back", async ({ db }) => {
+  const q = queryDb(db);
+  const HOLD = 30 * 60_000, LIMIT = 5 * 60_000, poll = allocation.pollMs;
+  allocation.pollMs = 10;
+  try {
+    const [fullToken, roomy] = await seedRunners(db, 2);
+    // Fresh in real time, since awaitCall reads Date.now(): u0's one slot runs another call; u1 claims nothing while it has room.
+    const fresh = async (u1Idle: boolean) => {
+      const now = Date.now();
+      await q.run(q.k.updateTable("main.remote_helpers").set({ reported_at: now, ...(u1Idle && { idle_claim_at: now }) }).where("token_id", "=", roomy!));
+      await q.run(q.k.updateTable("main.remote_helpers").set({ reported_at: now }).where("token_id", "=", fullToken!));
+      await q.run(q.k.updateTable("main.remote_calls").set({ heartbeat_at: now, leased_at: now - 5000 }).where("state", "=", "leased"));
+      dropSnapshotCache(db);
+    };
+    await q.run(q.k.updateTable("main.remote_helpers").set({ slots: 1 }).where("token_id", "=", fullToken!));
+    await seedCall(db, { state: "leased", tokenId: fullToken!, userLogin: "u0", tier: "top" });
+    const turn = async (login: string) => await enqueueCall(db, { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", items: [{ repo: "org/b", number: 1 }], level: 0, maxAttempts: 1, forLogin: login, boundSlot: true,
+      bundle: { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 3600, maxTurns: null, stdin: "x", system: null, mounts: [], mcpServers: [], keepSession: false, hints: {} } });
+    const parked = new Error("parked");
+    // Each run of the turn makes a fresh check, as turnCall does; the first parks its job while the call waits.
+    const run = async (id: number, login: string, park: boolean) => {
+      const check = giveBackCheck(db, login, "org/b", "top", "slots", HOLD);
+      const out = await awaitCall(db, id, { log: () => {}, maxWaitMs: LIMIT, giveBack: check, ...(park && { park: async () => { throw parked; } }) }).then(() => null, (x: unknown) => x);
+      return { check, out };
+    };
+    const pastLimit = async (id: number) => await q.run(q.k.updateTable("main.remote_calls").set({ queued_ms: LIMIT + 60_000 }).where("id", "=", id));
+
+    await fresh(true);
+    const roomCall = await turn("u1"), fullCall = await turn("u0");
+    assert.equal((await run(roomCall, "u1", true)).out, parked, "u1 had room: the wait parks");
+    assert.equal((await run(fullCall, "u0", true)).out, parked, "u0 is full: the wait parks");
+
+    // u1 is full by the time the resumed runs reach the limit.
+    await q.run(q.k.updateTable("main.remote_helpers").set({ slots: 1 }).where("token_id", "=", roomy!));
+    await seedCall(db, { state: "leased", tokenId: roomy!, userLogin: "u1", tier: "top" });
+    await pastLimit(roomCall);
+    await pastLimit(fullCall);
+    await fresh(false);
+
+    const room = await run(roomCall, "u1", false);
+    assert.ok(room.out instanceof WaitLimitError, `the wait limit, not ${String(room.out)}`);
+    assert.ok(room.out.message.startsWith(CALL_WAIT_LIMIT));
+    assert.match(room.out.message, /u1's runner: (busy|at-limit)/, "it names the state at the last look");
+    assert.equal(room.check.full(), false, "the room seen before the park counts");
+    assert.equal(await q.get(q.k.selectFrom("main.remote_runner_cooloffs").select("token_id").where("token_id", "=", roomy!)), undefined, "no cool-off");
+
+    const stayed = await run(fullCall, "u0", false);
+    assert.ok(stayed.out instanceof GivenBackError, `given back, not ${String(stayed.out)}`);
+    assert.match(stayed.out.message, /u0's Task Runner stayed full/);
+    assert.equal(await q.get(q.k.selectFrom("main.remote_runner_cooloffs").select("token_id").where("token_id", "=", fullToken!)), undefined, "a full runner does not cool off");
+  } finally {
+    allocation.pollMs = poll;
+  }
+});
+
+both("the room a look saw is kept only while the call waits in the queue: a claim in between leaves it empty and a requeue clears it", async ({ db }) => {
+  const q = queryDb(db);
+  const stamp = async (id: number) => (await q.get(q.k.selectFrom("main.remote_calls").select("room_seen_at").where("id", "=", id)))!.room_seen_at;
+  const [token] = await seedRunners(db, 1);
+  const id = await seedCall(db, { tier: "top" });
+  await noteRoomSeen(db, id, NOW);
+  assert.notEqual(await stamp(id), null, "a queued call keeps the look");
+  await q.run(q.k.updateTable("main.remote_calls").set({ state: "leased", token_id: token!, user_login: "u0", leased_at: NOW, heartbeat_at: NOW, lease_secret_hash: "h", room_seen_at: null }).where("id", "=", id));
+  await noteRoomSeen(db, id, NOW + 1000);
+  assert.equal(await stamp(id), null, "a look that raced the claim stamps nothing");
+  await q.run(q.k.updateTable("main.remote_calls").set({ room_seen_at: NOW }).where("id", "=", id));
+  assert.equal(await unlease(db, { id, runId: null, hash: "h" }, "released", NOW + 2000), true);
+  assert.equal(await stamp(id), null, "a requeued call is judged afresh");
 });

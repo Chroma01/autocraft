@@ -76,6 +76,13 @@ test("a red car and the car built on it do not land; the next car leaves without
   assert.equal(plan.next?.at, null);
 });
 
+test("a car that passed and is held has no landing time; the car above it, which carries it, has its own", () => {
+  const held: PlanCar = { id: 1, phase: "green", openedAt: at(-40), ciStartedAt: at(-38), checks: [check("build", -38, -28)], wait: { kind: "held" } };
+  const plan = planLandings({ now: NOW, ciMs: CI_MS, landed: HISTORY, cars: [held, running(2, [check("build", -5, null)])], wait: null });
+  assert.equal(plan.cars.get(1), null);
+  assert.ok(plan.cars.get(2));
+});
+
 test("with every CI run in use, the next car leaves when the first car lands and lands after the last one", () => {
   const plan = planLandings({
     now: NOW, ciMs: CI_MS, landed: HISTORY,

@@ -30,6 +30,8 @@ export type NewCall = {
   workspaceId?: number;
   /** The repos a Task Runner's user needs write permission on, stored for the call (remote_calls.repos); absent: its items' repos and its job's repo. */
   repos?: string[];
+  /** With forLogin: a restricted review's call, which that user's restricted Task Runner may lease (src/remote/restricted.ts); a follow-up keeps its parent's. */
+  restricted?: boolean;
 };
 /**
  * What a follow-up turn's resume reads of its parent call: its end, its harness session id, the Task Runner login and credential
@@ -56,6 +58,10 @@ export type QueuedCall = {
   cls: number; repo: string | null;
   /** A workspace session's call, which only the claude harness takes (src/remote/calls.ts leaseOne); absent where it was not read. */
   workspace?: boolean;
+  /** A turn of an item session (`remote_calls.item_session`), which the no-taker sweep keeps for its runner's known hold; absent where it was not read. */
+  itemSession?: boolean;
+  /** A call of a restricted review's run (`remote_calls.restricted`), the only kind a restricted Task Runner leases (src/remote/restricted.ts). */
+  restricted?: true;
 };
 /** `calls` holds the follow-ups first (oldest first), then the other calls oldest first; the pure `sortQueue` of feature code puts them in claim order. */
 export type QueueSnapshot = { signature: string; calls: QueuedCall[]; running: { repoN: Map<string, number>; stepN: Map<string, number> } };
@@ -64,11 +70,23 @@ export type PollRow = {
   consumedAt: number | null; usage: string | null; turns: number | null; sessionId: string | null;
   /** A failed call its helper stopped at a progress limit: JSON {limit, lastText} (remote_calls.stop). */
   stop: string | null;
+  /** A done call: the model id its Task Runner reported (agent_runs.reported_model). */
+  reportedModel: string | null;
+  /** When it ended (ms); null while it is open. */
+  endedAt: number | null;
 };
-/** `parentLive`: for a queued follow-up, the helper that ran its parent holds a lease that heartbeats or reported its status lately (STATUS_FRESH_MS). */
-/** The waits' fields of a queued call; `repos` are the repos of its items and its own repo, as in QueuedCall. */
-export type QueuedWait = { parentId: number | null; queuedMs: number; queuedSince: number | null; since: number; promptId: string; tier: Tier; repos: string[] };
-export type CallPoll = { call: PollRow | null; liveness: { alive: boolean; since: number }; lost: boolean; gone: boolean; parentLive: boolean; queued: QueuedWait | null };
+/**
+ * The waits' fields of a queued call; `repos` are the repos of its items and its own repo, as in QueuedCall; `roomSeenAt`: when a
+ * give-back check first found its bound login able to take it or not full (`room_seen_at`), else null; `refusedToken`: the runner
+ * token whose model declined the call (`refused_token`), else null.
+ */
+export type QueuedWait = { parentId: number | null; queuedMs: number; queuedSince: number | null; since: number; promptId: string; tier: Tier; repos: string[]; roomSeenAt: number | null; refusedToken: number | null };
+/**
+ * `parentLive`: for a queued follow-up, the helper that ran its parent holds a lease that heartbeats or reported its status lately
+ * (STATUS_FRESH_MS). `parentSlotBusy`: for a queued follow-up, another lease of that helper runs in the path root its parent ran in
+ * (a macOS slot, whose claims alone offer the session), so the follow-up waits for that lease to end.
+ */
+export type CallPoll = { call: PollRow | null; liveness: { alive: boolean; since: number }; lost: boolean; gone: boolean; parentLive: boolean; parentSlotBusy: boolean; queued: QueuedWait | null };
 
 export type UserSettings = {
   reserve: Reserve; repos: string[]; interactiveSlots: number | null; manualOnly: boolean;
@@ -89,6 +107,11 @@ export type RunnerRow = {
   maxCalls: number;
   /** Leases outside the own lane. */
   leased: number; ownLaneLeased: number; beatAt: number | null;
+  /**
+   * A restricted Task Runner's credential (src/remote/restricted.ts): its `role` is null whatever its login's access row says, so it
+   * takes no call by any rule but its own, and the snapshot keeps it apart (RunnerSnapshot.restricted).
+   */
+  restricted?: true;
   /**
    * Of `leased`, those of background calls: bound to nobody (no for_login, no fallback_login) and off the Interactive slots, such
    * as classify, duplicates and the self-eval. A person's queued core task is bound past them: its call then ranks ahead of every
@@ -113,7 +136,18 @@ export type RunnerSnapshot = {
   denied: ReadonlySet<string>;
   /** Leases by user outside the own lane (`leased`), of them those of calls bound to the user (`bound`: NewCall.forLogin), and own-lane interactive ones. */
   leasedByLogin: Map<LowerLogin, LoginLeases>; started: StartedWork;
+  /**
+   * The restricted Task Runners (src/remote/restricted.ts), apart from `runners`, so no routing, room or listing of shared runners sees
+   * them; absent: none read. `reviewMarks`: the review-channel mark of each item whose review a review channel started, by `repo#number`.
+   */
+  restricted?: RunnerRow[]; reviewMarks?: ReadonlyMap<string, ReviewChannelMark>;
 };
+/**
+ * An item's review-channel mark (data/discord reviewChannelMarks): who started its review there, and when. `counted`: whether that start
+ * counts toward its poster's daily limit of reviews on shared Task Runners (`discord_review_starts.shared`; true when its row is older
+ * than the limit's window, where it would count for nothing); `used`: how many of the poster's starts in the window count.
+ */
+export type ReviewChannelMark = { login: string; at: string; counted?: boolean; used?: number };
 export type LiveLease = {
   id: number; jobId: number | null; runId: number | null; login: string; promptId: string; items: ItemRef[]; repo: string | null; root: string | null;
   /** The repos the call names for eligibility (callRepos): its stored list, else its items' repos and its job's repo. */
@@ -124,6 +158,8 @@ export type LiveLease = {
   leaseTimeoutMs: number | null; startedAt: number | null;
   /** The call's own time limit (`timeout_ms`, the bundle's cap). */
   timeoutMs: number;
+  /** Whether the call is a workspace session call (workspace_id set or referenced by workspaces.remote_call_id). */
+  workspace: boolean;
 };
 export type HelperInfo = {
   tokenId: number; label: string | null; readiness: Readiness | null; until: string | null; reason: string | null; fresh: boolean; lastSeen: string | null;
@@ -133,6 +169,8 @@ export type HelperInfo = {
   busy: number | null; lastError: { text: string; at: string } | null;
   /** The runner's Max calls at once. */
   maxCalls: number;
+  /** A Task Runner (taskRunnerOf); false: a CLI login. */
+  taskRunner: boolean;
 };
 
 export type ClaimCaller = { tokenId: number; login: string; role: Role; claimId?: string };
@@ -154,6 +192,8 @@ export type LeaseRequest = {
   caps: { perRunner: number | null; interactive: number | null };
   /** The call is for work the caller started or approved: checked in the lease statement; else the Manual only rules apply. */
   started: boolean;
+  /** A restricted Task Runner's lease (src/remote/restricted.ts): only a call marked restricted, and bound to the caller, is taken. */
+  restricted?: boolean;
   /** With `started`, or for a call bound to another person: the runner credentials whose reported model serves the call's tier. */
   tierTokens?: readonly number[];
   clearIdle: boolean; source: LeaseSource;

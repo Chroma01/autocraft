@@ -1,9 +1,10 @@
 // The self-evaluation's detectors: deterministic rules over what the records show, each yielding candidate groups keyed by
 // the cause (never by an item), with their evidence. Pure: the facts come from src/data/eval, the health checks from the caller.
 import { createHash } from "node:crypto";
+import { WARM_STEP } from "../data/build/index.ts";
 import type { EvalEvidence, EvalFacts, MonitorFacts } from "../data/eval/index.ts";
 import { PACED_SUMMARY } from "../data/jobs/index.ts";
-import { SOURCE_SIZE_LAYER } from "../data/task/index.ts";
+import { CANCELLED_LAYER, SOURCE_SIZE_LAYER } from "../data/task/index.ts";
 import { GIVEN_BACK, INFRA_BACKOFF_MS } from "../task/contract.ts";
 import { DETECTOR_RULES, type Detector } from "./rules.ts";
 
@@ -135,7 +136,7 @@ export function detect(x: DetectInput): Group[] {
   for (const [k, rows] of groupBy(failed, (j) => `${j.step}\u0000${normalizeError(j.error!)}`)) {
     if (rows.length < L.failuresPerDay) continue;
     const [step, norm] = k.split("\u0000") as [string, string];
-    for (const j of rows) collect(out, `job-failed:${step}:${hash8(norm)}`, "step-failing", { id: `job:${j.id}`, at: j.endedAt, note: `${step} failed`, detail: j.error!.slice(0, 200) });
+    for (const j of rows) collect(out, `job-failed:${step}:${hash8(norm)}`, "step-failing", { id: `job:${j.id}`, at: j.endedAt, note: `${step} failed`, detail: j.error!.slice(0, 200), ...(j.repo && { repo: j.repo }) });
   }
   // A job that ended waiting for the GitHub write budget left its work for a later job: it was held back, not idle.
   const idleJobs = f.endedJobs.filter((j) => j.state === "done" && j.repo !== null && j.items === 0 && j.acted === 0 && !j.summary?.startsWith(PACED_SUMMARY) && Date.parse(j.endedAt) >= day);
@@ -194,15 +195,19 @@ export function dur(ms: number): string {
   return m < 90 ? `${m} min` : `${Math.floor(m / 60)} h ${m % 60} min`;
 }
 
-/** One pod as its phase rows show it: when it was made, scheduled, had its sandbox and was ready, and its containers in start order. */
-type Pod = { pod: string; createdAt: number; stage: number | null; scheduled: number | null; sandbox: number | null; ready: number | null; seeded: number[]; containers: { name: string; start: number; end: number | null }[] };
+/**
+ * One pod as its phase rows show it: when it was made, scheduled, had its sandbox and was ready, and its containers in start order.
+ * `createdAt` is Kubernetes' creation time once recorded (whole seconds); `launched` is when the launcher made it, in its own clock
+ * with milliseconds, so it orders the pod against the claim.
+ */
+type Pod = { pod: string; createdAt: number; launched: number; stage: number | null; scheduled: number | null; sandbox: number | null; ready: number | null; seeded: number[]; containers: { name: string; start: number; end: number | null }[] };
 
 /** The pods of one build task or workspace, in creation order. */
 function podsOf(phases: readonly Phase[]): Pod[] {
   const by = new Map<string, Pod>();
   for (const p of phases) {
     const k = `${p.pod}\u0000${p.podCreatedAt}`;
-    const pod = by.get(k) ?? by.set(k, { pod: p.pod, createdAt: Date.parse(p.podCreatedAt), stage: p.stage, scheduled: null, sandbox: null, ready: null, seeded: [], containers: [] }).get(k)!;
+    const pod = by.get(k) ?? by.set(k, { pod: p.pod, createdAt: Date.parse(p.podCreatedAt), launched: Date.parse(p.podCreatedAt), stage: p.stage, scheduled: null, sandbox: null, ready: null, seeded: [], containers: [] }).get(k)!;
     const at = Date.parse(p.startedAt);
     if (p.phase === "created") pod.createdAt = at;
     else if (p.phase === "scheduled") pod.scheduled = at;
@@ -253,8 +258,14 @@ const givenBack = (r: Run): boolean => r.endKind === "infra" && r.layer === "run
 /** A run that ended at the source size limit: the task waits for the limit or the head to change, so it is neither a failure nor a retry. */
 const sourceSize = (r: Run): boolean => r.endKind === "infra" && r.layer === SOURCE_SIZE_LAYER;
 
-/** A run that ended because its task was cancelled: the runner layer's end for a stopped job (src/runner/core-steps.ts). */
-const stopped = (r: Run): boolean => r.endKind === "infra" && r.layer === "runner" && (r.error ?? "").startsWith("the job was stopped:");
+/**
+ * A run that ended because its task was cancelled (CANCELLED_LAYER), or because its job was stopped: the runner layer's end for a
+ * stopped job, which older releases also wrote for a cancelled task (src/runner/core-steps.ts).
+ */
+const stopped = (r: Run): boolean => r.endKind === "infra" && (r.layer === CANCELLED_LAYER || (r.layer === "runner" && (r.error ?? "").startsWith("the job was stopped:")));
+
+/** A run that ended at a head the PR had left: the work of the new head supersedes it, as the retry rule counts it (no try). */
+const superseded = (r: Run): boolean => r.endKind === "infra" && r.moved;
 
 /**
  * Whether a given-back run counts as a failure of its step. The designed hand-off re-queues the task at once (src/task/retry.ts),
@@ -294,7 +305,7 @@ function taskRunDetectors(out: Map<string, Group>, f: Facts, day: number, now: n
     runs.forEach((r, i) => place.set(r, { runs, i }));
   }
   const failed = f.taskRuns.filter((r) => r.error && r.endedAt && Date.parse(r.endedAt) >= day && (r.endKind === "infra" || r.outcome === "failed")
-    && !stopped(r) && !sourceSize(r) && (!givenBack(r) || giveBackCounts(place.get(r)!.runs, place.get(r)!.i, now)));
+    && !stopped(r) && !sourceSize(r) && !superseded(r) && (!givenBack(r) || giveBackCounts(place.get(r)!.runs, place.get(r)!.i, now)));
   for (const [k, rows] of groupBy(failed, (r) => `${r.kind}\u0000${normalizeError(r.error!)}`)) {
     if (rows.length < L.failuresPerDay) continue;
     const [kind, norm] = k.split("\u0000") as [string, string];
@@ -304,7 +315,7 @@ function taskRunDetectors(out: Map<string, Group>, f: Facts, day: number, now: n
     const rows = all.filter((r) => !sourceSize(r));
     if (rows.length < L.taskRunsPerDay) continue;
     for (const r of rows) {
-      const end = r.endedAt === null ? "running" : r.endKind === "infra" ? `infrastructure failure${r.layer ? ` (${r.layer})` : ""}` : r.outcome ?? "ended";
+      const end = r.endedAt === null ? "running" : r.endKind === "infra" && r.layer === CANCELLED_LAYER ? "cancelled" : superseded(r) ? "superseded by a new head" : r.endKind === "infra" ? `infrastructure failure${r.layer ? ` (${r.layer})` : ""}` : r.outcome ?? "ended";
       collect(out, `retries:${r.kind}`, "retries", { id: `run:${r.id}`, at: r.claimedAt, note: `${r.kind} task ${r.taskId} try ${r.try}: ${end} (${rows.length} runs of this task in 24 h)`, ref: runRef(r) });
     }
   }
@@ -312,11 +323,13 @@ function taskRunDetectors(out: Map<string, Group>, f: Facts, day: number, now: n
 
 /**
  * Build tasks over 15 minutes and 1.5 times the 7-day median of the builds of their repo and step with the same plan (the same set
- * of planned step names, so a run with an extra step is not measured against runs without it), with where the time went.
+ * of planned step names, so a run with an extra step is not measured against runs without it), with where the time went. Warm
+ * producer builds (`WARM_STEP`) are left out: no PR or merge car waits on them, and their time depends on what changed on the default
+ * branch (such as a lockfile rebuild).
  */
 function ciSlow(out: Map<string, Group>, f: Facts, now: number): void {
   const L = EVAL_LIMITS, day = now - 24 * HOUR;
-  const ran = f.builds.filter((b) => (b.state === "done" || b.state === "failed") && b.claimedAt !== null && b.endedAt !== null);
+  const ran = f.builds.filter((b) => b.step !== WARM_STEP && (b.state === "done" || b.state === "failed") && b.claimedAt !== null && b.endedAt !== null);
   const total = (b: (typeof ran)[number]): number => Date.parse(b.endedAt!) - Date.parse(b.queuedAt);
   const phases = phasesBy(f, "build");
   for (const [, rows] of groupBy(ran, (b) => `${b.repo}\u0000${b.step}\u0000${[...new Set(b.plan)].sort().join("\u0001")}`)) {
@@ -326,11 +339,14 @@ function ciSlow(out: Map<string, Group>, f: Facts, now: number): void {
       const t = total(b);
       if (Date.parse(b.endedAt!) < day || t <= L.ciSlowMinMs || t <= L.ciSlowFactor * med) continue;
       const claimed = Date.parse(b.claimedAt!);
-      const parts = [`queued → claimed ${dur(claimed - Date.parse(b.queuedAt))}`];
       const pods = podsOf(phasesOf(phases, b.id));
+      // Ordered by the launcher's own time: Kubernetes' whole-second creation time puts a pod made in its claim's second before it.
+      const requeued = pods.some((p) => p.launched < claimed);
+      const claimLabel = requeued ? "last claim" : "claimed";
+      const parts = [`queued → ${claimLabel} ${dur(claimed - Date.parse(b.queuedAt))}`];
       if (pods.length) {
-        const first = pods[0]!;
-        if (first.scheduled !== null) parts.push(`claimed → first pod scheduled ${dur(first.scheduled - claimed)}`);
+        const first = requeued ? pods.find((p) => p.launched >= claimed) : pods[0];
+        if (first && first.scheduled !== null) parts.push(`${claimLabel} → first pod scheduled ${dur(first.scheduled - claimed)}`);
         const nodeWait = pods.reduce((n, p) => n + (p.scheduled === null ? 0 : Math.max(0, p.scheduled - p.createdAt)), 0);
         const pulls = pods.reduce((n, p) => n + startWaits(p).reduce((m, w) => m + w.ms, 0), 0);
         parts.push(`${plural(pods.length, "pod")}: waiting for a node ${dur(nodeWait)}, image pulls and container starts ${dur(pulls)}`);

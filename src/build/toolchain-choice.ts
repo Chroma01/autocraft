@@ -14,6 +14,7 @@ import type { Db } from "../db/index.ts";
 import { readConfig, saveSettings } from "../data/control/index.ts";
 import { loadRepoToolchains, type StoredToolchain } from "../data/build/index.ts";
 import { listEnvs } from "./envs.ts";
+import type { BuildEnv } from "../../web/src/api/types.ts";
 import { isNodeToolchain, NODE_GATE_SCRIPTS, nodePlan } from "../worker/node.ts";
 import { rustPlan } from "../worker/rust.ts";
 import type { TaskStep } from "../worker/types.ts";
@@ -188,8 +189,13 @@ export const buildTestPlanOf = (c: Pick<ToolchainChoice, "toolchain" | "scripts"
  * only that environment's (a workspace or fetch pod looks its image up there).
  */
 export async function availableToolchains(db: Db, envId?: string): Promise<Set<string>> {
+  return toolchainsOf(await listEnvs(db), envId);
+}
+
+/** availableToolchains of environments `envs` (as listEnvs gives them). Pure. */
+export function toolchainsOf(envs: readonly BuildEnv[], envId?: string): Set<string> {
   const out = new Set<string>();
-  for (const e of await listEnvs(db)) {
+  for (const e of envs) {
     if (!e.enabled || e.settings?.warmWriter || (envId !== undefined && e.id !== envId)) continue;
     for (const [t, img] of Object.entries(e.settings?.toolchainImages ?? {})) if (img) out.add(t);
     for (const t of e.capabilities?.toolchains ?? []) out.add(t);
@@ -202,9 +208,7 @@ export async function repoToolchains(db: Db, repos: readonly string[], available
   const names = [...new Set(repos)];
   const out = new Map<string, ToolchainChoice>();
   if (!names.length) return out;
-  const reads = await loadRepoToolchains(db, names);
-  const cfg = await readConfig(db, names.map((r) => `toolchain:${r}`));
-  const have = available ?? await availableToolchains(db);
+  const [reads, cfg, have] = await db.together(() => Promise.all([loadRepoToolchains(db, names), readConfig(db, names.map((r) => `toolchain:${r}`)), available ?? availableToolchains(db)]));
   for (const r of names) out.set(r, chooseToolchain(reads.get(r) ?? null, cfg.repo(r).toolchain, have));
   return out;
 }

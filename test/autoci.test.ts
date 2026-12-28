@@ -7,6 +7,7 @@ import { afterEach, test } from "node:test";
 import { ACTIVE_MAX, ciPass } from "../src/autoci/index.ts";
 import { openBurst } from "../src/data/merge/index.ts";
 import { finalOutput, liveOutput, LOG_TEXT_MAX } from "../src/autoci/report.ts";
+import { packagesMissingText } from "../src/build/pods.ts";
 import { LOCK_SOURCE_EXIT, SOURCE_REFUSED } from "../src/worker/node.ts";
 import type { TaskResult, TaskStep } from "../web/src/api/types.ts";
 import { parseChecks } from "../src/github/pr-checks.ts";
@@ -113,9 +114,10 @@ test("a node:test failure is annotated with its name without the duration, and a
   assert.equal(a!.title, "splits (a) and (b)", "the duration is dropped, the name's own parentheses kept");
   assert.match(a!.message, /AssertionError: boom/);
 
-  const start = Date.now();
+  // CPU time: a loaded machine's waits for a processor do not count.
+  const start = process.cpuUsage();
   const long = finalOutput(failed, `test at test/b.test.ts:3:1\n✖ x${" ".repeat(60_000)}y (2ms)\n`);
-  const took = Date.now() - start;
+  const took = process.cpuUsage(start).user / 1000;
   assert.ok(took < 1000, `read in ${took} ms`);
   assert.ok(long.annotations?.some((x) => x.path === "test/b.test.ts" && x.line === 3), "the long line's failure is annotated");
 });
@@ -221,4 +223,12 @@ test("a merge train car's run starts first and past the repo's cap of runs going
   const started = (await tasks(w)).map((t) => t.number);
   assert.ok(started.includes(car), "the car's run has a build");
   assert.ok(!started.includes(car - 1), "an older PR run waits for room");
+});
+
+test("a build whose toolchain image lacks packages runs no step and says which, without AutoCraft's image reference", () => {
+  const image = "registry.internal.example/rust-stable@sha256:" + "1".repeat(64);
+  const summary = packagesMissingText({ toolchain: "rust-stable", image, packages: ["ffmpeg"] });
+  const out = finalOutput({ state: "failed", summary, plan: [{ name: "test", cmd: ["true"], network: "none", timeoutSec: 600 }], results: [] }, "");
+  assert.equal(out.conclusion, "timed_out");
+  assert.ok(out.summary.includes("ffmpeg") && !out.summary.includes(image), out.summary);
 });

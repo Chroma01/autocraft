@@ -9,7 +9,7 @@
 // length, never sooner than MIN_LEFT from now. A check the history has on most cars that did not report yet (tests after a build)
 // ends after the latest running one plus its usual length. The car lands one merge pass after its last check ends. A car being built
 // starts its CI after the usual build time; a car with nothing left to wait on lands on the next pass. A red car, and every car
-// built on it, does not land as it is. Without history, the repo's CI time stands in for the checks. No car lands before the car below it.
+// built on it, does not land as it is; nor does a car that passed and is held (car-feed.ts CarWait). Without history, the repo's CI time stands in for the checks. No car lands before the car below it.
 //
 // The next car leaves when the close rule's wait ends (quiet, hold, pace: their `until`; slots: the first running car landing; now:
 // the next pass) and lands after its usual build time, car run and a merge pass; the value test and a repin have no end time, so neither does that car.
@@ -31,7 +31,7 @@ const EXPECTED_SHARE = 0.5;
 /** A landed car as the history reads it. */
 export type LandedCar = { createdAt: string; prAt: string | null; checks: readonly CarCheck[] };
 /** A car in flight as the plan reads it (a CarLine's fields; its phase is queue-view.ts CarPhase, spelled out so the web project does not reach that file). */
-export type PlanCar = { id: number; phase: "building" | "running" | "green" | "failed" | "culprit" | "fixing"; openedAt: string; ciStartedAt: string | null; checks: readonly CarCheck[] };
+export type PlanCar = { id: number; phase: "building" | "running" | "green" | "failed" | "culprit" | "fixing"; openedAt: string; ciStartedAt: string | null; checks: readonly CarCheck[]; wait?: { kind: string } };
 
 /**
  * When a car lands: `at` the estimate (p50), `late` the late case (p90). `from`: its CI start, or when it is expected to start while it
@@ -155,7 +155,7 @@ function carLanding(h: History, c: PlanCar, now: number): Est | null {
 const iso = (t: number) => new Date(t).toISOString();
 
 /**
- * Each car's landing (null: it is red and does not land as it is), bottom first, and the next car's. `wait` is the close rule's wait
+ * Each car's landing (null: it is red or held, and does not land as it is), bottom first, and the next car's. `wait` is the close rule's wait
  * for the queued PRs in no car (closeWaitNow). Pure.
  */
 export function planLandings(input: { now: Date; ciMs: number; landed: readonly LandedCar[]; cars: readonly PlanCar[]; wait: { close: true } | { close: false; wait: CloseWait | null } | null }): LandingPlan {
@@ -167,6 +167,11 @@ export function planLandings(input: { now: Date; ciMs: number; landed: readonly 
   // A car built on a red car carries its failure: neither lands as it is.
   let red = false;
   for (const c of input.cars) {
+    // Nobody knows when what holds it ends. A car above it may still land, and carries it.
+    if (c.wait?.kind === "held") {
+      out.set(c.id, null);
+      continue;
+    }
     const l = red ? null : carLanding(h, c, now);
     if (!l) {
       red = true;

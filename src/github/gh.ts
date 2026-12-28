@@ -10,8 +10,8 @@ export async function ghExec(args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
     const p = spawn("gh", args, { stdio: ["ignore", "pipe", "pipe"], ...(env ? { env } : {}) });
     let out = "", err = "";
-    p.stdout.on("data", (d) => (out += d));
-    p.stderr.on("data", (d) => (err += d));
+    p.stdout.setEncoding("utf8").on("data", (d) => (out += d));
+    p.stderr.setEncoding("utf8").on("data", (d) => (err += d));
     p.on("error", reject);
     p.on("close", (code) => (code === 0 ? resolve(out) : reject(new Error(`gh ${args.slice(0, 2).join(" ")} failed: ${err.trim() || `exit code ${code}`}`))));
   });

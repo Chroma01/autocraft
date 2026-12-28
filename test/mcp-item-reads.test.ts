@@ -1,11 +1,15 @@
 // read_item reads the mirror, and with refresh or max_age_minutes asks for a read from GitHub and waits for it; search_items lists
-// what the Items page lists to the user.
+// what the Items page lists to the user; find_related_items ranks what the user may see by meaning.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { handleMcp, type McpEnv } from "../src/dash/mcp/index.ts";
+import { toBlob } from "../src/embed/store.ts";
+import { VectorIndex } from "../src/embed/vectors.ts";
+import { readAfter } from "../src/github/read-after.ts";
 import { trackRepo } from "../src/repos.ts";
+import { keyOf } from "../src/owners.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { itemRow } from "./data/mirror-fixture.ts";
@@ -13,8 +17,8 @@ import { SCRATCH } from "./scratch.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const db = await connectDb(join(mkdtempSync(join(SCRATCH, "mcp-item-reads-")), "t.db"));
-await trackRepo(db, "op", "storytold/photocraft");
-await trackRepo(db, "op", "storytold/vaultcraft");
+await trackRepo(db, "op", "home-org/photocraft");
+await trackRepo(db, "op", "home-org/vaultcraft");
 await putRepos(db, [{ name: "photocraft", visibility: "public" }, { name: "vaultcraft", visibility: "private" }]);
 const T = "2026-11-05T00:00:00Z";
 await db.write(async () => {
@@ -43,7 +47,7 @@ await db.write(async () => {
 
 /** A maintainer reads every repo; a viewer reads the public ones only. */
 const as = (login: string, role: "maintainer" | "viewer"): McpEnv => ({
-  db, baseUrl: null, credential: "connector", canAnswer: false, expensive: () => 0,
+  db, baseUrl: null, credential: "connector", canAnswer: false, expensive: () => 0, commandItems: () => 0,
   user: async () => ({ login, role, canWrite: async () => role !== "viewer", canRead: async (repo: string) => role !== "viewer" || repo === "photocraft" }) as never,
 });
 const call = async (name: string, args: unknown, env = as("mia", "maintainer")) => {
@@ -70,6 +74,42 @@ test("search_items lists the tracked items the Items page lists, the author as a
   assert.ok(first.next);
   const second = await search({ limit: 2, cursor: first.next });
   assert.equal(second.items.some((x) => first.items.some((y) => y.item === x.item)), false);
+});
+
+test("a repo is written as owner/name, or bare for the home owner's; another owner's repo of the same name is refused", async () => {
+  for (const repo of ["home-org/photocraft", "photocraft"]) {
+    assert.deepEqual(refs((await search({ repo })).items), ["photocraft#1", "photocraft#2", "photocraft#3", "photocraft#5"], repo);
+    assert.equal(data((await call("read_item", { item: `${repo}#1` })).text).head, "a1", repo);
+  }
+  const other = await call("search_items", { repo: "other/photocraft" });
+  assert.equal(other.isError, true);
+  assert.match(other.text, /other\/photocraft is not a tracked repo/);
+  assert.equal((await call("read_item", { item: "other/photocraft#1" })).isError, true);
+});
+
+test("search_items with since pages through the recent items only, newest GitHub update first", async () => {
+  // Every state row changed at T, so the state-change order would mix the older photocraft#3 and #5 in.
+  const first = await search({ since: "2026-11-02", limit: 2 });
+  assert.deepEqual(first.items.map((x) => x.item), ["vaultcraft#6", "photocraft#1"]);
+  assert.ok(first.next);
+  assert.match(first.q, /updated:>=2026-11-02/);
+  const second = await search({ since: "2026-11-02", limit: 2, cursor: first.next });
+  assert.deepEqual(second.items.map((x) => x.item), ["photocraft#2"]);
+  assert.equal(second.next, null, "no pages are left once the recent items run out");
+  // A sort the query gives stays.
+  const created = await search({ since: "2026-11-02", query: "sort:created" });
+  assert.match(created.q, /sort:created/);
+  assert.doesNotMatch(created.q, /sort:activity/);
+  assert.deepEqual(refs(created.items), ["photocraft#1", "photocraft#2", "vaultcraft#6"]);
+  assert.equal((await call("search_items", { since: "2026-02-30" })).isError, true);
+  // What the grammar rejects is still listed as not applied.
+  const bad = await search({ since: "2026-11-02", query: "sort:bogus updated:2026-02-30" });
+  assert.deepEqual(bad.notApplied, ["sort:bogus", "updated:2026-02-30"]);
+  assert.deepEqual(bad.items.map((x) => x.item), ["vaultcraft#6", "photocraft#1", "photocraft#2"]);
+  // A query with no room left for since's two terms is refused, not searched without them.
+  const words = (n: number) => Array<string>(n).fill("a").join(" ");
+  assert.equal((await call("search_items", { since: "2026-11-02", query: words(39) })).isError, true);
+  assert.match((await search({ since: "2026-11-02", query: words(38) })).q, /updated:>=2026-11-02 sort:activity$/);
 });
 
 test("search_items filters by the Items page's views, AutoCraft states and steps, and says where each item is", async () => {
@@ -102,6 +142,41 @@ test("search_items shows a viewer neither a private repo nor a quiet PR's title"
   assert.equal(quiet.title, "");
   assert.equal(quiet.url, null);
   assert.doesNotMatch(JSON.stringify(all), /Quiet landing fix/);
+});
+
+test("find_related_items ranks within the given repo and shows a viewer only what it may see", async () => {
+  const at = new Date().toISOString();
+  const vec = (repo: string, number: number, v: [number, number]) => ({ repo, number, model: "test", hash: `${repo}#${number}`, vec: toBlob(new Float32Array(v)), at });
+  await db.write(async () => {
+    await db.run(db.k.insertInto("main.item_embeddings").values([
+      vec("vaultcraft", 6, [1, 0]), vec("photocraft", 5, [0.9, 0.436]), vec("photocraft", 2, [0.8, 0.6]), vec("photocraft", 1, [0.6, 0.8]), vec("photocraft", 3, [0, 1]),
+    ]));
+  });
+  // Every intent embeds to [1, 0]: vaultcraft#6 is the closest item, then the quiet photocraft#5.
+  const vectors = new VectorIndex({ id: "test", dim: 2, embed: async (texts) => texts.map(() => new Float32Array([1, 0])) });
+  const maintainer = { ...as("mia", "maintainer"), vectors };
+  const viewer = { ...as("vic", "viewer"), vectors };
+  const related = async (args: object, env: McpEnv) => {
+    const r = await call("find_related_items", { intent: "filters look wrong", ...args }, env);
+    assert.equal(r.isError, false, r.text);
+    return { text: r.text, items: (data(r.text) as { items: { item: string }[] }).items.map((x) => x.item) };
+  };
+  assert.deepEqual((await related({ repo: "photocraft", limit: 2 }, maintainer)).items, ["photocraft#5", "photocraft#2"], "ranked within the repo, though vaultcraft#6 is closer");
+  assert.deepEqual((await related({ limit: 1 }, maintainer)).items, ["vaultcraft#6"]);
+  // A viewer finds neither the private repo's item nor the quiet PR, scoped or not.
+  assert.deepEqual((await related({ repo: "photocraft", limit: 2 }, viewer)).items, ["photocraft#2", "photocraft#1"]);
+  const across = await related({ limit: 2 }, viewer);
+  assert.deepEqual(across.items, ["photocraft#2", "photocraft#1"]);
+  assert.doesNotMatch(across.text, /Quiet landing fix|Vault key rotation/);
+  // A repo the viewer may not read is refused as one AutoCraft does not track.
+  const hidden = await call("find_related_items", { intent: "keys", repo: "vaultcraft" }, viewer);
+  const untracked = await call("find_related_items", { intent: "keys", repo: "nocraft" }, viewer);
+  assert.equal(hidden.isError && untracked.isError, true);
+  assert.equal(hidden.text.replace("vaultcraft", "R"), untracked.text.replace("nocraft", "R"));
+  // A server without the index says the search is unavailable rather than finding nothing.
+  const none = await call("find_related_items", { intent: "keys" });
+  assert.equal(none.isError, true);
+  assert.match(none.text, /not available/);
 });
 
 test("read_item without a refresh asks GitHub for nothing; with max_age_minutes a copy older than that is read again", async () => {
@@ -150,7 +225,7 @@ test("read_item with refresh asks again when the read under way at the call ends
       await db.run(db.k.deleteFrom("main.sync_requests"));
     });
   })();
-  const r = data((await call("read_item", { item: "photocraft#1", refresh: true, wait_seconds: 2 })).text);
+  const r = data((await call("read_item", { item: "photocraft#1", refresh: true, wait_seconds: 6 })).text);
   await drain;
   assert.equal(r.fresh, false);
   assert.equal(r.refreshQueued, true);
@@ -164,11 +239,57 @@ test("read_item queues no second read when the one it queued ends without a copy
     while (!(await requests()).length) await new Promise((r) => setTimeout(r, 50));
     await db.run(db.k.deleteFrom("main.sync_requests"));
   })();
-  const r = await call("read_item", { item: "photocraft#99", refresh: true, wait_seconds: 2 });
+  const r = await call("read_item", { item: "photocraft#99", refresh: true, wait_seconds: 30 });
   await drain;
   assert.equal(r.isError, true);
   assert.match(r.text, /finished without a copy/);
   assert.deepEqual(await requests(), []);
+});
+
+test("read_item stops waiting for its refresh when the client goes away, and says the read is still queued", async () => {
+  await db.run(db.k.deleteFrom("main.sync_requests"));
+  // No runner drains the request; the client hangs up a moment into the wait.
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(), 300);
+  const started = Date.now();
+  const r = await call("read_item", { item: "photocraft#1", refresh: true, wait_seconds: 10 }, { ...as("mia", "maintainer"), wait: { signal: ac.signal, tick: () => {} } });
+  assert.ok(Date.now() - started < 3_000, `waited ${Date.now() - started} ms`);
+  assert.equal(r.isError, false, r.text);
+  assert.equal(data(r.text).fresh, false);
+  assert.equal(data(r.text).refreshQueued, true);
+  await db.run(db.k.deleteFrom("main.sync_requests"));
+});
+
+test("get_item on an item the mirror lacks stops waiting when the client goes away, and says the read is still pending", async () => {
+  await db.run(db.k.deleteFrom("main.sync_requests"));
+  const gone = new AbortController();
+  gone.abort();
+  const env = { ...as("mia", "maintainer"), wait: { signal: gone.signal, tick: () => {} } };
+  // No read was made: the wait for it ends at once, and the request stays queued for the drain.
+  let started = Date.now();
+  const unread = await call("get_item", { item: "photocraft#8" }, env);
+  assert.ok(Date.now() - started < 3_000, `waited ${Date.now() - started} ms`);
+  assert.equal(unread.isError, true);
+  assert.match(unread.text, /did not finish in time/);
+  assert.deepEqual(await requests(), ["photocraft#8"]);
+  await db.run(db.k.deleteFrom("main.sync_requests"));
+  // The read finished, but the item core's row has not shown up: the look for it ends at once too, as pending, not as "no copy".
+  await db.run(db.k.insertInto("main.item_reads").values({ repo: "photocraft", number: 9, synced_at: new Date().toISOString().replace(/\.\d+Z$/, "Z") }));
+  started = Date.now();
+  const settling = await call("get_item", { item: "photocraft#9" }, env);
+  assert.ok(Date.now() - started < 1_500, `waited ${Date.now() - started} ms`);
+  assert.equal(settling.isError, true);
+  assert.match(settling.text, /did not finish in time/);
+  await db.run(db.k.deleteFrom("main.item_reads").where("number", "=", 9));
+});
+
+test("readAfter calls tick while it waits longer than the tick interval", async () => {
+  await db.run(db.k.deleteFrom("main.sync_requests"));
+  let ticks = 0;
+  const read = await readAfter(db, { repo: "photocraft", number: 1 }, new Date(), 1_200, { tick: () => ticks++, tickMs: 300 });
+  assert.ok(ticks >= 1, `ticked ${ticks} times`);
+  assert.equal(read.queued, true);
+  await db.run(db.k.deleteFrom("main.sync_requests"));
 });
 
 test("get_item gives a maintainer the running task's tries with their transcript links, the running one's in the header; a viewer neither", async () => {
@@ -236,4 +357,33 @@ test("get_item gives a pull request's head, which command and run_skill take bac
   assert.equal(data(pr.text).head, "a1");
   const issue = await call("get_item", { item: "photocraft#3" });
   assert.equal(data(issue.text).head, null);
+});
+
+test("every item ref search_items, read_item and get_item give is one they take back: owner/name for another owner's repo, its allocated key's included", async () => {
+  await trackRepo(db, "op", "other-org/notecraft");
+  await trackRepo(db, "op", "other-org/photocraft");
+  const allocated = keyOf("other-org", "photocraft")!;
+  assert.notEqual(allocated, "photocraft");
+  await putRepos(db, [{ name: "notecraft", owner: "other-org", visibility: "public" }, { name: allocated, owner: "other-org", visibility: "public" }]);
+  await db.write(async () => {
+    await db.run(db.k.insertInto("main.items").values([
+      itemRow("notecraft", 7, { kind: "issue", author: "alice", updated_at: T, title: "Round trip one" }),
+      itemRow(allocated, 8, { kind: "pr", author: "alice", head_oid: "b2", updated_at: T, title: "Round trip two" }),
+    ] as never));
+    await db.run(db.k.insertInto("main.item_state").values([
+      { repo: "notecraft", number: 7, kind: "issue", state: "idle", updated_at: T },
+      { repo: allocated, number: 8, kind: "pr", state: "idle", updated_at: T },
+    ] as never));
+    await db.run(db.k.insertInto("main.item_reads").values([{ repo: "notecraft", number: 7, synced_at: T }, { repo: allocated, number: 8, synced_at: T }]));
+  });
+  const shown = refs((await search({ query: "Round trip" })).items);
+  assert.deepEqual(shown, ["other-org/notecraft#7", "other-org/photocraft#8"]);
+  for (const ref of shown) {
+    const read = await call("read_item", { item: ref });
+    assert.equal(read.isError, false, read.text);
+    assert.equal(data(read.text).item, ref);
+    const got = await call("get_item", { item: ref });
+    assert.equal(got.isError, false, got.text);
+    assert.equal(data(got.text).item, ref);
+  }
 });

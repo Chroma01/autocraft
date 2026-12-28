@@ -2,9 +2,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { queryDb } from "../../src/db/query-db.ts";
 import {
-  addJobItems, flushJobItems, loadJobItems, loadJobs, markCancelQueued, markCancelRequested, markDeadlineStops, markEnded, markResumed, noteJobItem, openJobPulse, pulseJob, recordResult,
+  addJobItems, flushJobItems, loadJobItems, loadJobs, markCancelQueued, markCancelRequested, markDeadlineStops, markEnded, markResumed, noteJobItem, openJobPulse, OTHER_SITE, parseDbSites, pulseTimes, recordResult, TOP_SITES,
 } from "../../src/data/jobs/index.ts";
 import { both, seedJobs } from "./jobs-fixture.ts";
+
+const EVERY_MS = pulseTimes.everyMs;
 
 both("markResumed requeues running jobs that may resume and reports only those", async (db) => {
   const [ok, cancelled, cli, deadline, tooMany, crashMax] = await seedJobs(db, [
@@ -73,23 +75,45 @@ both("recordResult adds query counts to those of earlier runs and leaves unset f
   return null;
 });
 
+both("recordResult adds a run's sites to the record of earlier runs, keeps the top ones by round trips and folds the rest into one entry that keeps the sums", async (db) => {
+  const [id] = await seedJobs(db, [{ state: "running" }]);
+  // Site i has i round trips and i + 1 statements; the second run sends more of five of them.
+  const run = (from: number, n: number) => new Map(Array.from({ length: n }, (_, j) => [`site ${from + j}`, { statements: from + j + 1, roundTrips: from + j, rows: 2, ms: 0.5 }]));
+  const total = (m: Map<string, { statements: number; roundTrips: number }>) => [...m.values()].reduce((t, s) => ({ statements: t.statements + s.statements, roundTrips: t.roundTrips + s.roundTrips }), { statements: 0, roundTrips: 0 });
+  // More sites than the record keeps, and a second run that adds to five of the ranked ones.
+  const first = run(0, TOP_SITES + 5), second = run(TOP_SITES, 5);
+  const record = async () => (await loadJobs(db, [id!])).get(id!)!;
+  await recordResult(db, id!, { stats: { ...total(first), ms: 12, effects: 0, sites: [first], sitesBefore: (await record()).db_sites } });
+  const between = parseDbSites((await record()).db_sites);
+  await recordResult(db, id!, { stats: { ...total(second), ms: 3, effects: 0, sites: [second], sitesBefore: (await record()).db_sites } });
+  const r = await record();
+  const sites = parseDbSites(r.db_sites);
+  assert.ok(between.length <= TOP_SITES + 1 && sites.length <= TOP_SITES + 1, `at most ${TOP_SITES} sites and "other": ${sites.length}`);
+  assert.equal(sites.at(-1)?.site, OTHER_SITE, "the sites past the top ones are folded into one entry, last");
+  const named = sites.slice(0, -1);
+  assert.ok(named.every((s, i) => i === 0 || named[i - 1]!.roundTrips > s.roundTrips || (named[i - 1]!.roundTrips === s.roundTrips && named[i - 1]!.statements >= s.statements)), "ranked by round trips, then statements");
+  assert.ok(named[0]!.roundTrips > Math.max(...[...first.values()].map((s) => s.roundTrips)), "a site of both runs adds them up");
+  assert.equal(sites.reduce((n, s) => n + s.statements, 0), Number(r.db_statements), "the record's statements add up to the job's");
+  assert.equal(sites.reduce((n, s) => n + s.roundTrips, 0), Number(r.db_round_trips), "and its round trips too");
+  return r.db_sites;
+});
+
 test("a job pulse merges writes and answers cancel and deadline questions without a statement of its own each time", async () => {
   const { withDb } = await import("./jobs-fixture.ts");
   await withDb("sqlite", async (db) => {
     const [id] = await seedJobs(db, [{ state: "running", items: 4 }]);
-    const pulse = await openJobPulse(db, { id: id!, items: 4, resumes: 1 }, { minMs: 60_000 });
+    const pulse = openJobPulse(db, { id: id!, items: 4, resumes: 1 });
     assert.equal(await pulse.cancelled(), false);
     const { stats } = await db.meter(async () => {
       for (let i = 0; i < 20; i++) { await pulse.cancelled(); await pulse.timeUp(1e12); pulse.handled(i); pulse.progress(`p${i}`); }
     });
-    assert.equal(stats.statements, 0, "inside minMs nothing is written or read");
+    assert.equal(stats.statements, 0, "between two pulses nothing is written or read");
     const q = queryDb(db);
     await q.run(q.k.updateTable("jobs").set({ cancel_requested_at: "2026-01-01T00:00:00.000Z" }).where("id", "=", id!));
     assert.equal(await pulse.cancelled(), false, "the flag is the cached one");
     await recordResult(db, id!, { patch: await pulse.end() });
     const r = (await loadJobs(db, [id!])).get(id!)!;
     assert.deepEqual([r.items, r.progress], [4 + 19, "p19"], "a resumed job's count adds to its earlier runs");
-    assert.equal((await pulseJob(db, id!, {})).cancel_requested_at !== null, true);
   });
 });
 
@@ -97,7 +121,9 @@ test("counts and items noted last are stored a little later without another note
   const { withDb } = await import("./jobs-fixture.ts");
   await withDb("sqlite", async (db) => {
     const [id] = await seedJobs(db, [{ state: "running" }]);
-    const pulse = await openJobPulse(db, { id: id!, items: 0, resumes: 0 }, { minMs: 50 });
+    pulseTimes.everyMs = 50;
+    const pulse = openJobPulse(db, { id: id!, items: 0, resumes: 0 });
+    pulseTimes.everyMs = EVERY_MS;
     await pulse.cancelled();
     await db.write(async () => {
       pulse.handled(5);

@@ -8,8 +8,8 @@ import { isBotLogin } from "../../github/bots.ts";
 import type { Db } from "../../db/index.ts";
 import type { Req } from "../types.ts";
 import { HttpError } from "../server/util.ts";
-import { canSeeInternals } from "./staff.ts";
 import { hiddenRepos, visibleRepos } from "./visible.ts";
+import { isWriter } from "./visible.ts";
 
 /** GitHub logins, with an app's `[bot]` suffix. */
 const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$/;
@@ -17,7 +17,7 @@ const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$/;
 export async function stats(db: Db, req: Req): Promise<AuthorStats> {
   const login = req.params.login ?? "";
   if (!LOGIN.test(login)) throw new HttpError(400, "not a GitHub login");
-  const staff = canSeeInternals(req);
+  const staff = await isWriter(db, req);
   const [repos, hidden, insiders] = await Promise.all([visibleRepos(db, req), hiddenRepos(db, req), staff ? loadInsiders(db) : Promise.resolve(new Set<string>())]);
   const c = await loadAuthorCounts(db, { repos, hidden }, login);
   const name = c.login ?? login;

@@ -8,6 +8,7 @@ import {
   loadWorkspaceCallSince, markCalls, pruneWorkspaceImageBatch, refuseQueuedCalls, stubImages, loadCacheReport, loadCheckpoint, loadSessions, loadWorkspaceCalls, loadWorkspacePage, loadWorkspacePass, loadWorkspaces, loadWorkspaceWarm,
   moveWorkspaces, patchSessions, patchWorkspaces, requestWorkspaces, takeCallNumber, WorkspaceError,
 } from "../../src/data/build/index.ts";
+import { CALL_GRACE_MS } from "../../src/build/workspaces.ts";
 import { expectFlat } from "../helpers/query-count.ts";
 import { testDatabase } from "../test-db.ts";
 import { both } from "./app-db.ts";
@@ -241,8 +242,17 @@ both("workspace calls: a claim takes only the live lease's queued calls, refusal
   assert.equal(since1.stats.length, 2);
 
   assert.deepEqual([...await markCalls(db, [{ id: mine!, where: ["running"], set: { n: 3, deadline_at: AT } }, { id: other!, where: ["running"], set: { n: 4 } }])], [mine]);
-  assert.equal(await failStuckCalls(db, LATER), 1);
-  assert.equal((await loadToolCalls(db, w!, { tool: "shell", n: 3 }))[0]!.state, "failed");
+  // A row whose deadline passed less than the margin ago is left for its relay, which settles it with its own result.
+  await addCall(db, w!, "read", { deadline: new Date(Date.parse(LATER) - CALL_GRACE_MS / 2).toISOString() });
+  const [inside] = (await loadToolCalls(db, w!, { tool: "read" })).map((r) => r.id);
+  assert.deepEqual(await failStuckCalls(db, LATER, CALL_GRACE_MS), [mine]);
+  const swept = (await loadToolCalls(db, w!, { tool: "shell", n: 3 }))[0]!;
+  assert.equal(swept.state, "failed");
+  const sweptResult = JSON.parse(swept.result!) as { infra?: unknown; start?: unknown };
+  assert.equal(sweptResult.infra, true, "the sweep's failure counts as the workspace's infrastructure");
+  assert.equal(sweptResult.start, undefined, "and is not a relay's start-deadline failure");
+  const left = (await loadCallResult(db, Number(inside), w!))!;
+  assert.deepEqual([left.state, left.result], ["running", null], "a row inside the margin is left running");
 
   const image = { text: "", images: [{ data: Buffer.from("png").toString("base64"), mimeType: "image/png" }] };
   const [shot] = await addWorkspaceCalls(db, [{ workspace_id: w!, tool: "screenshot", args: "{}", state: "done", created_at: LATER, run_id: 7, n: null, result: JSON.stringify(image), started_at: null, deadline_at: null, finished_at: null }]);
@@ -255,4 +265,17 @@ both("workspace calls: a claim takes only the live lease's queued calls, refusal
   assert.equal(await countKeptImages(db, w!, 7, shot! + 1), 0);
   const stub = JSON.parse((await loadCallResult(db, shot!))!.result!) as { images: { bytes: number; sha256: string }[] };
   assert.equal(stub.images[0]!.bytes, 3);
+});
+
+both("workspace calls: a stuck call's failure writes the arguments cutArgs gives, for the calls it names only", async ({ db }) => {
+  await seedEnv(db);
+  const [w] = await requestWorkspaces(db, [req("a")], AT);
+  const row = (tool: string, args: string) => ({ workspace_id: w!, tool, args, state: "running", created_at: AT, run_id: null, n: null, result: null, started_at: AT, deadline_at: AT, finished_at: null });
+  const [setup, other] = await addWorkspaceCalls(db, [row("agent-setup", JSON.stringify({ patch: "x".repeat(5000) })), row("shell", '{"cmd":"ls"}')]);
+  const failed = await failStuckCalls(db, LATER, CALL_GRACE_MS, (tool) => (tool === "agent-setup" ? '{"patch":"cut"}' : null));
+  assert.deepEqual(failed, [setup, other]);
+  const rows = await loadToolCalls(db, w!, {});
+  assert.equal(rows.find((r) => r.id === setup)!.args, '{"patch":"cut"}');
+  assert.equal(rows.find((r) => r.id === other)!.args, '{"cmd":"ls"}');
+  assert.deepEqual(rows.map((r) => r.state), ["failed", "failed"]);
 });

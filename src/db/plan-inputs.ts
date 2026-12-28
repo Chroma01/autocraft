@@ -155,7 +155,7 @@ export function planInputsWith(o: { permReadTtlMs: number }): PlanInput[] {
     },
     { table: "review_gates", class: "item", why: "The changes-requested gate of one PR." },
     { table: "review_posts", class: "item", why: "Our posted review on one PR." },
-    { table: "stages", class: "item", why: "One item's labeled note.", when: "r.stage = 'labeled'" },
+    { table: "stages", class: "item", why: "Every labeled note of one item.", when: "r.stage = 'labeled'" },
     { table: "verifications", class: "item", why: "Verification runs of one PR." },
     {
       table: "workflow_actions", class: "item", why: "A merge that waits for its approver's sign-in or access, and a person's close to carry out.",
@@ -283,6 +283,7 @@ export function planInputsWith(o: { permReadTtlMs: number }): PlanInput[] {
       table: "repo_permissions", class: "global", why: "Maintainers' write permission per repo: who may answer there.",
       fullUpdate: permission.sqlite, pg: { fullUpdate: permission.pg },
     },
+    { table: "repo_level_limits", class: "global", why: "Levels an operator lowered: whose approvals and answers count on a repo." },
     { table: "author_ids", class: "global", why: "Author logins bound to account ids: tiers of every PR of the author." },
     { table: "whitelist_overrides", class: "global", why: "Operator tier overrides of an author." },
     { table: "stage_trips", class: "global", why: "Tripped breakers, per stage and repo (a fact of every item of the repo, like main_ci); trips are rare, so a full pass costs little." },
