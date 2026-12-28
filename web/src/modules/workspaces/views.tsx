@@ -4,7 +4,7 @@ import { useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { AppWindowIcon, CameraIcon, CaretDownIcon, CaretRightIcon, CubeIcon, DownloadSimpleIcon, FileTextIcon, MagnifyingGlassIcon, PencilSimpleIcon, TerminalWindowIcon, type Icon } from "@phosphor-icons/react";
 import { useApi, usePagedQuery, useQuery } from "../../api/client";
-import type { WorkspaceCall, WorkspaceCallOutput, WorkspaceDetail, WorkspaceSession, WorkspaceState, WorkspaceSummary } from "../../api/types";
+import type { AgentBuildQueue, WorkspaceCall, WorkspaceCallOutput, WorkspaceDetail, WorkspaceSession, WorkspaceState, WorkspaceSummary } from "../../api/types";
 import type { ViewProps } from "../../registry/types";
 import { nowMs, span, when } from "../../lib/format";
 import { useNow } from "../../lib/useNow";
@@ -21,6 +21,10 @@ import { ItemRef } from "../../ui/molecules/ItemRef";
 import { Segmented } from "../../ui/molecules/Segmented";
 import { Page } from "../../ui/organisms/Page";
 import { useUrlState } from "../../lib/hooks";
+import { useUser } from "../../shell/UserContext";
+import { t } from "../../../../src/i18n/index.ts";
+import { holdsCredentials } from "../../registry/permissions";
+import { repoLabel } from "../../lib/links";
 
 const STATE_TONE: Record<WorkspaceState, Tone> = { requested: "neutral", starting: "accent", seeding: "accent", ready: "ok", parked: "neutral", ended: "neutral", failed: "bad" };
 const STATE_LABEL: Record<WorkspaceState, string> = { requested: "Requested", starting: "Starting", seeding: "Seeding", ready: "Ready", parked: "Parked", ended: "Ended", failed: "Failed" };
@@ -39,7 +43,7 @@ function WorkspaceRow({ w }: { w: WorkspaceSummary }) {
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
         <Link to={`/workspaces/${w.id}`} className="flex min-w-0 items-center gap-2 text-sm font-medium after:absolute after:inset-0">
           <CubeIcon className="shrink-0 text-ink/50" aria-hidden />
-          <span className="code">{w.repo}</span>
+          <span className="code">{repoLabel(w.repo)}</span>
           <span className="code text-ink/50">{sha(w.baseSha)}</span>
         </Link>
         <Badge tone={STATE_TONE[w.state]}>{STATE_LABEL[w.state]}</Badge>
@@ -54,9 +58,82 @@ function WorkspaceRow({ w }: { w: WorkspaceSummary }) {
   );
 }
 
+// ---- agent build share ------------------------------------------------------------------------------
+
+const where = (e: { workspace: number | null; call: number | null }) =>
+  e.workspace !== null ? <Link to={`/workspaces/${e.workspace}`} className="code text-accent-ink hover:underline max-md:min-h-11">workspace {e.workspace}, command {e.call}</Link> : null;
+
+/** A limit with its number, marked when an operator set it for the viewer; the other is the instance setting. */
+const own = (n: number, what: string, override: boolean) => (override ? t("{n} {what} (an operator's limit for you)", { n, what }) : `${n} ${what}`);
+
+/**
+ * Who uses the agent build share: the slots in use of the total, each user's agent workspaces and builds running and waiting,
+ * and the builds in line, next first. Operators and maintainers only; other users' workspaces are named only to operators.
+ */
+function AgentBuilds() {
+  const q = useQuery<AgentBuildQueue>("workspaces:agent-builds", (a) => a.workspaces.agentBuilds());
+  const d = q.data;
+  return (
+    <Block title="Agent builds" aside={d && <span className="num">{d.slots.inUse} of {d.slots.total} slots in use, {d.slots.free} free</span>}>
+      <ErrorLine error={q.error?.message} />
+      {d && (
+        <div className="space-y-3 text-sm">
+          <p className="text-xs text-ink/60">
+            {t("Build commands of agents' workspaces run in at most {total} slots over all users and {perLogin} per user unless an operator set a limit for that user; more wait in a line that takes users in turn. The slots are not reserved: AutoCraft's own builds use the room agents leave.", { total: d.slots.total, perLogin: d.slots.perLogin })}
+            {" "}
+            {t("Your limits: {builds}, {workspaces}.", {
+              builds: own(d.limits.builds, t("build pods at once"), d.limits.buildsOverride),
+              workspaces: own(d.limits.workspaces, t("live workspaces"), d.limits.workspacesOverride),
+            })}
+          </p>
+          {d.logins.length > 0 ? (
+            <ul className="divide-y divide-line rounded border border-line" aria-label="Agent workspaces and builds by user">
+              {d.logins.map((u) => {
+                const ws = u.workspaces.reduce((a, w) => a + w.count, 0);
+                return (
+                  <li key={u.login} className="flex flex-wrap items-center gap-x-2 gap-y-1 px-3 py-2">
+                    <span className="code font-medium">{u.login}</span>
+                    <span className="text-xs text-ink/60">
+                      {ws} live workspace{ws === 1 ? "" : "s"}{u.workspaces.length > 0 && ` (${u.workspaces.map((w) => `${w.count} ${w.state}`).join(", ")})`}
+                    </span>
+                    <span className="ml-auto flex flex-wrap gap-1">
+                      <Badge tone={u.running > 0 ? "accent" : "neutral"}>{u.running} running</Badge>
+                      <Badge tone={u.waiting > 0 ? "warn" : "neutral"}>{u.waiting} waiting</Badge>
+                    </span>
+                  </li>
+                );
+              })}
+            </ul>
+          ) : (
+            <p className="text-xs text-ink/60">No user has a live agent workspace or a build.</p>
+          )}
+          <div>
+            <h3 className="text-xs font-semibold text-ink/70">Line, next first</h3>
+            {d.line.length > 0 ? (
+              <ol className="mt-1 divide-y divide-line rounded border border-line">
+                {d.line.map((e) => (
+                  <li key={`${e.place}-${e.login}-${e.since}`} className="flex flex-wrap items-center gap-x-2 gap-y-1 px-3 py-2 text-xs">
+                    <span className="num font-medium">{e.place}.</span>
+                    <span className="code">{e.login}</span>
+                    {where(e)}
+                    <span className="num ml-auto text-ink/55">waiting since <TimeAgo iso={e.since} /></span>
+                  </li>
+                ))}
+              </ol>
+            ) : (
+              <p className="mt-1 text-xs text-ink/60">Nobody waits for a slot.</p>
+            )}
+          </div>
+        </div>
+      )}
+    </Block>
+  );
+}
+
 /** The workspace list without its page frame. */
 export function WorkspacesList() {
   const { state: f, update } = useUrlState();
+  const staff = holdsCredentials(useUser());
   const which = f.show === "all" ? "all" : "live";
   const q = usePagedQuery(`workspaces:list:${which}`, (api, cursor) => api.workspaces.list({ state: which, cursor }), (p) => p.next);
   const rows = q.pages?.flatMap((p) => p.workspaces) ?? [];
@@ -64,6 +141,7 @@ export function WorkspacesList() {
       <div className="space-y-3">
         <Segmented label="Show" value={which} onChange={(v) => update({ show: v === "all" ? "all" : null })} options={[{ value: "live", label: "Live" }, { value: "all", label: "All" }]} />
         <ErrorLine error={q.error?.message} />
+        {staff && <AgentBuilds />}
         <Block title="Workspaces" aside="newest first" flush>
           {rows.length > 0 && <ul className="divide-y divide-line">{rows.map((w) => <WorkspaceRow key={w.id} w={w} />)}</ul>}
           {!q.loading && rows.length === 0 && <EmptyState icon={CubeIcon}>{which === "live" ? "No workspace is live." : "No workspace yet."}</EmptyState>}
@@ -231,7 +309,7 @@ function Detail({ id }: { id: number }) {
   const q = useQuery<WorkspaceDetail>(`workspace:${id}`, (a) => a.workspaces.get(id));
   const w = q.data;
   return (
-    <Page title={`Workspace ${id}`} sub={w && <><span className="code">{w.repo}</span> <span className="code">{sha(w.baseSha)}</span></>}>
+    <Page title={`Workspace ${id}`} sub={w && <><span className="code">{repoLabel(w.repo)}</span> <span className="code">{sha(w.baseSha)}</span></>}>
       <Link to="/workspaces" className="mt-1 inline-flex items-center text-xs text-accent-ink hover:underline max-md:min-h-11">All workspaces</Link>
       <ErrorLine error={q.error?.message} />
       {w && (
@@ -239,7 +317,7 @@ function Detail({ id }: { id: number }) {
           <Block title="Workspace" aside={<Badge tone={STATE_TONE[w.state]}>{STATE_LABEL[w.state]}</Badge>}>
             <Facts
               rows={[
-                ["Repository", <span className="code" key="r">{w.repo}</span>],
+                ["Repository", <span className="code" key="r">{repoLabel(w.repo)}</span>],
                 ["Commit", <span className="code" key="c">{w.baseSha}</span>],
                 ["Item", w.item !== null && <ItemRef key="i" repo={w.repo} number={w.item} title={null} size="sm" />],
                 ["App", w.app && <span className="code" key="a">{w.app}</span>],

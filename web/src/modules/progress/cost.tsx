@@ -24,7 +24,7 @@ const items = (n: number) => (n === 1 ? t("1 item") : t("{n} items", { n: num(n)
 /** A spend cell: never $0.00 for calls that reported no cost. */
 const spendText = (s: SpendTotals) => (s.usd === 0 && s.unpriced > 0 ? t("not reported") : usd(s.usd));
 
-/** Series colours for the four models with the most spend; the rest share one neutral. */
+/** Series colours for the four steps or models with the most spend; the rest share one neutral. */
 const SERIES = [
   { fill: "var(--st-c1)", cls: "bg-c1" },
   { fill: "var(--st-c2)", cls: "bg-c2" },
@@ -50,6 +50,12 @@ export function CostBlock() {
             <Stat label={t("Tokens")} value={compact(tokens(c.total))} sub={t("{i} in · {o} out", { i: compact(c.total.input), o: compact(c.total.output) })} />
           </div>
           <SpendPerDay c={c} />
+          {c.steps.length > 0 && (
+            <div className="grid gap-x-6 gap-y-4 md:grid-cols-2">
+              <StepCostPerCall c={c} />
+              <StepTokens c={c} />
+            </div>
+          )}
         </div>
       )}
       {c && <SpendBy c={c} />}
@@ -57,27 +63,122 @@ export function CostBlock() {
   );
 }
 
+type Split = "step" | "model";
+
+/** Spend per UTC day, stacked by step or by model: the four with the most spend in the period get a colour each, the rest share one. */
 function SpendPerDay({ c }: { c: CostResponse }) {
-  const top = c.models.filter((m) => m.usd > 0).slice(0, SERIES.length).map((m) => m.model);
-  const seriesOf = (model: string) => SERIES[top.indexOf(model)] ?? OTHER;
-  const otherUsd = c.models.filter((m) => !top.includes(m.model)).reduce((a, m) => a + m.usd, 0);
-  const cols: Column[] = c.perDay.map((d) => {
-    const parts = top.map((m) => ({ key: m, value: d.models.find((x) => x.model === m)?.usd ?? 0, fill: seriesOf(m).fill }));
-    const rest = d.models.filter((x) => !top.includes(x.model)).reduce((a, x) => a + x.usd, 0);
-    return {
-      key: d.day, tick: d.day.slice(5), parts: [...parts, { key: "other", value: rest, fill: OTHER.fill }],
-      readout: `${d.day} · ${usd(d.usd)} · ${calls(d.calls)}`,
-    };
+  const [by, setBy] = useState<Split>("step");
+  const totals = by === "step" ? c.steps.map((s) => ({ key: s.step, label: s.title, usd: s.usd })) : c.models.map((m) => ({ key: m.model, label: m.model, usd: m.usd }));
+  const shares = (d: CostResponse["perDay"][number]) => (by === "step" ? d.steps.map((x) => ({ key: x.step, usd: x.usd })) : d.models.map((x) => ({ key: x.model, usd: x.usd })));
+  const top = totals.filter((s) => s.usd > 0).slice(0, SERIES.length);
+  const topKeys = top.map((s) => s.key);
+  const otherUsd = totals.filter((s) => !topKeys.includes(s.key)).reduce((a, s) => a + s.usd, 0);
+  const otherLabel = by === "step" ? t("Other steps") : t("Other models");
+  const days = c.perDay.map((d) => {
+    const sh = shares(d);
+    return { d, parts: top.map((s) => sh.find((x) => x.key === s.key)?.usd ?? 0), rest: sh.filter((x) => !topKeys.includes(x.key)).reduce((a, x) => a + x.usd, 0) };
   });
-  const legend = [...top.map((m) => ({ label: `${m} ${usd(c.models.find((x) => x.model === m)!.usd)}`, cls: seriesOf(m).cls })), ...(otherUsd > 0 ? [{ label: `${t("Other models")} ${usd(otherUsd)}`, cls: OTHER.cls }] : [])];
+  const cols: Column[] = days.map(({ d, parts, rest }) => ({
+    key: d.day, tick: d.day.slice(5), parts: [...top.map((s, i) => ({ key: s.key, value: parts[i]!, fill: SERIES[i]!.fill })), { key: "other", value: rest, fill: OTHER.fill }],
+    readout: `${d.day} · ${usd(d.usd)} · ${calls(d.calls)}`,
+  }));
+  const legend = [...top.map((s, i) => ({ label: `${s.label} ${usd(s.usd)}`, cls: SERIES[i]!.cls })), ...(otherUsd > 0 ? [{ label: `${otherLabel} ${usd(otherUsd)}`, cls: OTHER.cls }] : [])];
+  const heading = by === "step" ? t("Spend per day, by step") : t("Spend per day, by model");
   return (
     <section aria-labelledby="spend-day-h">
-      <h3 id="spend-day-h" className="mb-2 text-sm font-semibold">{t("Spend per day, by model")}</h3>
-      <Columns cols={cols} ariaLabel={t("Spend per UTC day over the last {n} days, total {usd}", { n: c.days, usd: usd(c.total.usd) })} axis={axisUsd} />
+      <div className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-2">
+        <h3 id="spend-day-h" className="text-sm font-semibold">{heading}</h3>
+        <Segmented<Split> label={t("Split spend by")} value={by} onChange={setBy} className="ml-auto" options={[{ value: "step", label: t("By step") }, { value: "model", label: t("By model") }]} />
+      </div>
+      <Columns cols={cols} ariaLabel={by === "step" ? t("Spend per UTC day by step over the last {n} days, total {usd}", { n: c.days, usd: usd(c.total.usd) }) : t("Spend per UTC day by model over the last {n} days, total {usd}", { n: c.days, usd: usd(c.total.usd) })} axis={axisUsd} />
       {legend.length > 0 && <div className="mt-3"><Legend items={legend} /></div>}
       <table className="sr-only">
-        <caption>{t("Spend per day")}</caption>
-        <tbody>{c.perDay.map((d) => <tr key={d.day}><th scope="row">{d.day}</th><td>{usd(d.usd)}</td><td>{calls(d.calls)}</td></tr>)}</tbody>
+        <caption>{heading}</caption>
+        <thead>
+          <tr>
+            <th scope="col">{t("Day")}</th>
+            <th scope="col">{t("Spend")}</th>
+            <th scope="col">{t("Calls")}</th>
+            {top.map((s) => <th key={s.key} scope="col">{s.label}</th>)}
+            {otherUsd > 0 && <th scope="col">{otherLabel}</th>}
+          </tr>
+        </thead>
+        <tbody>
+          {days.map(({ d, parts, rest }) => (
+            <tr key={d.day}>
+              <th scope="row">{d.day}</th>
+              <td>{usd(d.usd)}</td>
+              <td>{calls(d.calls)}</td>
+              {parts.map((v, i) => <td key={top[i]!.key}>{usd(v)}</td>)}
+              {otherUsd > 0 && <td>{usd(rest)}</td>}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </section>
+  );
+}
+
+/** Reported spend per call that reported a cost; null when none of the step's calls did. */
+const perPricedCall = (s: SpendTotals) => (s.calls > s.unpriced ? s.usd / (s.calls - s.unpriced) : null);
+
+/**
+ * Horizontal bars, one row per entry (or a group of bars per entry), on one scale from zero to the largest value. Drawn for sight only:
+ * each caller puts the same numbers in a table for screen readers.
+ */
+function HBars({ rows }: { rows: { key: string; label: string; bars: { key: string; value: number | null; text: string; cls: string }[] }[] }) {
+  const top = Math.max(0, ...rows.flatMap((r) => r.bars.map((b) => b.value ?? 0)));
+  return (
+    <div className="num text-sm" aria-hidden>
+      {rows.map((r) => (
+        <div key={r.key} className="flex items-center gap-2 py-1">
+          <div className="w-32 shrink-0 truncate text-ink/80 max-md:w-24" title={r.label}>{r.label}</div>
+          <div className="min-w-0 flex-1 space-y-0.5">
+            {r.bars.map((b) => (
+              <div key={b.key} className="flex items-center gap-2">
+                <div className={cn("relative min-w-0 flex-1", r.bars.length > 1 ? "h-2.5" : "h-5")}>
+                  {b.value !== null && <div className={cn("h-full rounded-sm", b.cls)} style={{ width: `${top > 0 ? Math.max(b.value > 0 ? 0.5 : 0, (b.value / top) * 100) : 0}%` }} />}
+                </div>
+                <div className={cn("w-20 shrink-0 whitespace-nowrap text-right text-xs", b.value === null && "text-ink/55")}>{b.text}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** Spend per call by step over the period, most first; a step whose calls reported no cost says so instead of $0. */
+function StepCostPerCall({ c }: { c: CostResponse }) {
+  const rows = c.steps.map((s) => ({ s, v: perPricedCall(s) })).sort((a, b) => (b.v ?? -1) - (a.v ?? -1));
+  const text = (v: number | null) => (v === null ? t("not reported") : usd(v));
+  return (
+    <section aria-labelledby="cost-call-h" className="min-w-0">
+      <h3 id="cost-call-h" className="mb-2 text-sm font-semibold">{t("Cost per call, by step")}</h3>
+      <HBars rows={rows.map(({ s, v }) => ({ key: s.step, label: s.title, bars: [{ key: "usd", value: v, text: text(v), cls: SERIES[0]!.cls }] }))} />
+      <table className="sr-only">
+        <caption>{t("Cost per call, by step")}</caption>
+        <thead><tr><th scope="col">{t("Step")}</th><th scope="col">{t("Cost per call")}</th><th scope="col">{t("Calls")}</th></tr></thead>
+        <tbody>{rows.map(({ s, v }) => <tr key={s.step}><th scope="row">{s.title}</th><td>{text(v)}</td><td>{s.unpriced > 0 ? `${calls(s.calls)} · ${t("{n} without cost", { n: num(s.unpriced) })}` : calls(s.calls)}</td></tr>)}</tbody>
+      </table>
+    </section>
+  );
+}
+
+/** Input and output tokens by step over the period, on one scale. */
+function StepTokens({ c }: { c: CostResponse }) {
+  const IN = SERIES[0]!;
+  const OUT = SERIES[1]!;
+  return (
+    <section aria-labelledby="tokens-step-h" className="min-w-0">
+      <h3 id="tokens-step-h" className="mb-2 text-sm font-semibold">{t("Tokens in and out, by step")}</h3>
+      <HBars rows={c.steps.map((s) => ({ key: s.step, label: s.title, bars: [{ key: "in", value: s.input, text: compact(s.input), cls: IN.cls }, { key: "out", value: s.output, text: compact(s.output), cls: OUT.cls }] }))} />
+      <div className="mt-2"><Legend items={[{ label: t("Input"), cls: IN.cls }, { label: t("Output"), cls: OUT.cls }]} /></div>
+      <table className="sr-only">
+        <caption>{t("Tokens in and out, by step")}</caption>
+        <thead><tr><th scope="col">{t("Step")}</th><th scope="col">{t("Input")}</th><th scope="col">{t("Output")}</th></tr></thead>
+        <tbody>{c.steps.map((s) => <tr key={s.step}><th scope="row">{s.title}</th><td>{num(s.input)}</td><td>{num(s.output)}</td></tr>)}</tbody>
       </table>
     </section>
   );

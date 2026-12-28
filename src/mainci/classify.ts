@@ -3,15 +3,21 @@
 import { optionalMatcher } from "../core/optional-checks.ts";
 import type { CheckState } from "../github/pr-checks.ts";
 
-export type MainCiState = "green" | "red" | "optional" | "running" | "none";
+export type MainCiState = "green" | "red" | "optional" | "running" | "superseded" | "none";
 export type MainCheck = { name: string; state: CheckState; url: string | null };
 
 /** The suite's gate workflow names its checks "gate"; the CI fix stage reads the same names. */
 export const GATE = /gate/i;
+/** The job of the shared main CI workflow that waits for the run's turn; it passes and the gate legs are skipped when a newer tip superseded the run. */
+export const TURN = /main CI turn/i;
 
 /**
  * red: a gate check failed (a repo without gate-named checks: any failed check the optional list does not match).
- * running: something is pending and nothing blocks. optional: only non-blocking checks failed.
+ * running: something is pending and nothing blocks.
+ * superseded: nothing is pending, the main CI turn check passed and every gate check was skipped: a newer tip of the branch
+ * superseded the run, which tested nothing (runs without a turn check, from before it existed, keep their result). It wins over
+ * optional: a non-gate check that failed in such a run does not show on the head.
+ * optional: only non-blocking checks failed.
  * green: every check passed or was skipped. none: no checks. `expected`: checks the head will get (AutoCraft CI in a repo whose CI
  * AutoCraft runs); one not posted yet counts as pending, so the head is running, never none or green, until it reports.
  */
@@ -24,6 +30,8 @@ export function classify(given: MainCheck[], optional: string[] = [], expected: 
   const blocking = hasGate ? failed.filter((c) => GATE.test(c.name)) : failed.filter((c) => !isOptional(c.name));
   if (blocking.length) return "red";
   if (checks.some((c) => c.state === "pending")) return "running";
+  const gates = checks.filter((c) => GATE.test(c.name));
+  if (gates.length && gates.every((c) => c.state === "skipped") && checks.some((c) => TURN.test(c.name) && c.state === "success")) return "superseded";
   return failed.length ? "optional" : "green";
 }
 
@@ -32,7 +40,7 @@ export type HeadRow = { sha: string; state: MainCiState; settledState?: MainCiSt
 export type Culprit = { sha: string; headline: string | null; pr: number | null };
 /**
  * `state`: what the repo's default branch counts as for every decision and view. It is the newest head's own state, except while
- * that head's checks have not ended (running, or none in its first NONE_GRACE_MS): then the head's own last result, or else the
+ * that head's checks have not ended or tested nothing (running, superseded, or none in its first NONE_GRACE_MS): then the head's own last result, or else the
  * newest result before it, keeps the branch red when it is red. `settled`: the head `state` comes from. `redSince` and `culprit`
  * describe the red streak while `state` is red. `until`: when the branch stops counting as red with no new head or result (the
  * newest head's grace without checks ends); null when only a new result ends it.
@@ -67,7 +75,8 @@ export function derive(rows: HeadRow[], nowMs: number = Date.now()): Derived | n
   const greenAt = sorted.map(resultOf).lastIndexOf("green");
   const lastGreenSha = greenAt >= 0 ? sorted[greenAt]!.sha : null;
   const graceEnd = current.state === "none" ? Date.parse(current.firstSeenAt) + NONE_GRACE_MS : null;
-  const checking = current.state === "running" || (graceEnd !== null && nowMs < graceEnd);
+  // A superseded head never has a result: the branch counts as the newest head that tested something.
+  const checking = current.state === "running" || current.state === "superseded" || (graceEnd !== null && nowMs < graceEnd);
   const from = checking ? sorted.findLast((r) => resultOf(r) !== null) : undefined;
   const settled = from && resultOf(from) === "red" ? from : current;
   if (!(checking ? resultOf(settled) === "red" : current.state === "red")) return { current, state: current.state, settled, redSince: null, lastGreenSha, culprit: null, until: null };

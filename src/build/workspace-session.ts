@@ -16,13 +16,13 @@ import type { Params, StepContext } from "../runner/steps.ts";
 import { BuildError } from "./envs.ts";
 import { assertFence } from "../db/fence.ts";
 import { guardedApi, inClusterApi } from "./kube-api.ts";
+import { kubeletMarker } from "./lost-nodes.ts";
 import { queueWorkspaceCall } from "./workspace-call.ts";
 import { READY_LIMIT_MS, SEED_LIMIT_MS } from "./workspace-launch.ts";
-import { fetchDependencies } from "./workspace-fetch.ts";
-import { isNodeToolchain } from "../worker/node.ts";
 import { availableToolchains, repoToolchain } from "./toolchain-choice.ts";
 import { OWN_CALLS, WORKSPACE_SERVER } from "./workspace-tools.ts";
 import { cleanOutput, createWorkspace, endWorkspace, execWs, getWorkspace, LIVE_STATES, refuseWarmWriter, resumeWorkspace, type WorkspaceStateName } from "./workspaces.ts";
+import { shownRepo } from "../owners.ts";
 
 export const TRY_STEP = "workspace-try";
 export const TRY_PROMPT_ID = "workspace.try";
@@ -72,7 +72,7 @@ export type TryRequest = {
 
 /** Checks and records a try session; returns its id. The caller queues the `workspace-try` job with `{repo, session}`. */
 export async function requestTrySession(db: Db, r: TryRequest): Promise<number> {
-  if (!(await loadTrackedRepos(db, [r.repo])).has(r.repo)) throw new BuildError(400, `${r.repo} is not a tracked repo`);
+  if (!(await loadTrackedRepos(db, [r.repo])).has(r.repo)) throw new BuildError(400, `${shownRepo(r.repo)} is not a tracked repo`);
   if (!GITHUB_LOGIN.test(r.forLogin)) throw new BuildError(400, "--for must be a GitHub login");
   if (!SHA.test(r.baseSha)) throw new BuildError(400, "the base must be a full 40-character commit sha");
   if (!Number.isInteger(r.item) || r.item < 1) throw new BuildError(400, "the item must be an issue or PR number");
@@ -174,8 +174,8 @@ export async function runTrySession(ctx: StepContext): Promise<string> {
         }
         await sleep(READY_POLL_MS);
       }
+      // Its dependencies are fetched beside the model call: the launcher started that fetch at seed, and the tools wait for it.
       ctx.log(`workspace ${wsId} ready`);
-      await seedPackages(ctx, wsId);
 
       const system = SYSTEM.replaceAll("{{repo}}", s.repo).replace("{{sha}}", s.base_sha).replace("{{item}}", String(s.item));
       callId = await queueWorkspaceCall(db, {
@@ -256,25 +256,11 @@ export async function sessionStats(db: Db, workspaceId: number, callId: number):
   return { calls: rows.length, shellMs: fg + [...bg.values()].reduce((a, b) => a + b, 0) };
 }
 
-/**
- * A Node workspace's packages, fetched into the store and installed offline as an item session's seed does (src/task/workspace.ts
- * fetchIfNeeded), here before the model call. A failure is logged and the session runs anyway.
- */
-async function seedPackages(ctx: StepContext, wsId: number): Promise<void> {
-  const w = await getWorkspace(ctx.db, wsId);
-  if (!w || !isNodeToolchain(w.toolchain)) return;
-  const cluster = inClusterApi();
-  if (!cluster) return ctx.log("packages: this runner is not in the cluster, so it cannot reach the workspace");
-  const api = guardedApi(cluster, () => assertFence(ctx.db));
-  const r = await fetchDependencies(ctx.db, api, wsId, 0, "/work/src", { stable: "seed" });
-  ctx.log(`packages ${r.isError ? "not installed" : "installed"}: ${r.text.trim().split("\n").slice(-3).join(" / ").slice(0, 400)}`);
-}
-
 const DIFF_SCRIPT = `git -C /work/src diff --stat "$1" && git -C /work/src ls-files --others --exclude-standard | sed 's/^/new file: /' | head -n 100`;
 
 /** Logs the session's change against the base commit (tracked and new files) and returns the stat's last line, or null. */
 async function logDiffStat(ctx: StepContext, wsId: number): Promise<string | null> {
-  const cluster = inClusterApi();
+  const cluster = inClusterApi({ onKubeletUnreachable: kubeletMarker(ctx.db) });
   if (!cluster) {
     ctx.log("diff stat: this runner is not in the cluster, so it cannot reach the workspace");
     return null;

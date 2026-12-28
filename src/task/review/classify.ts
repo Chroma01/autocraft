@@ -1,10 +1,9 @@
 // Classes the blocking findings a post-merge review reported without a class, so the merged PR's follow-ups get the right
-// treatment (src/effects/followups.ts, src/item/merge-breaker.ts): Jev reads the finding's text first; where Jev is unsure or
-// unavailable, Haiku does, on the Task Runner of the person who approved the merged PR, else any runner. Runs at the end of
-// the review's run, before the reducer reads its result. A finding both read and could not class stays without one: it
-// pauses the repo's merges like a security finding, and the pause says that a person who has read it resumes them. A finding
-// either could not read (an outage, a busy runner pool, a failed call) is marked `unread`: an outage is no hard blocker, so it
-// is filed as a plain follow-up issue and pauses nothing.
+// treatment (src/effects/followups.ts): a classed one's follow-up issue is implemented at once and names a security or
+// data-loss class. Jev reads the finding's text first; where Jev is unsure or unavailable, Haiku does, on the Task Runner of
+// the person who approved the merged PR, else any runner. Runs at the end of the review's run, before the reducer reads its
+// result. A finding neither could class (both read it and gave no class, or one could not read it: an outage, a busy runner
+// pool, a failed call) stays blocking with no class and is filed as a plain follow-up issue.
 import { NoTakerError, WaitLimitError } from "../../agents/call.ts";
 import { NO_VALID_ANSWER, runModelStep, type ClaudeStep, type JevStep } from "../../agents/step.ts";
 import { loadItems, refKey } from "../../data/mirror/index.ts";
@@ -71,8 +70,8 @@ export const modelBlockingJudge: BlockingJudge = {
 const errorText = (e: unknown): string => String((e as Error)?.message ?? e).slice(0, 200);
 
 /**
- * The finding with the class read (null: it does not block after all). One that both readers read and could not class stays
- * as it was; one either could not read is marked `unread`, so it is filed as a plain follow-up and pauses nothing.
+ * The finding with the class read (null: it does not block after all). One neither reader could class stays as it was, so it
+ * is filed as a plain follow-up.
  */
 async function classed(db: Db, f: Finding, ask: BlockingAsk, forLogin: string | null, judge: BlockingJudge): Promise<Finding> {
   const apply = (read: BlockingRead): Finding => (read.class === null ? { ...f, blocking: false } : { ...f, class: read.class, ...(read.why && { why: read.why }) });
@@ -82,11 +81,11 @@ async function classed(db: Db, f: Finding, ask: BlockingAsk, forLogin: string | 
     const h = await judge.haiku(db, ask, forLogin);
     if (h !== "unsure" && h !== "unread") return apply(h);
     if (c === "unsure" && h === "unsure") return f;
-    console.error(`post-merge: a finding of ${ask.repo}#${ask.number} could not be read for its class (Jev ${c}, Haiku ${h}); filed without pausing merges`);
+    console.error(`post-merge: a finding of ${ask.repo}#${ask.number} could not be read for its class (Jev ${c}, Haiku ${h}); filed as a plain follow-up`);
   } catch (e) {
-    console.error(`post-merge: classing a finding of ${ask.repo}#${ask.number} failed: ${errorText(e)}; filed without pausing merges`);
+    console.error(`post-merge: classing a finding of ${ask.repo}#${ask.number} failed: ${errorText(e)}; filed as a plain follow-up`);
   }
-  return { ...f, unread: true };
+  return f;
 }
 
 /**

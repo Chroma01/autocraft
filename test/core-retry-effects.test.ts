@@ -2,9 +2,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { connectDb } from "../src/db/open.ts";
 import { retryRule, resetTries } from "../src/task/retry.ts";
-import { enqueue, runOutbox } from "../src/effects/outbox.ts";
+import { EFFECT_LEASE_MS, enqueue, runOutbox } from "../src/effects/outbox.ts";
+import { claimEffects, releaseEffects } from "../src/data/effects/index.ts";
 import { writeSetting } from "../src/data/control/index.ts";
 import type { Effect } from "../src/effects/contract.ts";
+import { REPORT_LOST } from "../src/task/contract.ts";
 
 const T0 = "2026-01-01T00:00:00.000Z";
 const infra = { end: "infra", layer: "pod", error: "lost" } as const;
@@ -29,7 +31,17 @@ test("a call given back by its bound Task Runner is bound again at once and does
   const t = { ...resetTries("h1", null), infra: 3 };
   const d = retryRule(t, givenBack, T0);
   assert.ok(d.type === "backoff" && d.until === T0 && d.infraFailures === t.infra);
+  const stayedFull = retryRule(t, { ...givenBack, error: "call given back: m's Task Runner stayed full for 30 min" }, T0);
+  assert.ok(stayedFull.type === "backoff" && stayedFull.until === T0 && stayedFull.infraFailures === t.infra, "a runner that stayed full is no infra failure");
   assert.equal(retryRule(t, { ...givenBack, error: "no user-local helper took the call in time" }, T0).type, "infra");
+});
+
+test("a report lost with its session after a restart tries again at once and counts as neither a work try nor an infra failure", () => {
+  const lost = { end: "infra", layer: "runner", error: `${REPORT_LOST} the session of call 7 cannot be resumed` } as const;
+  for (const t of [resetTries("h1", null), { ...resetTries("h1", null), infra: 3, work: 1 }]) {
+    const d = retryRule(t, lost, T0);
+    assert.ok(d.type === "backoff" && d.until === T0 && d.infraFailures === t.infra, JSON.stringify(d));
+  }
 });
 
 test("a progress stop goes on once per task; the task's next stop is a failed try", () => {
@@ -92,4 +104,23 @@ test("overlapping outbox runs send a row once, a thrown error is retried, and an
   const seen: string[] = [];
   await runOutbox(db, T0, { send: async (_d, row) => (seen.push(row.effect.kind === "status-comment" ? row.effect.line : ""), { ok: true, result: null }) });
   assert.deepEqual(seen.filter(Boolean), ["l2"]);
+});
+
+test("a row an overlapping run held when this run reached it holds its item's newer rows until the next run", async () => {
+  const db = await connectDb(":memory:");
+  await writeSetting(db, "core_v2", "1");
+  const add = async (number: number, key: string) => (await enqueue(db, [{ item: { repo: "o/r", number }, as: null, key, kind: "comment", body: key }], T0))[0]!;
+  const [b1, a1, c1, a2] = [await add(1, "b1"), await add(2, "a1"), await add(3, "c1"), await add(2, "a2")];
+  const lease = new Date(Date.parse(T0) + EFFECT_LEASE_MS).toISOString();
+  const order: number[] = [];
+  // Another run claims a1 before this one reaches it, and gives it back before this run reads its next page, where a2 is.
+  const send = async (_d: unknown, row: { id: number }) => {
+    order.push(row.id);
+    if (row.id === b1) await claimEffects(db, [a1], T0, lease);
+    if (row.id === c1) await releaseEffects(db, [{ id: a1, nextAt: T0 }], lease);
+    return { ok: true as const, result: null };
+  };
+  await runOutbox(db, T0, { send, limit: 3, atOnce: 1 });
+  await runOutbox(db, T0, { send, limit: 3, atOnce: 1 });
+  assert.deepEqual(order, [b1, c1, a1, a2]);
 });

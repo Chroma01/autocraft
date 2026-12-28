@@ -1,31 +1,44 @@
 // The reducer (design 2.6): for one item, in one transaction, lock the row, load its facts, apply the event, call next(),
 // write the state, the event line and the effects. Idempotent. T1.3.
 import type { Db } from "../db/index.ts";
-import { AUTO_RULE, itemId, proposalOf, startedByPerson, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
+import { approverConfirmed, AUTO_RULE, askedByPerson, askedWork, automatic, droppedOf, itemId, JUDGING_HOLD_MS, proposalOf, sameApproval, startedByPerson, TERMINAL_STATES, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
 import { t } from "../i18n/index.ts";
-import type { Ask, Carry, Cause, DroppedWork, Event, EventKind, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, Reduced, State, Tries, UpdateFirst, Via, Wait } from "./contract.ts";
-import { askedBy, DIFF_UNREAD_MAX, HARNESS_KINDS, INFRA_LAYERS, WORK_TRIES_MAX, type CannotBlock, type FailedEnd, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState, type TaskTrigger, type UnreadEnd } from "../task/contract.ts";
+import type { Command } from "../commands/contract.ts";
+import { acceptedOnYes, carries, carriesOnYes, carryCtx, carryOffered, refusalLasts, refusedHere, type CarryCtx } from "./carry-accept.ts";
+import type { Ask, By, Carry, Cause, DroppedRefusal, DroppedWork, Event, EventKind, EventLine, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, RecheckKey, Reduced, State, Tries, UpdateFirst, Via, Wait } from "./contract.ts";
+import { askedBy, DIFF_UNREAD_MAX, harnessTask, INFRA_LAYERS, isIssueReview, outsideTitle, WORK_TRIES_MAX, type CancelledEnd, type CannotBlock, type FailedEnd, type PrReview, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState, type TaskTrigger, type UnreadEnd, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import * as itemData from "../data/item/index.ts";
 import * as taskData from "../data/task/index.ts";
+import { unpushedBlockers } from "../task/outside.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { loadCars, releaseEjection } from "../data/merge/index.ts";
-import { carFixesByIds, pruneCarFixes, resolutionBranches } from "../data/landing/index.ts";
-import { droppedPushes, headAccepted, loadFacts, prefetchReads, prefetchSensitive, readPins, type FactsDeps } from "./facts.ts";
-import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, next } from "./next.ts";
-import { answersQuestion, applyCommands, recommendedImplement, reviewedOf, withInstructions } from "../commands/apply.ts";
-import { answer, ask, goneWhy, withdraw } from "./questions.ts";
+import { pruneCarFixes } from "../data/landing/index.ts";
+import { carFixesOf, loadEndedReads, resolutionBranches, type EndedReads } from "./ended-reads.ts";
+import { droppedPushes, headAccepted, loadFacts, preloadFacts, preloadFactsMany, prefetchReads, prefetchSensitive, readPins, reviewStartsUnder, sensitiveDue, type LateRead, type PrefetchShare, type Preload } from "./facts.ts";
+import { applyPlan, planOn, type FactsPlan } from "./apply-plan.ts";
+import { readWaitState, waitHolds, waitReads } from "./wait-check.ts";
+import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, isChat, judgesOnly, keptBeside, mergePauseOf, newOwnFailure, next, placeStands, outsideReadEffect } from "./next.ts";
+import { answersQuestion, applyCommands, approverOutOn, holdsOf, implementationPrOf, linkedOf, recommendedImplement, reviewedOf, withAnswers, withInstructions } from "../commands/apply.ts";
+import { answer, ask, goneWhy, sameQuestion, withdraw } from "./questions.ts";
+import { askedOf, landedOf, ridesOn, ridingOf, type PersonAsk } from "./riding.ts";
 import { resetTries, retryRule } from "../task/retry.ts";
 import { enqueue } from "../effects/outbox.ts";
+import { commentPieces } from "../github/note.ts";
+import { scrub } from "../runner/scrub.ts";
 import { assignmentEffect } from "../effects/assignment.ts";
 import { onMainCi } from "./red-main.ts";
+import { dismissMessage, reviewersOf, TAKEOVER_READING } from "../task/takeover-text.ts";
 import { ruleTakesUp } from "../runner/core-route.ts";
 import { followUpEffects, postMergeEffects, postMergeReviewDue } from "../effects/followups.ts";
-import { endItemSessions, stopTasks } from "../task/stop.ts";
-import { liftMergeBreakers, tripForPostMerge } from "./merge-breaker.ts";
+import { endItemSessions, stopTasks, stopWork } from "../task/stop.ts";
+import { queueSteers } from "../task/review/steer.ts";
+import { countedParts } from "../task/review/outside-access.ts";
 import { noteStep } from "./step-stats.ts";
-import { actorOf, emit, eventKeyOf, eventLine, isItemEvent, LINE_KINDS, recheckLine } from "./events.ts";
+import { actorOf, emit, eventKeyOf, eventLine, headMoveWords, isItemEvent, LINE_KINDS, recheckLine } from "./events.ts";
+import { JobEndedError } from "../runner/job-scope.ts";
+import { hasConnectionLost, isConflict, isConnectionLost, neverSent } from "../db/errors.ts";
 import { itemDomain } from "../db/domains.ts";
 import { section } from "../loop-sections.ts";
 
@@ -37,8 +50,16 @@ import { section } from "../loop-sections.ts";
  */
 export type ReduceDeps = {
   lockItemRow: typeof itemData.lockItemRow;
+  /** The step's first read in its transaction: lockItemRow and which of its events were applied. */
+  lockItemRowApplied: typeof itemData.lockItemRowApplied;
+  /** A round's write's first read (src/item/batch.ts): its items' rows, locked, with what decides whether its load still holds. */
+  lockItemRowsApplied: typeof itemData.lockItemRowsApplied;
+  /** A round's write's guard on Postgres (src/item/batch.ts): deferred, it fails the write when an item's row moved since its load. */
+  guardItemRows: typeof itemData.guardItemRows;
   ensureItemRow: typeof itemData.ensureItemRow;
   writeItemRow: typeof itemData.writeItemRow;
+  /** The rows of the items a re-check's keys woke, read for all of them at once (recheckSome). */
+  loadItemRows: typeof itemData.loadItemRows;
   itemsWaitingOn: typeof itemData.itemsWaitingOn;
   /** Items in the given states, of one repo: a default-branch move re-checks the repo's open questions. */
   itemsInStates: typeof itemData.itemsInStates;
@@ -47,24 +68,42 @@ export type ReduceDeps = {
   waitsDue: typeof itemData.waitsDue;
   eventApplied: typeof itemData.eventApplied;
   insertEventLine: typeof itemData.insertEventLine;
+  /** The lines of a step that folded several events (reduceBatch), in one statement. */
+  insertEventLines: typeof itemData.insertEventLines;
+  /** Which of a page's event keys were applied to their items (reduceBatch), as `<repo>#<n>:<key>`. */
+  eventsApplied: typeof itemData.eventsApplied;
+  /** The rows of a page's items the mirror sees for the first time (reduceBatch), made before the page's facts load. */
+  createItemRows: typeof itemData.createItemRows;
+  /** Takes back rows createItemRows made that nothing wrote since, when their item's events were not applied (reduceBatch). */
+  removeItemRows: typeof itemData.removeItemRows;
   insertTask: typeof taskData.insertTask;
   loadTask: typeof taskData.loadTask;
-  loadRun: typeof taskData.loadRun;
-  /** For a run's end: the task's progress stops before it (whether one went on, and one its next run goes on from). */
-  taskStops: typeof taskData.taskStops;
+  /**
+   * For a run's end and the sweep's correction: the task with its runs. The newest run alone may end its try; all runs but the
+   * ended one give its progress stops (whether one went on, and one its next run goes on from).
+   */
+  loadTaskRuns: typeof taskData.loadTaskRuns;
   moveTask: typeof taskData.moveTask;
   insertRun: typeof taskData.insertRun;
   /** The mirror's kind of an item the core has no row for yet; null when the mirror does not have it. */
   itemKindOf: (db: Db, item: ItemKey) => Promise<ItemKind | null>;
   loadFacts: typeof loadFacts;
+  /** For a re-check woken by its wait's own key: the state of what the key names (src/item/wait-check.ts); runs before the prefetches. */
+  readWaitState: typeof readWaitState;
   /** Whether a head is the row's accepted head or reached from it by AutoCraft's own pushes (I8). */
   headAccepted: typeof headAccepted;
   /** For someone else's push: the heads of our own pushes it dropped, when the branch went back under the accepted head. */
   droppedPushes: typeof droppedPushes;
-  /** The branches that hold the PR's conflict resolutions for a batch (src/data/landing). */
+  /** For someone else's push: which start heads of the running reviews the new head holds (git), so those reviews go on; called outside the transaction. */
+  reviewStartsUnder: typeof reviewStartsUnder;
+  /** What the round reads for all its PRs that ended (src/item/ended-reads.ts), given to the four seams below. */
+  loadEndedReads: typeof loadEndedReads;
+  /** The branches that hold the PR's conflict resolutions for a batch. */
   resolutionBranches: typeof resolutionBranches;
-  /** The PR's car fixes that car `car` (the one that landed it; null: none) was built with; its car_fixes rows are dropped: it ended. */
-  carFixesEnded: (db: Db, item: ItemKey, car: number | null) => Promise<{ car: number; tip: string; commit: string }[]>;
+  /** The PR's car fixes that car `car` (the one that landed it; null: none) was built with, and whether it has any car_fixes row. */
+  carFixesOf: typeof carFixesOf;
+  /** Drops the PR's car_fixes rows: it ended. */
+  pruneCarFixes: typeof pruneCarFixes;
   next: typeof next;
   applyCommands: typeof applyCommands;
   answer: typeof answer;
@@ -75,10 +114,6 @@ export type ReduceDeps = {
   onMainCi: typeof onMainCi;
   followUpEffects: typeof followUpEffects;
   postMergeReviewDue: typeof postMergeReviewDue;
-  /** Trips the repo's merge breaker for a post-merge review's pausing findings (src/item/merge-breaker.ts). */
-  tripForPostMerge: typeof tripForPostMerge;
-  /** Lifts the repo's merge breaker once its causes ended; re-checked when an item of the repo merges or closes. */
-  liftMergeBreakers: typeof liftMergeBreakers;
   emit: typeof emit;
   /** Sets aside the failed batch a PR failed alone in, when it still holds the head (Intent.release). */
   /** Sets aside the train's ejection of the PR at its head (Intent.release), when no batch-era batch holds it. */
@@ -87,22 +122,23 @@ export type ReduceDeps = {
   stopTasks: typeof stopTasks;
   /** Ends the sessions and workspaces of an item that stopped (parked, merged, closed). */
   endItemSessions: typeof endItemSessions;
+  /** Both of these for the steps of one write, in one call (src/item/batch.ts gathered). No step calls it. */
+  stopWork: typeof stopWork;
+  /** For someone else's push that kept running reviews (Intent.steer): steers their live calls to the new head; called after the commit. */
+  steerReviews: typeof queueSteers;
   /** An item's autorepin pins from GitHub, for the registered poll; called outside the transaction. */
   readPins: typeof readPins;
   /** A rule-approved PR head's sensitive-content reasons from GitHub into the loader's cache, before the transaction. */
   prefetchSensitive: typeof prefetchSensitive;
   /** An open PR's failed head logs and unseen workflow diffs from GitHub and git into the loader's caches, before the transaction. */
   prefetchReads: typeof prefetchReads;
+  /** With the facts statement, the item's facts loaded before the transaction, which the prefetches and the step's loads read (prepareStep). */
+  preloadFacts: typeof preloadFacts;
+  /** The facts of a page's items, loaded once for their steps (reduceBatch; preloadFactsMany with `page`). */
+  preloadFactsMany: typeof preloadFactsMany;
   /** The tracked repos' names, which a command's autorepin target is read against. */
   trackedRepos: (db: Db) => Promise<string[]>;
 };
-
-async function carFixesEnded(db: Db, item: ItemKey, car: number | null): Promise<{ car: number; tip: string; commit: string }[]> {
-  const ids = car !== null ? (await loadCars(db, [car])).get(car)?.carFixes ?? [] : [];
-  const fixes = (await carFixesByIds(db, ids)).filter((f) => f.number === item.number);
-  await pruneCarFixes(db, item);
-  return fixes.map((f) => ({ car: f.car, tip: f.tip, commit: f.commit }));
-}
 
 async function mirrorKind(db: Db, item: ItemKey): Promise<ItemKind | null> {
   const row = (await loadItems(db, [item], "ref")).get(itemId(item));
@@ -110,79 +146,338 @@ async function mirrorKind(db: Db, item: ItemKey): Promise<ItemKind | null> {
 }
 
 export const REDUCE_DEPS: ReduceDeps = {
-  lockItemRow: itemData.lockItemRow, ensureItemRow: itemData.ensureItemRow, writeItemRow: itemData.writeItemRow,
+  lockItemRow: itemData.lockItemRow, lockItemRowApplied: itemData.lockItemRowApplied, lockItemRowsApplied: itemData.lockItemRowsApplied, guardItemRows: itemData.guardItemRows, ensureItemRow: itemData.ensureItemRow, writeItemRow: itemData.writeItemRow, loadItemRows: itemData.loadItemRows,
   itemsWaitingOn: itemData.itemsWaitingOn, itemsInStates: itemData.itemsInStates, itemsWithOpenQuestion: itemData.itemsWithOpenQuestion, waitsDue: itemData.waitsDue, eventApplied: itemData.eventApplied,
-  insertEventLine: itemData.insertEventLine, insertTask: taskData.insertTask,
-  loadTask: taskData.loadTask, loadRun: taskData.loadRun, taskStops: taskData.taskStops, moveTask: taskData.moveTask, insertRun: taskData.insertRun,
+  insertEventLine: itemData.insertEventLine, insertEventLines: itemData.insertEventLines, eventsApplied: itemData.eventsApplied, createItemRows: itemData.createItemRows, removeItemRows: itemData.removeItemRows, insertTask: taskData.insertTask,
+  loadTask: taskData.loadTask, loadTaskRuns: taskData.loadTaskRuns, moveTask: taskData.moveTask, insertRun: taskData.insertRun,
   itemKindOf: mirrorKind,
-  loadFacts, headAccepted, droppedPushes, resolutionBranches, carFixesEnded, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
-  tripForPostMerge, liftMergeBreakers,
+  loadFacts, readWaitState, headAccepted, droppedPushes, reviewStartsUnder, loadEndedReads, resolutionBranches, carFixesOf, pruneCarFixes, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
   // Through a wrapper: events.ts imports this module, so its binding is read at call time.
   emit: (db, ...events) => emit(db, ...events),
-  releaseEjection, readPins, prefetchSensitive, prefetchReads,
+  releaseEjection, readPins, prefetchSensitive, prefetchReads, preloadFacts, preloadFactsMany,
   trackedRepos: async (db) => [...(await loadTrackedRepos(db)).keys()],
   // Through wrappers: src/task/stop.ts sits in an import cycle with this module's importers.
-  stopTasks: (db, ids, at) => stopTasks(db, ids, at),
+  stopTasks: (db, ids, at, known) => stopTasks(db, ids, at, known),
   endItemSessions: (db, item, at, why) => endItemSessions(db, item, at, why),
+  stopWork: (db, work, send) => stopWork(db, work, send),
+  steerReviews: (db, steers) => queueSteers(db, steers),
 };
 
-const depsOf = (d?: Partial<ReduceDeps>): ReduceDeps => (d ? { ...REDUCE_DEPS, ...d } : REDUCE_DEPS);
+export const depsOf = (d?: Partial<ReduceDeps>): ReduceDeps => (d ? { ...REDUCE_DEPS, ...d } : REDUCE_DEPS);
 
 // ---- entry points ---------------------------------------------------------------------------------------------------------
 
 /**
- * Applies one event: an item event to its item, a re-check event to every item waiting on one of its keys. `after` is the
- * previous time-due call's time, so infra waits come due at each hourly mark (`waitsDue`).
+ * Applies one event: an item event to its item, a re-check event to every item waiting on one of its keys, and a runner change to
+ * the items that runner takes now (src/item/runner-wake.ts). `after` is the previous time-due call's time, so infra waits come
+ * due at each hourly mark (`waitsDue`); `dueBy` the end of the time-due window when it is not the event's time (a part of an
+ * earlier window that goes on), while the steps still read the event's time as now.
  */
-export async function reduce(db: Db, event: Event, o?: { after?: string; deps?: Partial<ReduceDeps> }): Promise<Reduced[]> {
+export async function reduce(db: Db, event: Event, o?: { after?: string; dueBy?: string; deps?: Partial<ReduceDeps>; rounds?: RecheckRounds }): Promise<Reduced[]> {
   const d = depsOf(o?.deps);
   if (isItemEvent(event)) return [await reduceItem(db, event, d)];
-  return await recheck(db, event, d, o?.after);
+  if (event.kind === "runner-changed") {
+    // Loaded here: the runner change's module steps items through this one.
+    const { applyRunnerChange } = await import("./runner-wake.ts");
+    return await applyRunnerChange(db, [event]);
+  }
+  return await recheck(db, event, d, o?.after, o?.rounds, o?.dueBy);
 }
 
-async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: string): Promise<Reduced[]> {
-  const redMainPr = event.kind === "main-ci" ? await db.write(() => d.onMainCi(db, event.repo, event.head, event.red, event.failing, event.at)) : null;
-  const items = event.kind === "time-due" ? await d.waitsDue(db, event.at, { after }) : event.keys.length ? await d.itemsWaitingOn(db, event.keys) : [];
-  // A question's cause can read the default branch: an ejection is set aside once the branch moves past its car base, and
-  // failures can be the default branch's. Questions carry no re-check key, so each default-branch head re-runs the repo's.
-  if (event.kind === "main-ci" || event.kind === "main-moved") items.push(...(await d.itemsInStates(db, ["asking"], { repo: event.repo })));
-  if (redMainPr) items.push(redMainPr);
-  // New code released AutoCraft's own faults (src/runner/core-health.ts releaseFaults): it may have fixed what failed on any
-  // layer, so every infra wait is re-checked (queuedHold tries again at once), a failed-twice question whose tries were
-  // own faults loses its cause, so the step is tried again under the new code, and a cannot question is read by the new
-  // code's rules (a rule it no longer asks withdraws it).
-  if (event.kind === "health-changed" && event.layer === "harness" && event.healthy) {
-    items.push(...(await d.itemsWaitingOn(db, INFRA_LAYERS.map((ref) => ({ kind: "infra" as const, ref })))));
-    items.push(...(await d.itemsWithOpenQuestion(db, "failed-twice")));
-    items.push(...(await d.itemsWithOpenQuestion(db, "cannot")));
+/**
+ * A re-check applied in parts (the inbox drain, src/item/events.ts; the time-due re-check): its items go in the order of their ids,
+ * those up to `after` are skipped (an earlier part did them), and before each round of them (src/item/batch.ts roundSize) the part
+ * ends when `stop` says so. `after` moves past each item tried; an item whose step fails on its own is logged and left to the
+ * sweep, so one item never holds the rest, while a failure that is not the item's (stepFailureIsOwn) ends the part with `after` on
+ * the last item tried. `done` once every item was tried.
+ */
+export type RecheckRounds = { after: string | null; stop?: () => Promise<boolean>; done?: boolean };
+
+/** Failures in a row after which a part stops trying items: something other than the items fails. */
+export const PART_FAILURES_MAX = 3;
+
+/**
+ * Whether a failed item step failed on its own (a lock wait on its row, its facts), so the part goes on without it; false for a
+ * job that ended, a lost or never-sent connection and a serialization conflict, and for the PART_FAILURES_MAX-th failure in a row
+ * (`inRow`): those stop the part, whose row keeps its place and is tried again.
+ */
+export function stepFailureIsOwn(e: unknown, inRow: number): boolean {
+  if (inRow >= PART_FAILURES_MAX || e instanceof JobEndedError) return false;
+  return !(isConnectionLost(e) || hasConnectionLost(e) || neverSent(e) || isConflict(e));
+}
+
+/**
+ * One re-check event of those applied together (recheckAll). `after`: the last item an earlier part of it tried, or the last one
+ * this run tried so far (`inParts`); null: none. `reduced`: gets what the steps of the items it chose gave.
+ */
+export type RecheckPart = { event: RecheckEvent; after: string | null; reduced?: Reduced[] };
+
+/**
+ * How re-checks run. `inParts`: in the order of the items' ids, as RecheckRounds says, `stop` asked before each round of items;
+ * else every item is tried and an item that fails fails the events that chose it. `after`, `dueBy`: reduce()'s, of a time-due event.
+ */
+type RecheckOptions = { inParts?: boolean; stop?: () => Promise<boolean>; after?: string; dueBy?: string };
+
+/** An item re-checks chose: the events that did (`by`), the first of which names its step, and the key that woke it, null when it takes the full step. */
+type Chosen = { item: ItemKey; at: string; by: RecheckPart[]; on: RecheckKey | null };
+
+async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: string, rounds?: RecheckRounds, dueBy?: string): Promise<Reduced[]> {
+  const part: RecheckPart = { event, after: rounds?.after ?? null };
+  try {
+    const r = await recheckAll(db, [part], { ...(rounds && { inParts: true }), ...(rounds?.stop && { stop: rounds.stop }), ...(after !== undefined && { after }), ...(dueBy !== undefined && { dueBy }) }, d);
+    if (r.failed.has(part)) throw r.failed.get(part);
+    if (r.left.has(part)) throw new Error(`a ${event.kind} re-check left items: too many writes failed`);
+    if (rounds) rounds.done = r.done;
+    return r.reduced;
+  } finally {
+    if (rounds) rounds.after = part.after;
   }
-  const seen = new Set<string>();
-  const out: Reduced[] = [];
-  for (const item of items) {
-    const id = itemId(item);
-    if (seen.has(id)) continue;
-    seen.add(id);
-    // The registered poll of an autorepin's upstream: GitHub is read here, before the step's write transaction.
-    const pins = event.kind === "time-due" ? await d.readPins(db, item) : undefined;
-    out.push(await step(db, item, event.at, null, event.kind, d, pins));
+}
+
+/**
+ * Applies re-check events of any kinds but `runner-changed` as one: one read finds the items of all of them, and each item is
+ * re-checked once, at the time of the newest event that chose it. `failed`: the events not applied, with what failed: with `inParts`
+ * those that chose PART_FAILURES_MAX failing items in a row, whose `after` stays before the last of them, while the others go on.
+ * `done`: false when the run ended before an item that was not tried; without `inParts` the events that chose such an item are `left`.
+ * Throws a failure that is no event's own (the read of the items; with `inParts` also one that stepFailureIsOwn gives to no item):
+ * each part's `after` then says how far it got.
+ */
+export async function recheckAll(db: Db, parts: readonly RecheckPart[], o: RecheckOptions = {}, deps?: Partial<ReduceDeps>): Promise<{ reduced: Reduced[]; failed: Map<RecheckPart, unknown>; left: Set<RecheckPart>; done: boolean }> {
+  const d = depsOf(deps);
+  const failed = new Map<RecheckPart, unknown>(), left = new Set<RecheckPart>();
+  const reduced: Reduced[] = [];
+  const mains = await mainCiChanges(db, parts, d, failed);
+  const todo = await chooseItems(db, parts.filter((p) => !failed.has(p)), mains, o, d);
+  if (o.inParts) todo.sort((a, b) => (itemId(a.item) < itemId(b.item) ? -1 : itemId(a.item) > itemId(b.item) ? 1 : 0));
+  // The failed items in a row of each event.
+  const inRow = new Map<RecheckPart, number>();
+  const size = roundSize();
+  for (let i = 0; i < todo.length; i += size) {
+    const page = todo.slice(i, i + size).filter((c) => !o.inParts || c.by.some((p) => !failed.has(p)));
+    if (!page.length) continue;
+    if (o.stop && (await o.stop())) return { reduced, failed, left, done: false };
+    const done = await recheckSome(db, page, d, o.stop);
+    for (const c of page) {
+      const id = itemId(c.item), r = done.get(id);
+      // An item not tried (the deadline, or too many failed writes): the part ends before it.
+      if (!r) {
+        if (o.inParts) return { reduced, failed, left, done: false };
+        for (const p of c.by) left.add(p);
+        continue;
+      }
+      if (r.ok) {
+        reduced.push(r.reduced);
+        for (const p of c.by) { p.reduced?.push(r.reduced); inRow.delete(p); }
+      } else {
+        const error = r.error;
+        if (!o.inParts) for (const p of c.by) { if (!failed.has(p)) failed.set(p, error); }
+        else if (!stepFailureIsOwn(error, 1)) throw error;
+        else {
+          for (const p of c.by) {
+            const n = (inRow.get(p) ?? 0) + 1;
+            inRow.set(p, n);
+            if (n >= PART_FAILURES_MAX && !failed.has(p)) failed.set(p, error);
+          }
+          console.error(`core: ${c.by[0]!.event.kind} re-check of ${id} not applied; the sweep re-runs it: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      if (o.inParts) for (const p of parts) { if (!failed.has(p) && (p.after === null || id > p.after)) p.after = id; }
+    }
+  }
+  return { reduced, failed, left, done: true };
+}
+
+/**
+ * Applies the default branches' new CI states (onMainCi), the newest event of each repo, in one write; gives each repo's red-main PR
+ * to re-check. When the write fails for a reason of its own, each repo's goes alone, and the events of one that fails are `failed`.
+ */
+async function mainCiChanges(db: Db, parts: readonly RecheckPart[], d: ReduceDeps, failed: Map<RecheckPart, unknown>): Promise<Map<RecheckPart, ItemKey>> {
+  type MainCi = RecheckPart & { event: Extract<RecheckEvent, { kind: "main-ci" }> };
+  const newest = new Map<string, MainCi>();
+  for (const p of parts) {
+    const e = p.event;
+    if (e.kind === "main-ci" && !(newest.has(e.repo) && newest.get(e.repo)!.event.at > e.at)) newest.set(e.repo, p as MainCi);
+  }
+  const out = new Map<RecheckPart, ItemKey>();
+  if (!newest.size) return out;
+  const apply = async (ps: readonly MainCi[]): Promise<void> => {
+    const one = async (p: MainCi) => [p, await d.onMainCi(db, p.event.repo, p.event.head, p.event.red, p.event.failing, p.event.at)] as const;
+    const got = await db.write(async () => {
+      if (db.defers()) return await Promise.all(ps.map(one));
+      const each: Awaited<ReturnType<typeof one>>[] = [];
+      for (const p of ps) each.push(await one(p));
+      return each;
+    }, { pipeline: true });
+    for (const [p, pr] of got) if (pr) out.set(p, pr);
+  };
+  const all = [...newest.values()];
+  const fail = (p: MainCi, e: unknown): void => { for (const x of parts) if (x.event.kind === "main-ci" && x.event.repo === p.event.repo) failed.set(x, e); };
+  try {
+    await apply(all);
+  } catch (e) {
+    if (all.length === 1 || !stepFailureIsOwn(e, 1)) { for (const p of all) fail(p, e); return out; }
+    for (const p of all) await apply([p]).catch((own: unknown) => fail(p, own));
   }
   return out;
 }
 
-/** Applies one item event to its item in one transaction. An event whose key was applied before changes nothing. */
-export async function reduceItem(db: Db, event: ItemEvent, deps?: Partial<ReduceDeps>): Promise<Reduced> {
-  return await step(db, event.item, event.at, event, event.kind, depsOf(deps));
+/** The items `parts` re-check, each once, all read in one wave; those an earlier part of each event did are left out. */
+async function chooseItems(db: Db, parts: readonly RecheckPart[], mains: ReadonlyMap<RecheckPart, ItemKey>, o: RecheckOptions, d: ReduceDeps): Promise<Chosen[]> {
+  if (!parts.length) return [];
+  const of = (want: (e: RecheckEvent) => boolean): RecheckPart[] => parts.filter((p) => want(p.event));
+  const timed = of((e) => e.kind === "time-due"), keyed = of((e) => e.kind !== "time-due");
+  // A question's cause can read the default branch: the failed-twice question of an ejection's CI fix on the car's base gives way
+  // once the branch moves past that base (the ejection's `onMain`), and failures can be the default branch's. Questions carry no
+  // re-check key, so each default-branch head re-runs the repo's.
+  // A repo's automatic work back on ends its build-scope questions.
+  const askingOf = (e: RecheckEvent): string | null => (e.kind === "main-ci" || e.kind === "main-moved" || e.kind === "switch-changed" ? e.repo : null);
+  const repos = [...new Set(keyed.flatMap((p) => askingOf(p.event) ?? []))];
+  // New code released AutoCraft's own faults (src/runner/core-health.ts releaseFaults): it may have fixed what failed on any
+  // layer, so every infra wait is re-checked (queuedHold tries again at once), a failed-twice question whose tries were
+  // own faults loses its cause, so the step is tried again under the new code, and a cannot question is read by the new
+  // code's rules (a rule it no longer asks withdraws it).
+  const released = of((e) => e.kind === "health-changed" && e.layer === "harness" && e.healthy);
+  // A layer whose check passes again ends the infra-repeats questions on it, except one marked `retried`: the task gets one more try.
+  const cannotOf = of((e) => e.kind === "health-changed" && ((e.layer === "harness" && e.healthy) || !!e.recovered));
+  const keys = [...keyed.flatMap((p) => p.event.keys), ...(released.length ? INFRA_LAYERS.map((ref) => ({ kind: "infra" as const, ref })) : [])];
+  const [waiting, asking, failedTwice, cannot, due] = await db.together(() => Promise.all([
+    keys.length ? d.itemsWaitingOn(db, keys) : [],
+    repos.length ? d.itemsInStates(db, ["asking"], { repos }) : [],
+    released.length ? d.itemsWithOpenQuestion(db, "failed-twice") : [],
+    cannotOf.length ? d.itemsWithOpenQuestion(db, "cannot") : [],
+    Promise.all(timed.map(async (p) => ({ p, items: await d.waitsDue(db, o.dueBy ?? p.event.at, { ...(o.after !== undefined && { after: o.after }) }) }))),
+  ]));
+  const out = new Map<string, Chosen>();
+  // An item re-checked for another reason than its wait's key (a question's cause, new code, the red-main PR) takes the full step.
+  const add = (item: ItemKey, p: RecheckPart, on: RecheckKey | null): void => {
+    const id = itemId(item);
+    if (p.after !== null && id <= p.after) return;
+    const c = out.get(id);
+    if (!c) { out.set(id, { item, at: p.event.at, by: [p], on }); return; }
+    if (!c.by.includes(p)) c.by.push(p);
+    if (p.event.at > c.at) c.at = p.event.at;
+    if (on === null) c.on = null;
+  };
+  const nameOf = (k: RecheckKey): string => `${k.kind}\u0000${k.ref}`;
+  const byKey = new Map<string, RecheckPart[]>();
+  for (const p of keyed) for (const k of p.event.keys) (byKey.get(nameOf(k)) ?? byKey.set(nameOf(k), []).get(nameOf(k))!).push(p);
+  for (const { p, items } of due) for (const item of items) add(item, p, null);
+  for (const { item, on } of waiting) {
+    for (const p of byKey.get(nameOf(on)) ?? []) add(item, p, on);
+    if (on.kind === "infra") for (const p of released) add(item, p, null);
+  }
+  for (const item of asking) for (const p of keyed) if (askingOf(p.event) === item.repo) add(item, p, null);
+  for (const [p, item] of mains) add(item, p, null);
+  for (const item of failedTwice) for (const p of released) add(item, p, null);
+  for (const item of cannot) for (const p of cannotOf) add(item, p, null);
+  return [...out.values()];
 }
 
 /**
- * Re-runs next() for one item with no new event (re-checks and the sweep). `event` names the re-check in the history line.
- * `facts`: the item's facts a batch loaded before (the sweep's loadFactsMany, outside any transaction). The run on a read
- * snapshot uses them while the row there has their version, and then skips the prefetches; a step that writes reads its
- * facts afresh under the write lock, after the prefetches.
+ * Re-checks `chosen` and gives each one's outcome by its id: an item woken by its wait's own key ends on what that key names while
+ * its wait holds; the others go through rounds (reduceRound), which ask `stop` before a further joint write: an item it left has no
+ * outcome.
  */
-export async function recheckItem(db: Db, item: ItemKey, at: string, cause: "recheck" | "sweep", o?: { event?: EventKind; deps?: Partial<ReduceDeps>; facts?: Facts }): Promise<Reduced> {
-  return await step(db, item, at, null, cause === "sweep" ? "sweep" : (o?.event ?? "time-due"), depsOf(o?.deps), undefined, true, o?.facts);
+async function recheckSome(db: Db, chosen: readonly Chosen[], d: ReduceDeps, stop?: () => Promise<boolean>): Promise<Map<string, RoundOutcome>> {
+  const out = new Map<string, RoundOutcome>();
+  const unitOf = (c: Chosen): RoundUnit => ({ item: c.item, events: [], at: c.at, kind: c.by[0]!.event.kind });
+  const now = chosen.reduce((m, c) => (c.at > m ? c.at : m), chosen[0]!.at);
+  // An item woken by its wait's own key ends on what that key names while its wait holds (src/item/wait-check.ts waitHolds): the
+  // rows and what the keys name are read for all of them in one wave, what they share (the pool, the settings) once for all of them
+  // (waitReads). Any doubt, or a failed read, goes on to the round. Without a snapshot: what a key names, read before or after a row,
+  // is as new as the event that woke it, and a change since sends an event of its own.
+  const woken = chosen.flatMap((c) => (c.on ? [{ ...c, on: c.on }] : []));
+  const reads = waitReads(db, woken, now, d.loadItemRows);
+  const readWoken = async () => await Promise.all([reads.rows(), Promise.all(woken.map((x) => d.readWaitState(db, x.item, x.on, x.at, reads)))]).catch(() => null);
+  // The registered poll of an autorepin's upstream: GitHub is read here, before the steps' write transactions. An item that came due
+  // by time takes the full step, so none of them is among the woken.
+  const timed = chosen.filter((c) => c.by.some((p) => p.event.kind === "time-due"));
+  let pinned: Map<string, Map<string, string | null>>, quick: Awaited<ReturnType<typeof readWoken>>;
+  try {
+    [pinned, quick] = await db.together(() => Promise.all([
+      timed.length ? d.readPins(db, timed.map((c) => c.item)) : new Map<string, Map<string, string | null>>(),
+      woken.length ? readWoken() : null,
+    ]));
+  } catch (error) {
+    for (const c of chosen) out.set(itemId(c.item), { ok: false, error });
+    return out;
+  }
+  const round: RoundUnit[] = [];
+  // The items with readings, in rounds on them: two items whose readings of one upstream differ go in different rounds.
+  const pins: { units: RoundUnit[]; pins: Map<string, string | null> }[] = [];
+  for (const c of chosen) {
+    const mine = pinned.get(itemId(c.item));
+    if (mine) {
+      const fits = pins.find((g) => [...mine].every(([k, v]) => !g.pins.has(k) || g.pins.get(k) === v));
+      const g = fits ?? pins[pins.push({ units: [], pins: new Map() }) - 1]!;
+      g.units.push(unitOf(c));
+      for (const [k, v] of mine) g.pins.set(k, v);
+    } else if (!c.on) round.push(unitOf(c));
+  }
+  for (const [i, x] of woken.entries()) {
+    const id = itemId(x.item), seenRow = quick?.[0].get(id), state = quick?.[1][i] ?? null, kind = x.by[0]!.event.kind;
+    if (seenRow && waitHolds(seenRow, x.on, state, x.at)) {
+      noteStep(kind, "dry", false);
+      out.set(id, { ok: true, reduced: { item: x.item, before: seenRow.state, after: seenRow.state, next: nextOfRow(seenRow, `the wait on ${x.on.kind} ${x.on.ref} holds`), changed: false, line: null } });
+    } else round.push(unitOf(x));
+  }
+  for (const g of [...(round.length ? [{ units: round, pins: null }] : []), ...pins]) {
+    for (const [id, v] of await reduceRound(db, g.units, d, { ownIfLoadFails: true, ...(stop ? { stop } : {}), ...(g.pins ? { pins: g.pins } : {}) })) out.set(id, v);
+  }
+  return out;
 }
+
+/**
+ * Applies one item event to its item in one transaction. An event whose key was applied before changes nothing. With
+ * `afterCommit: "background"` (a person's command, who waits for the answer) it returns once the transaction committed, and what
+ * the commit queued (re-checks of other items, the step's late reads) runs after it (Db.settled).
+ */
+export async function reduceItem(db: Db, event: ItemEvent, deps?: Partial<ReduceDeps>, o?: { afterCommit?: "background"; pre?: Preload | null }): Promise<Reduced> {
+  return await step(db, event.item, event.at, [event], event.kind, depsOf(deps), { ...(o?.afterCommit ? { afterCommit: o.afterCommit } : {}), ...(o?.pre ? { given: o.pre } : {}) });
+}
+
+/**
+ * What a step reads before its transaction, for a caller that reduces an item inside its own write (a claim, a run's end): with
+ * the facts statement, the item's facts load (preloadFacts) and a rule-approved head's sensitive-content check; hand the result
+ * to reduceItem's `pre`. `pre`: a load of the item made just before, which serves in place of another. Null without the facts
+ * statement.
+ */
+export async function prepareStep(db: Db, item: ItemKey, at: string, o: { pre?: Preload; deps?: Partial<ReduceDeps> } = {}): Promise<Preload | null> {
+  const d = depsOf(o.deps);
+  const pre = o.pre ?? (await d.preloadFacts(db, item, at));
+  if (pre) await d.prefetchSensitive(db, item, { now: at, pre });
+  return pre;
+}
+
+/**
+ * Re-runs next() for one item with no new event (re-checks and the sweep). `event` names the re-check in the history line. `pre`:
+ * a facts load of the item made just before (the sweep's page, preloadFactsMany), which serves as the step's own. `readFirst`
+ * false: the step takes the write lock at once, without its run on a read snapshot (the sweep's dry run found it writes, or
+ * failed: it passes false whenever a dry run was tried).
+ */
+export async function recheckItem(db: Db, item: ItemKey, at: string, cause: "recheck" | "sweep", o?: { event?: EventKind; deps?: Partial<ReduceDeps>; pre?: Preload | null; readFirst?: boolean }): Promise<Reduced> {
+  return await step(db, item, at, [], cause === "sweep" ? "sweep" : (o?.event ?? "time-due"), depsOf(o?.deps), {
+    ...(o?.pre ? { given: o.pre } : {}), ...(o?.readFirst === false ? { readFirst: false } : {}),
+  });
+}
+
+/**
+ * Re-checks a set of items a caller found itself (a setting or a health change of their repo), in rounds (reduceRound): one
+ * facts load and one write for up to roundSize() of them, as a keyed re-check's. `event` names the re-check in the history
+ * lines. Gives each item's outcome by its id (each item once).
+ */
+export async function recheckItems(db: Db, items: readonly ItemKey[], at: string, event: EventKind, deps?: Partial<ReduceDeps>): Promise<Map<string, RoundOutcome>> {
+  const seen = new Set<string>();
+  const todo = items.filter((item) => { const id = itemId(item); if (seen.has(id)) return false; seen.add(id); return true; });
+  if (!todo.length) return new Map();
+  return await reduceRound(db, todo.map((item) => ({ item, events: [], at, kind: event })), depsOf(deps), { ownIfLoadFails: true });
+}
+
+/** The key of the reads a facts load leaves for after the step (a stored review without its id, an approver's unread access: FactsDeps.readLater), then the item's id. */
+export const REVIEW_IDS = "review-ids:";
+
+export { FOLDS, headEvents, reduceBatch, reduceEvents, reduceRound } from "./batch.ts";
+import { reduceRound, roundSize, type RoundOutcome, type RoundUnit } from "./batch.ts";
 
 // ---- the pure part --------------------------------------------------------------------------------------------------------
 
@@ -192,7 +487,7 @@ const LIVE: TaskState[] = ["queued", "running"];
  * Item events that most often change nothing (a reading of what next() read already, a comment from someone the item does
  * not wait on): like a re-check, their step runs first on a read snapshot and takes the write lock only when it writes.
  */
-const READ_FIRST: readonly EventKind[] = ["checks-changed", "mergeable-changed", "comment", "files-read", "review-submitted", "draft-changed", "base-changed", "links-changed"];
+const READ_FIRST: readonly EventKind[] = ["checks-changed", "mergeable-changed", "comment", "files-read", "outside-read", "review-submitted", "draft-changed", "base-changed", "links-changed"];
 
 type TaskMove = { id: number; from: TaskState[]; patch: Parameters<typeof taskData.moveTask>[3] };
 
@@ -227,6 +522,14 @@ export type Intent = {
   release: { batch: number; head: string; by: string; why: string } | null;
   /** Why the requests this intent takes out did not run, when the event alone does not say (a refused update). */
   dropWhy?: string;
+  /** What the person who answered is told instead of the confirmation of their commands, when the answer did something else (Reduced.reply). */
+  reply?: string;
+  /** The refused push that takes them out (DroppedWork.refused), beside `dropWhy`. */
+  dropRefusal?: DroppedRefusal;
+  /** Someone else's push to `head` kept these running reviews: after the commit their calls are steered to it (ReduceDeps.steerReviews). */
+  steer?: { taskIds: number[]; head: string };
+  /** Of a person's commands: whether the approval stands, whether they ask for a full review before the merge, and the parts they fix (Applied). */
+  said?: { approvalStands?: boolean | undefined; asksReview?: boolean | undefined; fixes?: number[] | undefined };
 };
 
 /** What applyIntent reads beside the row: the facts before the event, and for a run's end its task and how the run ended. */
@@ -236,15 +539,28 @@ export type ApplyCtx = {
   end?: RunEnd | null;
   /** For a run's end: the task's start head was accepted (I8). Absent: only when it is the row's accepted head itself. */
   startAccepted?: boolean;
+  /**
+   * For a run's end and a stranded task: the task's newest run (null: none). An end applies only to the newest run of a running
+   * task, so an end sent late or again never moves a task the sweep corrected or a runner claimed since. Absent: not checked.
+   */
+  newest?: { id: number; open: boolean } | null;
   /** For a run's end: the task's progress stops before this run (src/data/task/stops.ts). Absent: none. */
   stops?: taskData.TaskStops | null;
-  /** For an answer: the task its question's cause names (a failed-twice question's task). */
+  /**
+   * For an answer: the task its question's cause names (a failed-twice question's task, or the refused task of a fork-workflows or
+   * cannot-push question). For a command beside such an open refusal question: its refused task.
+   */
   causeTask?: Task | null;
   /**
    * For someone else's push: the heads of our own pushes the new head lies under (the accepted head among them), when the
    * branch went back under the accepted head (a force-push of a stale branch); null or absent otherwise.
    */
   dropped?: readonly string[] | null;
+  /**
+   * For someone else's push: the start heads of running reviews that the new head holds (a push on top of them, not a rewrite).
+   * Such a review goes on at its own head, and the delta review next() starts once it ends covers the commits after it. Absent: none.
+   */
+  kept?: ReadonlySet<string>;
   /** For a command or an answer: the tracked repos, which an autorepin's target is read against (TaskTrigger.upstream). */
   tracked?: readonly string[];
   fns?: PureFns;
@@ -255,6 +571,21 @@ type PureFns = Pick<ReduceDeps, "applyCommands" | "retryRule">;
 
 const blank = (row: ItemRow): Intent => ({ row, tasks: [], cancel: [], moves: [], asks: [], effects: [], line: null, merged: null, refused: null, release: null });
 
+/**
+ * The intent of two events applied in turn (a fold, reduceBatch): `b` was applied on the row `a` left. Their writes add up (a task
+ * move once per task); of what an intent sets once, the later one's stands where it set it. Pure.
+ */
+export function foldIntents(a: Intent, b: Intent): Intent {
+  const moved = new Set(a.moves.map((m) => m.id));
+  const out: Intent = {
+    row: b.row, tasks: [...a.tasks, ...b.tasks], cancel: a.cancel === "all" || b.cancel === "all" ? "all" : [...new Set([...a.cancel, ...b.cancel])],
+    moves: [...a.moves, ...b.moves.filter((m) => !moved.has(m.id))], asks: [...a.asks, ...b.asks], effects: [...a.effects, ...b.effects],
+    line: b.line, merged: b.merged ?? a.merged, refused: b.refused, release: b.release ?? a.release,
+  };
+  const withdraws = b.withdraws ?? a.withdraws, failedTwice = b.failedTwice ?? a.failedTwice, dropWhy = b.dropWhy ?? a.dropWhy, dropRefusal = b.dropRefusal ?? a.dropRefusal, steer = b.steer ?? a.steer;
+  return { ...out, ...(withdraws !== undefined ? { withdraws } : {}), ...(failedTwice ? { failedTwice } : {}), ...(dropWhy !== undefined ? { dropWhy } : {}), ...(dropRefusal ? { dropRefusal } : {}), ...(steer ? { steer } : {}) };
+}
+
 /** The intent an event changes on the row (commands, answers, outcomes, pushes), before next() runs. Pure. */
 export function applyEvent(row: ItemRow, event: ItemEvent, ctx: ApplyCtx = { facts: null }): ItemRow {
   return applyIntent(row, event, ctx).row;
@@ -263,8 +594,42 @@ export function applyEvent(row: ItemRow, event: ItemEvent, ctx: ApplyCtx = { fac
 /** The longest note text a notice quotes. */
 const NOTE_NOTICE_CHARS = 1000;
 
-/** The row's new intent and the task, question and effect writes one event makes. Pure. */
+/**
+ * Whether a listed blocking part of an item approved for merge is planned now (planBlockersAtApproval, addFindings): not a
+ * placement part (it goes upstream), not one whose fix failed twice (checkFailed 2: a failed-twice question asks about it, and the
+ * merge goes on as for any part it could not make), not one a person accepted or a fresh check is deciding (Part.accepted,
+ * Part.verify), and, on the automatic rule's approval, not a part with a stop (addFindings leaves it listed: a person answers
+ * autoStopAsk). Pure.
+ */
+export function plannable(p: Part, approval: By): boolean {
+  return p.state === "listed" && p.blocking && !p.placement && (p.checkFailed ?? 0) < 2 && p.accepted === undefined && p.verify === undefined
+    && !(approval.login === AUTO_RULE && p.stop !== undefined);
+}
+
+/**
+ * The listed blocking parts of an item approved for merge are planned at the approval, as a blocker the review finds after it is
+ * (addFindings): the fix runs before the merge, and the merge gate holds for it. Listed parts of an approved item are the
+ * non-blocking follow-ups, so a blocker is never left listed by an approval except as plannable says. A dropped part is not listed,
+ * so a person's drop stays. Pure.
+ */
+function planBlockersAtApproval(parts: readonly Part[], approval: By): Part[] {
+  return parts.map((p) => (plannable(p, approval) ? { ...p, state: "planned" as const } : p));
+}
+
+/**
+ * The row's new intent and the task, question and effect writes one event makes. Pure. An event that gives an item its merge
+ * approval plans its listed blocking parts (planBlockersAtApproval), whichever path gave it: a command, an answer, the automatic
+ * rule, a carried pull request's row, or a person's approval that takes over the automatic rule's (`take`, or a merge answer).
+ */
 export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
+  const it = applyIntentOf(row0, event, ctx);
+  const row = it.row;
+  const gained = row.kind === "pr" && row.goal === "merge" && row.approved !== null && (row0.approved === null || (row0.approved.login === AUTO_RULE && row.approved.login !== AUTO_RULE));
+  if (gained) row.parts = planBlockersAtApproval(row.parts, row.approved!);
+  return it;
+}
+
+function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
   const it = blank({ ...row0 });
   const row = it.row;
   const f = ctx.facts;
@@ -297,20 +662,35 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       break;
     // A refusal for a draft or another base clears once the PR is marked ready or retargeted.
     case "draft-changed": case "base-changed":
+      if (event.kind === "draft-changed" && !event.draft && row.kind === "pr") row.readyAt = event.at;
       clearable();
       break;
     case "head-moved": {
-      row.triesSince = event.at;
+      // AutoCraft's own push keeps the window: the ends and updates triesAt carries from the heads before it (carryOwnChain) lie before it.
+      if (!event.own) row.triesSince = event.at;
+      // The mirror caught up with the head a run found, or moved past it: next() goes on from the head it shows.
+      if (row.headLeft && row.headLeft.from !== event.head) row.headLeft = null;
       if (row.mergeRefused && row.mergeRefused.head !== event.head) row.mergeRefused = null;
       if (row.mergeStarted && row.mergeStarted.head !== event.head) row.mergeStarted = null;
       // A carry is for the head GitHub refused the push at: at a new head the work goes on here, and is carried again if refused.
       if (row.carry && row.carry.head !== event.head) row.carry = null;
+      if (!event.own && autoReviewed(row, f)) {
+        // The automatic review is once per PR: commits after it get none of AutoCraft's own, and its recommendation was about the
+        // code before them. The PR is nobody's again; a person's `review` reviews it.
+        Object.assign(row, { goal: null, fullReview: false, afterReview: null, started: null, approved: null, authorAsk: null, parked: null, answers: null });
+        it.line = `${headMoveWords(event)} after AutoCraft's automatic review: later pushes are reviewed when a person asks`;
+      }
       if (!event.own) {
-        if (row.authorAsk && event.pusher !== null && event.pusher === author && event.at > row.authorAsk.at) row.authorAsk = null;
+        if (row.authorAsk && event.at > row.authorAsk.at) row.authorAsk = null;
+        // Answers given about the code before it carry no further: the new commits are not what they answered.
+        if (row.answers?.length) row.answers = null;
         // Someone else's push: a pushing task works from a head that is gone, and a review of the old head says nothing of the new.
+        // A running review whose head the new one holds goes on, though: a delta review covers the commits after it once it ends.
+        const goesOn: Task[] = [];
         for (const t of liveList(f)) {
           if (t.headAtStart === event.head) continue;
-          if (t.pushes || (t.kind === "review" && t.scope !== "post-merge")) it.moves.push(cancelMove(t.id, event.at));
+          if (keptReview(f, t, ctx.kept)) goesOn.push(t);
+          else if (t.pushes || (t.kind === "review" && t.scope !== "post-merge")) it.moves.push(cancelMove(t.id, event.at));
         }
         // The branch went back under our own pushes: the new head is accepted, as it was before them, and the parts those
         // pushes fixed are planned again. Otherwise the accepted head would stay ahead of a mirror that has synced already.
@@ -320,7 +700,17 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
           row.acceptedHead = event.head;
           const again = row.parts.filter((p) => p.state === "fixed" && p.fixedAt !== undefined && dropped.has(p.fixedAt)).map((p) => p.n);
           if (again.length) row.parts = row.parts.map((p) => (again.includes(p.n) ? { ...p, state: "planned", fixedAt: undefined } : p));
-          it.line = `${event.pusher ?? "Someone"} pushed ${short(event.head)}, under our push ${short(from)}: the branch went back${again.length ? `; part${again.length > 1 ? "s" : ""} ${again.join(", ")} planned again` : ""}`;
+          it.line = `${headMoveWords(event)}, under our push ${short(from)}: the branch went back${again.length ? `; part${again.length > 1 ? "s" : ""} ${again.join(", ")} planned again` : ""}`;
+        }
+        if (goesOn.length) {
+          // Its live calls are sent the new commits after the commit when steering can reach them (steerKeptReviews); otherwise, or
+          // when the review ends with a finding or a question, the delta review of the commits follows it.
+          it.steer = { taskIds: goesOn.map((t) => t.id), head: event.head };
+          const which = goesOn.map((t) => `review task ${t.id} goes on at ${short(t.headAtStart)}`).join(", ");
+          const many = goesOn.length > 1;
+          const after = `${which}; its calls are sent the new commits where they can take them, and the commits are reviewed after ${many ? "them" : "it"} where ${many ? "they" : "it"} cannot`;
+          // The branch going back sets a line of its own: the review's goes after it.
+          it.line = it.line === null ? `${headMoveWords(event)}; ${after}` : `${it.line}; ${after}`;
         }
       }
       clearable();
@@ -328,6 +718,9 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
     }
     case "checks-changed":
       clearable();
+      break;
+    case "outside-listed":
+      row.outsideN = Math.max(row.outsideN ?? 0, event.n);
       break;
     case "mergeable-changed": case "review-submitted": {
       clearable();
@@ -404,17 +797,33 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       row.triesSince = event.at;
       break;
     case "reopened":
-      Object.assign(row, { goal: null, fullReview: false, afterReview: null, started: null, approved: null, authorAsk: null, requests: [], carry: null, mergeQueued: null, mergeStarted: null, mergeRefused: null, parked: null, updateFirst: null, triesSince: event.at });
+      // A reopened PR may get the automatic review once more when it is ready again (ItemRow.autoReview).
+      Object.assign(row, { goal: null, fullReview: false, afterReview: null, started: null, approved: null, authorAsk: null, requests: [], carry: null, mergeQueued: null, mergePaused: null, mergeStarted: null, mergeRefused: null, parked: null, updateFirst: null, triesSince: event.at, answers: null, autoReview: null });
       it.cancel = "all";
       break;
     case "auto-eligible": {
       // The automatic rule takes up only a PR some runner opted in for the repo can review now; otherwise it stays idle
       // (design 2.4, 10.4). Its head is the one the rule judged, so check 11's final review covers it, not a delta review.
       const head = headOf(f);
-      if (row.kind === "pr" && head !== null && ruleTakesUp(f?.runner.review) && row.state === "idle" && row.goal === null && row.parked === null) {
+      // A PR the automatic review took up is not the rule's (src/item/auto-rule.ts autoRuleCandidates).
+      if (row.kind === "pr" && head !== null && ruleTakesUp(f?.runner.review) && row.state === "idle" && row.goal === null && row.parked === null && !row.autoReview?.taken) {
         const by = { login: AUTO_RULE, at: event.at, via: "auto" as const };
         Object.assign(row, { goal: "merge", fullReview: false, started: by, approved: by, acceptedHead: head });
         // Automatic work ranks below a person's; a weight a person gave before stays, even one equal to the person default.
+        if (row.weightAuto || (row.weight === WEIGHT_DEFAULT && !row.weightGiven)) Object.assign(row, { weight: WEIGHT_AUTO, weightAuto: true });
+      }
+      break;
+    }
+    case "auto-review": {
+      // The repo's automatic review of a PR nobody started (src/item/auto-review.ts): goal review at the head it was taken up at,
+      // started by the automatic rule's actor, so the switches gate it as automatic work and it ends at its recommendation. Taken up
+      // only while some runner opted in for the repo can review it now, as the rule's work is; otherwise nothing changes and the event
+      // keeps no key, so it is sent again. A take or a skip marks the PR decided (ItemRow.autoReview), once.
+      const head = headOf(f);
+      const free = row.kind === "pr" && !row.autoReview && row.state === "idle" && row.goal === null && row.parked === null && row.started === null && row.approved === null;
+      if (free && event.skipped) row.autoReview = { at: event.at, taken: false };
+      else if (free && head !== null && ruleTakesUp(f?.runner.review)) {
+        Object.assign(row, { goal: "review", fullReview: false, started: { login: AUTO_RULE, at: event.at, via: "auto" as const }, approved: null, acceptedHead: head, autoReview: { at: event.at, taken: true } });
         if (row.weightAuto || (row.weight === WEIGHT_DEFAULT && !row.weightGiven)) Object.assign(row, { weight: WEIGHT_AUTO, weightAuto: true });
       }
       break;
@@ -435,12 +844,14 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       row.requests = row.requests.filter((s) => !asked(s.trigger));
       const what = [...queued.map((t) => `task ${t.id} (${t.kind}) cancelled`), ...(waiting.length ? [`${waiting.length} waiting request${waiting.length === 1 ? "" : "s"} dropped`] : [])];
       it.line = `${event.by.login} withdrew ${whose} message: ${what.join(", ")}`;
+      spendAutoReview(row, event.by.login, event.at);
       break;
     }
     case "command": {
-      const applied = commandsAt(fns, row, event.commands, event.by, f, { question: f?.question ?? null, seenHead: f?.kind === "pr" ? event.head ?? null : null, tracked: ctx.tracked, said: eventKeyOf(event) });
+      const applied = handedOver(commandsAt(fns, row, event.commands, event.by, f, { question: f?.question ?? null, seenHead: f?.kind === "pr" ? event.head ?? null : null, tracked: ctx.tracked, said: eventKeyOf(event), reason: event.text }), event, row);
       const answered = !!f?.question && answersQuestion(event.commands);
-      return { ...commandIntent(it, applied, event.at, `${event.by.login}: ${applied.line}`, answered), ...newerMessage(f?.question, event.by.login) };
+      const out = spentBy(commandIntent(it, applied, event.at, `${event.by.login}: ${applied.line}`, answered), event.by.login, event.at);
+      return { ...ownReviewTaken(answered ? carryDropped(carryOnYes(out, f, f?.question, ctx.causeTask ?? f?.asker, event.commands, event.at, event.by), f, f?.question, event.commands, event.at, event.by) : out, f), ...newerMessage(f?.question, event.by.login) };
     }
     case "proposal": {
       const q = f?.question?.state === "open" ? f.question : null;
@@ -452,10 +863,20 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
     }
     case "answer": {
       const q = f?.question ?? null;
-      if (!q || q.id !== event.questionId) return { ...it, row: row0, refused: `${event.by.login} answered a question that is not open: ${event.text}` };
-      if (event.commands === null) return { ...it, row: row0, refused: `${event.by.login} answered: ${event.text} (not clear; nothing runs)`, ...(event.yes ? {} : newerMessage(q, event.by.login)) };
-      const applied = commandsAt(fns, row, event.commands, event.by, f, { question: q, seenHead: f?.kind === "pr" ? event.head ?? null : null, tracked: ctx.tracked, said: eventKeyOf(event) });
-      const out = commandIntent(it, applied, event.at, `${event.by.login} answered: ${applied.line}`, true);
+      if (!q || q.id !== event.questionId) return { ...it, row: row0, refused: `${answerer(event.by)} answered a question that is not open: ${event.text}` };
+      // A standing yes holds only at the head and under the approval it was judged with, on an open pull request nobody holds or made a
+      // draft (standingAnswer): a push, a release, a hold, a close or the approver's lost access may come before it is applied.
+      if (event.by.via === "auto" && !(f?.kind === "pr" && event.by.head === f.github.head && row.acceptedHead === f.github.head && f.github.state === "open" && !f.github.draft && !row.parked && row.goal === "merge" && row.approved && row.approved.login !== AUTO_RULE && approverConfirmed(f.merge))) {
+        return { ...it, row: row0, refused: "AutoCraft did not take its recommendation: the pull request, its approval or the approver's access changed" };
+      }
+      if (event.commands === null) return { ...it, row: row0, refused: `${answerer(event.by)} answered: ${event.text} (not clear; nothing runs)`, ...(event.yes ? {} : newerMessage(q, event.by.login)) };
+      // A bare yes to dropped work nothing is recommended for: it would only ask the same question again.
+      if (q.cause.kind === "decision" && q.cause.rule === "dropped-work" && !q.recommendation.length && saysYes(event.commands)) {
+        const nothing = `${answerer(event.by)} answered: ${event.text} (a yes runs nothing here: push to the branch, or reply merge or hold)`;
+        return { ...it, row: row0, refused: nothing, reply: `${nothing}.` };
+      }
+      const applied = commandsAt(fns, row, event.commands, event.by, f, { question: q, seenHead: f?.kind === "pr" ? event.head ?? null : null, tracked: ctx.tracked, said: eventKeyOf(event), reason: event.text });
+      const out = ownReviewTaken(carryDropped(carryOnYes(commandIntent(it, applied, event.at, event.by.via === "auto" ? applied.line : `${event.by.login} answered: ${applied.line}`, true), f, q, ctx.causeTask ?? f?.asker, event.commands, event.at, event.by), f, q, event.commands, event.at, event.by), f);
       // A yes (or merge) on a failed-twice question of a ci-fix for a batch the PR failed alone in: batch it again, since the
       // same ci-fix at the same head would find the same nothing.
       const batch = q.kind === "failed-twice" && q.cause.kind === "failed-twice" && q.cause.task === "ci-fix" && ctx.causeTask?.id === q.cause.taskId ? ctx.causeTask.trigger.failedBatch : undefined;
@@ -463,47 +884,99 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       // A yes on a merge refusal only a person can clear: they cleared it, so the merge is tried again.
       if (yes && q.cause.kind === "cannot" && (q.cause.rule === "human-review" || q.cause.rule === "repin-failed") && out.row.mergeRefused && !out.row.mergeRefused.canClear) out.row = { ...out.row, mergeRefused: null };
       if (batch && yes && f?.kind === "pr" && f.merge.ejected?.car === batch.id) {
-        out.release = { batch: batch.id, head: f.github.head, by: event.by.login, why: `${event.by.login} answered: ${event.text}` };
+        out.release = { batch: batch.id, head: f.github.head, by: event.by.login, why: `${answerer(event.by)} answered: ${event.text}` };
       }
       return out;
     }
     case "run-ended": {
       const task = ctx.task;
       const end = ctx.end;
-      if (!task || !end || !LIVE.includes(task.state)) break;
-      onRunEnd(it, task, end, triesOf(f, task), event.at, fns, ctx.startAccepted ?? (task.headAtStart !== null && task.headAtStart === row0.acceptedHead), ctx.stops ?? NO_STOPS, prDefaultHead(f), carryCtx(f));
+      if (!task || !end || !endsTry(task, event.runId, ctx.newest)) break;
+      // A cancelled end (its task stopped running while it ran) never retries: its task is no longer live, so endsTry dropped
+      // it above. A running task with such an end is left to the stranded-task sweep.
+      if (end.end === "cancelled") break;
+      if (leftHead(it, f, task, end, event.at)) break;
+      // A review that ran on its starter's restricted Task Runner decides nothing (restrictedEnds).
+      if (task.restricted && task.kind === "review") {
+        restrictedEnds(it, task, end, triesOf(f, task), event.at, fns, ctx.stops ?? NO_STOPS, prHead(f), f?.github.author ?? null);
+        break;
+      }
+      onRunEnd(it, task, end, triesOf(f, task), event.at, fns, ctx.startAccepted ?? (task.headAtStart !== null && task.headAtStart === row0.acceptedHead), ctx.stops ?? NO_STOPS, prDefaultHead(f), carryCtx(f), prHead(f), f?.kind === "pr" && f.github.ownPr === true);
+      // A review that was kept through someone else's push ends at its start head while the PR is already at a newer one: its
+      // question is asked at the head the PR has now, or the same step would withdraw it (causeHolds). The delta review of the
+      // newer commits starts once it is answered.
+      if (f?.kind === "pr" && task.kind === "review" && task.scope !== "post-merge" && task.headAtStart !== null && f.github.head !== task.headAtStart) {
+        for (const a of it.asks) {
+          if ((a.cause.kind === "decision" || a.cause.kind === "author-work") && a.cause.taskId === task.id && a.cause.head === task.headAtStart) a.cause = { ...a.cause, head: f.github.head };
+        }
+      }
       // A ci-fix for a batch the PR failed alone in that found nothing of the PR's to fix (notThePrs, or nothing to do): the
       // batch is set aside once per head (no ci-fix try counted at it before), so the queue tests the PR again. A second one
-      // at the head counts as the failed try that asks.
+      // at the head counts as the failed try that asks. A ci-fix on the moved default branch (`onMain`) counts its own tries
+      // (`ci-fix:main`), so its first such end sets the batch aside even after the ci-fix on the car's base failed twice.
+      // An ejection a car triage made (the triage reproduced the failure with the PR in the car) or one that held (the cars rebuilt
+      // without the PR ran green) is not set aside so on the car's base: that evidence outweighs a session that could not reproduce
+      // the failure, and the end counts as a failed try, so the next try runs and a second one asks failed-twice. The evidence is
+      // of the car's base, so a CI fix on the moved default branch that finds the failure gone there still sets it aside.
       const batch = task.kind === "ci-fix" ? task.trigger.failedBatch : undefined;
-      if (batch && end.end === "outcome" && end.outcome === "nothing-to-do" && f?.kind === "pr" && f.merge.ejected?.car === batch.id
-        && task.headAtStart === f.github.head && triesOf(f, task).work === 0) {
+      const ejected = batch && f?.kind === "pr" ? f.merge.ejected : null;
+      if (batch && end.end === "outcome" && end.outcome === "nothing-to-do" && f?.kind === "pr" && ejected?.car === batch.id
+        && (task.trigger.onMain !== undefined || (ejected.source !== "triage" && !ejected.held)) && task.headAtStart === f.github.head && triesOf(f, task).work === 0) {
         it.release = { batch: batch.id, head: f.github.head, by: "core", why: end.result?.notThePrs ? "the CI fix found the failure is not the PR's" : "the CI fix found nothing to fix" };
       }
       break;
     }
     case "run-lost": {
       const task = ctx.task;
-      if (!task || !LIVE.includes(task.state)) break;
-      onRunEnd(it, task, { end: "infra", layer: event.layer, error: event.error }, triesOf(f, task), event.at, fns, false, ctx.stops ?? NO_STOPS, prDefaultHead(f), carryCtx(f));
+      if (!task || !endsTry(task, event.runId, ctx.newest)) break;
+      const end: InfraEnd = { end: "infra", layer: event.layer, error: event.error, ...(event.movedTo !== undefined && { movedTo: event.movedTo }) };
+      if (leftHead(it, f, task, end, event.at)) break;
+      if (task.restricted && task.kind === "review") {
+        restrictedEnds(it, task, end, triesOf(f, task), event.at, fns, ctx.stops ?? NO_STOPS, prHead(f), f?.github.author ?? null);
+        break;
+      }
+      onRunEnd(it, task, end, triesOf(f, task), event.at, fns, false, ctx.stops ?? NO_STOPS, prDefaultHead(f), carryCtx(f), prHead(f));
+      break;
+    }
+    // A task the sweep found running with no open run: its try ended on the runner layer, and the retry rule queues the next
+    // one in a fresh session (or ends the task), so the item shows that wait or that run. Only while that still holds.
+    case "task-stranded": {
+      const task = ctx.task;
+      const newest = ctx.newest ?? null;
+      if (!task || task.state !== "running" || newest?.open || (newest?.id ?? null) !== event.runId) break;
+      if (task.restricted && task.kind === "review") {
+        restrictedEnds(it, task, { end: "infra", layer: "runner", error: "the task was running with no run; the sweep ended its try" }, triesOf(f, task), event.at, fns, NO_STOPS, prHead(f), f?.github.author ?? null);
+        break;
+      }
+      onRunEnd(it, task, { end: "infra", layer: "runner", error: "the task was running with no run; the sweep ended its try" }, triesOf(f, task), event.at, fns, false, NO_STOPS, prDefaultHead(f), carryCtx(f), prHead(f));
       break;
     }
     case "merge-event": {
       const m = event.event;
+      // An event from the inbox may come after what a later pass told: an older refusal does not replace it.
+      if ((m.kind === "refused" || m.kind === "needs-resolution" || m.kind === "needs-car-fix")
+        && [row.mergeStarted, row.mergeRefused].some((x) => x && x.at > event.at)) break;
       switch (m.kind) {
         case "merge-started":
+          // The landing of an older version is no merge call of the PR, which stays open at its head.
+          if (row.mergeRiding?.head === m.head) break;
           row.mergeStarted = { head: m.head, at: event.at, call: m.call };
           row.mergeRefused = null;
           break;
         case "merged":
           row.mergeStarted = null;
           row.mergeQueued = null;
+          row.mergeRiding = null;
           row.mergeRefused = null;
           row.requests = [];
           it.merged = m.sha;
           break;
         case "refused": {
           row.mergeStarted = null;
+          // A refusal only a person can clear takes the PR out of its car; one of an older version is not a refusal of the head.
+          if (!m.canClear && row.mergeRiding?.head === m.head) row.mergeRiding = null;
+          // What is stored for the head stays: next() reads nothing of an older version's refusal or conflict.
+          if (f?.kind === "pr" && f.github.head !== m.head) break;
           row.mergeRefused = {
             head: m.head, at: event.at, reason: m.reason, canClear: m.canClear,
             ...(m.retryAt ? { retryAt: m.retryAt } : {}), ...(m.main !== undefined ? { main: m.main } : {}), ...(m.batch !== undefined ? { batch: m.batch } : {}),
@@ -513,7 +986,8 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
         }
         // The head, or its resolution, does not merge onto a car's base: next() starts a conflict task onto that base (check 13).
         case "needs-resolution": {
-          const resolution = f?.kind === "pr" && f.github.head === m.head ? f.landing.resolution : null;
+          if (f?.kind === "pr" && f.github.head !== m.head) break;
+          const resolution = f?.kind === "pr" ? f.landing.resolution : null;
           row.mergeRefused = {
             head: m.head, at: event.at, reason: `does not merge onto ${m.base.slice(0, 7)} in the merge train`, canClear: true,
             conflict: { main: m.base, commit: resolution?.commit ?? null },
@@ -534,11 +1008,15 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
           break;
         // Out of the car, with the approval kept: the facts read the ejection (MergeFacts.ejected) and next() starts its ci-fix.
         case "ejected":
+          if (row.mergeRiding?.head === m.head) row.mergeRiding = null;
           if (row.mergeStarted?.call.by === "batch" && row.mergeStarted.call.batch === m.car) row.mergeStarted = null;
           break;
         // Back to the queue. An ejection the train found wrong no longer holds (outcome `wrong`): its ci-fix stops, unless a newer
-        // ejection holds the PR (an `ejected` in the same pass wins).
+        // ejection holds the PR (an `ejected` in the same pass wins). With `landed`, the car landed the approved version of the PR,
+        // whose newer commits stay open: nothing of the PR ends, and it goes on at its head.
         case "left-car":
+          if (m.landed) row.mergeLanded = landedOf(row, m.car, m.landed, event.at);
+          if (row.mergeRiding?.car === m.car) row.mergeRiding = null;
           if (row.mergeStarted?.call.by === "batch" && row.mergeStarted.call.batch === m.car) row.mergeStarted = null;
           if (f?.kind === "pr" && !f.merge.ejected) {
             for (const t of liveList(f)) if (t.kind === "ci-fix" && t.trigger.failedBatch) it.moves.push(cancelMove(t.id, event.at));
@@ -558,6 +1036,20 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
   return it;
 }
 
+/**
+ * The instructions an implementation PR's issue handed it (CommandEvent.handed), planned as a person's parts of the PR beside the
+ * event's commands: next() runs a fix of them before the merge (check 12), and a fix that cannot make them asks.
+ */
+function handedOver(applied: ReturnType<typeof applyCommands>, event: { commands: readonly unknown[]; handed?: string[] }, row: ItemRow): ReturnType<typeof applyCommands> {
+  if (!event.handed?.length || row.kind !== "pr") return applied;
+  const before = applied.row.parts;
+  const parts = event.handed.reduce<Part[]>((ps, title) => withInstructions(ps, title, applied.row.outsideN), [...before]);
+  const added = parts.slice(before.length).map((p) => p.n);
+  if (!added.length) return applied;
+  const line = t("Plans part {parts}: instructions given on the issue that its implementation did not make.", { parts: added.join(", ") });
+  return { ...applied, row: { ...applied.row, parts }, line: event.commands.length ? `${applied.line} ${line}` : line };
+}
+
 /** A message from the person whose unclear message the open question proposes a reading of: that proposal is stale. */
 function newerMessage(q: Question | null | undefined, login: string): Pick<Intent, "withdraws"> {
   const p = proposalOf(q);
@@ -575,25 +1067,29 @@ function commandIntent(it: Intent, applied: ReturnType<typeof applyCommands>, at
     || intentOf(applied.row) !== intentOf(it.row);
   const row = changesWork ? { ...applied.row, triesSince: at } : applied.row;
   if (applied.cancel === "all") row.requests = [];
-  return { ...it, row, tasks: applied.tasks, effects: applied.effects, cancel: applied.cancel, line };
+  return { ...it, row, tasks: applied.tasks, effects: applied.effects, cancel: applied.cancel, line, said: { approvalStands: applied.approvalStands, asksReview: applied.asksReview, fixes: applied.fixes } };
 }
 
-/** The row's intent a command can change, without the weight and the head the person saw. */
-const intentOf = ({ weight: _w, weightAuto: _a, weightGiven: _g, seenHead: _s, ...rest }: ItemRow): string => JSON.stringify(rest);
+/**
+ * The row's intent a command can change, without the weight, the head the person saw and the time of their plain issue review,
+ * which every such review writes anew (ItemRow.reviewAskedAt).
+ */
+const intentOf = ({ weight: _w, weightAuto: _a, weightGiven: _g, seenHead: _s, reviewAskedAt: _r, ...rest }: ItemRow): string => JSON.stringify(rest);
 
 /**
  * applyCommands at the head the commands work from. While our push is ahead of the mirror (next() waits for the mirror) that
  * is the accepted head, not the mirror's head under it: a task they queue is seeded with our push, and a goal they start keeps
  * the accepted head rather than moving it back under our push to the head the mirror shows.
  */
-function commandsAt(fns: PureFns, row: ItemRow, commands: Parameters<typeof applyCommands>[1], by: Parameters<typeof applyCommands>[2], f: Facts | null, o: { question: Question | null; seenHead: string | null; tracked?: readonly string[]; said?: string | null }): ReturnType<typeof applyCommands> {
+function commandsAt(fns: PureFns, row: ItemRow, commands: Parameters<typeof applyCommands>[1], by: Parameters<typeof applyCommands>[2], f: Facts | null, o: { question: Question | null; seenHead: string | null; tracked?: readonly string[]; said?: string | null; reason?: string }): ReturnType<typeof applyCommands> {
   const under = f?.kind === "pr" && f.review.aheadOfMirror === true && row.acceptedHead !== null ? f.github.head : null;
   const head = under !== null ? row.acceptedHead : headOf(f);
   const applied = fns.applyCommands(row, commands, by, {
     question: o.question, head, seenHead: o.seenHead, live: f?.live ?? { pushing: null, readOnly: [] }, author: f?.github.author ?? null,
-    linked: f?.links?.waitsOn.map((l) => ({ item: l.item, head: l.head })) ?? [], offDefault: f?.links?.offDefault ?? [], ...(o.tracked ? { tracked: o.tracked } : {}),
-    reviewed: reviewedOf(f), ...(o.said ? { said: o.said } : {}), asker: f?.asker ?? null,
+    linked: linkedOf(f), holds: holdsOf(f), offDefault: f?.links?.offDefault ?? [], ...(o.tracked ? { tracked: o.tracked } : {}),
+    reviewed: reviewedOf(f), ...(o.said ? { said: o.said } : {}), asker: f?.asker ?? null, approverOut: approverOutOn(f), refused: f ? refusedHere(f) : [],
     updateDropped: !!row.updateFirst && f?.kind === "pr" && f.afterUpdate?.[row.updateFirst.key]?.state === "dropped",
+    implementationPr: implementationPrOf(f), bug: f?.kind === "issue" && f.bug === true, ...(o.reason !== undefined ? { reason: o.reason } : {}),
   });
   if (under === null || applied.row.acceptedHead !== under) return applied;
   return { ...applied, row: { ...applied.row, acceptedHead: row.acceptedHead } };
@@ -604,6 +1100,20 @@ const headOf = (f: Facts | null): string | null => (f ? (f.kind === "pr" ? f.git
 function liveList(f: Facts | null): Task[] {
   if (!f) return [];
   return [...(f.live.pushing ? [f.live.pushing.task] : []), ...f.live.readOnly.map((l) => l.task)];
+}
+
+/** Whether run `runId`'s end ends the task's try: the task runs, and the run is its newest (when `newest` was read). */
+const endsTry = (task: Task, runId: number, newest: { id: number } | null | undefined): boolean =>
+  task.state === "running" && (newest === undefined || newest?.id === runId);
+
+/**
+ * Whether someone else's push keeps live task `t`: a running review that is not post-merge or a fix-check, whose start head the new head holds
+ * (`kept`, read by the reducer before its transaction: `reviewStartsUnder`).
+ */
+function keptReview(f: Facts | null, t: Task, kept: ReadonlySet<string> | undefined): boolean {
+  // A fix-check reads one fix-up's own diff: someone else's push leaves nothing for it to judge, so it is cancelled.
+  if (!kept?.size || t.pushes || t.kind !== "review" || t.scope === "post-merge" || t.scope === "fix-check" || t.headAtStart === null) return false;
+  return kept.has(t.headAtStart) && !!f?.live.readOnly.some((l) => l.task.id === t.id && l.claimed);
 }
 
 const cancelMove = (id: number, at: string): TaskMove => ({ id, from: LIVE, patch: { state: "cancelled", at } });
@@ -618,44 +1128,53 @@ const short = (sha: string | null) => (sha ? sha.slice(0, 7) : "the head");
 const NO_STOPS: taskData.TaskStops = { wentOn: 0, pending: null };
 
 const prDefaultHead = (f: Facts | null): string | null => (f?.kind === "pr" ? f.github.defaultHead : null);
-/** What a carry needs of the PR's facts (carries): an open PR on the author's fork that AutoCraft did not open. */
-type CarryCtx = { app: boolean; editsOff: boolean; reviewed: readonly string[] };
-const carryCtx = (f: Facts | null): CarryCtx | null =>
-  f?.kind === "pr" && f.github.fork && f.github.state === "open" && !f.github.ownHead
-    ? { app: f.app === true, editsOff: !f.github.maintainerCanModify, reviewed: f.review.fullHeads ?? [] } : null;
+const prHead = (f: Facts | null): string | null => (f?.kind === "pr" ? f.github.head : null);
 
 /**
- * The cause of a `cannot` a task's end found. A PR's `package-sources` also records the default branch's head (`defaultHead`): the
- * sources are the default branch's, so its next head ends the question too.
+ * The cause of a `cannot` a task's end found. A PR's `package-sources` and `stale-lock` also record the default branch's head
+ * (`defaultHead`): the sources or the stale Cargo.lock may be the default branch's, so its next head ends the question too. A
+ * `stale-lock` block that names the default head its lint ran on (`defaultHead`) records that one, not the head at the run's end.
  */
 function cannotCause(task: Task, block: CannotBlock, defaultHead: string | null): Extract<Cause, { kind: "cannot" }> {
-  return { kind: "cannot", head: task.headAtStart, rule: block.rule, detail: block.detail, taskId: task.id, ...(block.rule === "package-sources" && defaultHead ? { defaultHead } : {}) };
+  return { kind: "cannot", head: task.headAtStart, rule: block.rule, detail: block.detail, taskId: task.id, ...((block.rule === "stale-lock" || block.rule === "patch-unbuildable") && block.defaultHead ? { defaultHead: block.defaultHead } : (block.rule === "package-sources" || block.rule === "stale-lock") && defaultHead ? { defaultHead } : {}), ...(block.rule === "patch-unbuildable" && block.base && { base: block.base }), ...(block.layer && { layer: block.layer }), ...(block.onHead && { onHead: true as const }), ...(block.retried && { retried: true as const }) };
 }
 
 /**
  * `startAccepted`: the task's start head was accepted, so a push from it moves the accepted head (I8). `stops`: the task's progress
  * stops before this run. `defaultHead`: a PR's default-branch head now (cannotCause). `carry`: the PR is open on the author's fork (carries).
+ * `liveHead`: a PR's head now. `ownPr`: the PR's GitHub author is AutoCraft (describeEnds).
  */
-function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string, fns: PureFns, startAccepted: boolean, stops: taskData.TaskStops, defaultHead: string | null, carry: CarryCtx | null): void {
+function onRunEnd(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tries: Tries, at: string, fns: PureFns, startAccepted: boolean, stops: taskData.TaskStops, defaultHead: string | null, carry: CarryCtx | null, liveHead: string | null, ownPr = false): void {
   const row = it.row;
   const done = (outcome: Task["outcome"], result: TaskResult | null, pushedHead: string | null = null, extra: { tries?: number } = {}) =>
     it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome, result, pushedHead, ...extra } });
-  if (end.end === "infra" || end.end === "stopped" || end.end === "fault" || end.end === "unread" || end.outcome === "failed") {
+  if (end.end === "outcome") personDrops(row, task, end.result, at);
+  if (end.end === "infra" || end.end === "stopped" || end.end === "fault" || end.end === "unread" || end.end === "source-size" || end.end === "clone-incomplete" || end.end === "packages-missing" || end.outcome === "failed") {
     if (end.end === "outcome" && end.cannot) {
+      // A block with no detail says the run's why or summary instead, else that the task gave no reason: a question always has text.
+      // cannotText puts the detail inside its own sentence, so the stand-in ends without a period.
+      const block: CannotBlock = { ...end.cannot, detail: textOr(end.cannot.detail) ?? (textOr(end.why, end.result?.summary)?.replace(/\.+$/, "") || noDetail(task)) };
       // A failed end counts as a work try, as every failed end does (triesAt sums `tries`).
-      done("failed", { ...(end.result ?? { summary: end.why }), cannot: end.cannot }, null, { tries: task.tries + 1 });
-      // A car's CI fix asks nobody: the train goes on with the car as a red car with no fix.
-      if (task.trigger.carFix) return;
-      const rule = end.cannot.rule;
-      if ((rule === "fork-workflows" || rule === "cannot-push") && carries(row, task, rule, carry)) {
-        carryOut(it, task, end.cannot.detail, at, { kind: "cannot", rule, detail: end.cannot.detail, triesLeft: tries.work + 1 < WORK_TRIES_MAX });
+      done("failed", { ...(end.result ?? { summary: end.why }), cannot: block }, null, { tries: task.tries + 1 });
+      // A car's CI fix asks nobody, and neither does a lint-timeout whose PR head moved during the lint: its question would end at once.
+      const rule = block.rule;
+      // A fix-up for outside findings alone asks nobody about the block and carries nothing: its findings are left
+      // (src/task/outside.ts outsideLeft), but for a blocker it confirmed.
+      if (task.trigger.outsideOnly) outsideBlockers(it, task, end.result, at);
+      if (task.trigger.carFix || task.trigger.outsideOnly || (rule === "lint-timeout" && liveHead !== null && task.headAtStart !== null && liveHead !== task.headAtStart)) return;
+      const refused = rule === "fork-workflows" || rule === "cannot-push" ? rule : null;
+      if (refused && carries(row, task, refused, carry)) {
+        carryOut(it, task, block.detail, at, { kind: "cannot", rule: refused, detail: block.detail, triesLeft: tries.work + 1 < WORK_TRIES_MAX, ...(block.onHead && { onHead: true as const }) });
         return;
       }
       if (!fixStops(row, task, { kind: "cannot", triesLeft: tries.work + 1 < WORK_TRIES_MAX })) return;
-      it.asks.push({ kind: "cannot", text: cannotText(end.cannot), recommendation: [], cause: cannotCause(task, end.cannot, defaultHead) });
+      // A refusal a person's yes would carry (the yes accepts the refused head) offers the carry as its recommendation.
+      const offer = refused !== null && carriesOnYes(row, task, refused, carry);
+      const cause = cannotCause(task, block, defaultHead);
+      it.asks.push({ kind: "cannot", text: offer ? carryOfferText(block) : cannotText(block, task), recommendation: [], cause: offer ? { ...cause, carry: true } : cause });
       return;
     }
-    retry(it, task, end, tries, at, fns, stops);
+    retry(it, task, end, tries, at, fns, stops, liveHead);
     return;
   }
   const result = end.result;
@@ -670,17 +1189,34 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
       if (head && row.kind === "pr" && task.kind !== "implement" && !task.trigger.carFix && startAccepted) row.acceptedHead = head;
       const fixed = fixedBy(task, result);
       if (fixed.size) row.parts = row.parts.map((p) => (fixed.has(p.n) && p.state !== "dropped" ? { ...p, state: "fixed", fixedAt: head ?? undefined } : p));
-      if (result.openedPr !== undefined && row.kind === "issue") row.prNumber = result.openedPr;
+      outsideEnds(it, task, result, head, at);
+      if (result.openedPr !== undefined && row.kind === "issue") {
+        row.prNumber = result.openedPr;
+        // The person parts the run never saw went to its PR (handOver), which makes them before the merge.
+        const handed = new Set(result.handedParts ?? []);
+        const to = result.openedPr;
+        if (handed.size) row.parts = row.parts.map((p) => (handed.has(p.n) && p.state === "planned" ? { ...p, handedTo: to } : p));
+      }
       if (result.reply) postReply(it, task, result, result.reply);
+      takeoverEnds(it, task, result, head);
+      describeEnds(it, task, result, ownPr);
       break;
     }
     case "replied": {
       done("replied", result);
-      // A post-merge review's findings are filed as issues (postMergeEffects), not added as parts of the merged row.
-      if (!(task.kind === "review" && task.scope === "post-merge")) addFindings(row, task, result, result.recommendation);
+      // A post-merge review's findings are filed as issues (postMergeEffects), not added as parts of the merged row. A fix-check's
+      // findings judge the fix-up it read (fixCheckEnds).
+      let partOf: PartOf | undefined;
+      if (task.kind === "review" && task.scope === "fix-check") fixCheckEnds(it, task, result);
+      else if (!(task.kind === "review" && task.scope === "post-merge")) {
+        if (task.kind === "review" && task.trigger.verify?.length) verifyEnds(row, task, result, at, liveHead);
+        partOf = addFindings(row, task, result, result.recommendation);
+      }
       reviewEnds(row, task, result, false);
+      steeredOn(row, task, result);
       if (task.kind === "review" && task.scope === "delta") {
-        if (result.accepted === true) row.acceptedHead = task.headAtStart;
+        // A delta review steered to a newer head (TaskResult.steeredTo) accepted the commits up to that head.
+        if (result.accepted === true) row.acceptedHead = result.steeredTo ?? task.headAtStart;
         else if (result.accepted === false && !result.question) {
           it.asks.push({
             kind: "author-work",
@@ -690,38 +1226,60 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
           });
         }
       }
-      if (result.reply) postReply(it, task, result, result.reply);
+      if (result.reply) postReply(it, task, result, result.reply, partOf);
       break;
     }
     case "nothing-to-do": {
       done("nothing-to-do", result);
-      // A fix that found its parts already made at this head marks them fixed there, as a push would.
+      // Parts whose code is not in the PR's own diff leave the fix as follow-ups; the parts that stay planned get a fresh fix.
+      if (task.kind === "fix" && result.notInPr?.length) listNotInPr(row, task, result.notInPr);
+      // A car base that takes no resolution (gone from GitHub, or its source refused): the refusal onto it ends, so the same
+      // conflict does not start again, and the PR goes back to the merge queue, which asks again onto its current base.
+      if (task.kind === "conflict" && result.carBase && row.mergeRefused?.conflict?.main === result.carBase.base) row.mergeRefused = null;
+      // A fix that found its parts already made at this head marks them fixed there, as a push would. A part the check of an
+      // earlier fix-up found not made (checkFailed) is fixed on that claim too, and owes a fix-check of the claim at the head
+      // (src/item/facts.ts fixCheckOf): the check reads the tree and settles which of the two readings holds (fixCheckEnds).
       const fixed = result.fixedParts?.length ? fixedBy(task, result) : new Set<number>();
       if (fixed.size) row.parts = row.parts.map((p) => (fixed.has(p.n) && p.state !== "dropped" ? { ...p, state: "fixed", fixedAt: task.headAtStart ?? undefined } : p));
-      // A person's do or ask that changed nothing still answers them: its reply, or else its summary.
+      outsideEnds(it, task, result, task.headAtStart, at);
+      describeEnds(it, task, result, ownPr);
+      // A person's do or ask that changed nothing still answers them: its reply, or else its summary. A review takeover answers
+      // nobody: its dismissal or its question says what it found.
       reviewEnds(row, task, result, false);
-      const body = result.reply ?? (task.kind === "do" ? result.summary : null);
+      const body = result.reply ?? (task.kind === "do" && task.trigger.preset !== "takeover" ? result.summary : null);
       if (body) postReply(it, task, result, body);
+      takeoverEnds(it, task, result, task.headAtStart);
       // A person's update (its key: an answer that runs it again keeps it) is carried or answered. A conflict next() started, run
       // again with a person's answer, stays AutoCraft's: its landing refusal sends the PR to a merge batch, as before the answer.
       if (task.kind === "conflict" && task.trigger.update !== undefined && task.requestedBy && result.landing) {
         if (carries(row, task, result.landing.why, carry)) carryOut(it, task, landingWhy(result.landing), at, { kind: "update", landing: result.landing, model: result.model ?? null });
-        else updateRefused(it, task, result.model ?? null, result.landing);
+        else {
+          if (task.headAtStart !== null) it.dropRefusal = { head: task.headAtStart, taskId: task.id, why: result.landing.why, detail: result.landing.detail };
+          updateRefused(it, task, result.model ?? null, result.landing);
+        }
       }
       break;
     }
     case "needs-decision": {
       done("needs-decision", result);
+      // A fix-up for outside findings alone does not ask its question, which stays in its result: only a blocker it confirmed asks
+      // a person, and its other findings are left.
+      if (task.trigger.outsideOnly) {
+        outsideBlockers(it, task, result, at);
+        break;
+      }
       // A full review's recommended fixes are planned before the question; the answer's commands (drop, close, hold) still win.
-      addFindings(row, task, result, result.recommendation);
+      const partOf = addFindings(row, task, result, result.recommendation);
       reviewEnds(row, task, result, true);
       const q = result.question;
-      const text = q?.text ?? result.summary;
+      const text = textOr(q?.text, result.summary) ?? noReason(task);
+      // A review takeover that read the reviews as an objection to the scope or design asks until they no longer hold the PR.
+      const objection = result.takeover?.classification === "objection" ? { rule: "review-objection" as const, detail: result.takeover.reviews.map((r) => r.id).join(",") } : {};
       const cause = q?.kind === "author-work"
         ? { kind: "author-work" as const, head: task.headAtStart ?? "", from: task.trigger.from ?? row.acceptedHead ?? "", taskId: task.id }
-        : { kind: "decision" as const, head: task.headAtStart, taskId: task.id };
+        : { kind: "decision" as const, head: task.headAtStart, taskId: task.id, ...objection };
       it.asks.push({ kind: q?.kind ?? "decision", text, recommendation: q?.recommendation ?? [], options: q?.options, cause });
-      if (result.reply) postReply(it, task, result, result.reply);
+      if (result.reply) postReply(it, task, result, result.reply, partOf);
       break;
     }
   }
@@ -730,46 +1288,206 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
 }
 
 /**
+ * A review of a pull request other than a delta review, kept through someone else's push and steered to its newer head
+ * (TaskResult.steeredTo), that started at the accepted head: it read the commits up to that head, so they are accepted as a delta
+ * review's acceptance would, and no delta review of them follows (check 8). A full review has no accept/reject verdict, so only one
+ * that ended with no finding and no question moves the accepted head; one that flags something leaves it, and the delta review of
+ * the commits (and its verdict) follows. A review that started elsewhere leaves the accepted head too.
+ */
+function steeredOn(row: ItemRow, task: Task, result: TaskResult): void {
+  if (!result.steeredTo || row.kind !== "pr" || task.kind !== "review" || task.scope === "delta" || task.scope === "post-merge" || task.scope === "fix-check") return;
+  if (result.question || result.findings?.length) return;
+  if (task.headAtStart !== null && task.headAtStart === row.acceptedHead) row.acceptedHead = result.steeredTo;
+}
+
+/**
+ * The end of a fix whose description-only parts gave a change to the PR's title or description (TaskResult.description): on
+ * AutoCraft's own PR (`ownPr`) the change is queued as a `pr-description` effect, made once per task; on any other PR it is
+ * kept on its parts that are not dropped (`Part.suggested`), and the status comment shows it to the author until the PR's
+ * title and body say it or the PR is merged or closed (src/item/view.ts shownParts). Parts a maintainer dropped are left out of
+ * both; a change whose parts are all dropped is not made.
+ */
+function describeEnds(it: Intent, task: Task, result: TaskResult, ownPr: boolean): void {
+  const d = result.description;
+  if (task.kind !== "fix" || !d || it.row.kind !== "pr") return;
+  const item = it.row.item;
+  // The wording of a part a maintainer dropped while the run went is not made, on either kind of PR.
+  const dropped = new Set(it.row.parts.filter((p) => p.state === "dropped").map((p) => p.n));
+  const parts = d.parts.filter((n) => !dropped.has(n));
+  if (!parts.length) return;
+  if (ownPr) {
+    it.effects.push({ item, as: null, key: `pr-description:${itemId(item)}:${task.id}`, kind: "pr-description", parts, ...(d.title && { title: d.title }), edits: d.edits });
+    return;
+  }
+  const named = new Set(parts);
+  const suggested = { ...(d.title && { title: d.title }), edits: d.edits };
+  it.row.parts = it.row.parts.map((p) => (named.has(p.n) && p.state !== "dropped" ? { ...p, suggested } : p));
+}
+
+/**
+ * The end of a review takeover's session (src/task/takeover.ts) that pushed the requested changes, or found them made already:
+ * with every point proven at `commit`, each review it took over is dismissed with a message that names the points, where they
+ * were made and the commit, and mentions the reviewer; the merge approval stays, and the hold ends once GitHub no longer lists the
+ * review. Any point unproven dismisses nothing and asks the maintainers (rule `takeover-unproven`), until the reviews no longer hold.
+ * So does a takeover whose points were made without a part of the reviews (TakeoverResult.leftOut), proven or not.
+ * A proof a layer's failure stopped (TakeoverResult.infra) dismisses nothing and asks nothing: next() runs the proof again. Neither
+ * do proven points of another version of the reading: the takeover starts afresh (takeoverRan).
+ */
+function takeoverEnds(it: Intent, task: Task, result: TaskResult, head: string | null): void {
+  const tk = result.takeover;
+  if (task.trigger.preset !== "takeover" || !tk || tk.classification !== "changes" || tk.infra) return;
+  const item = it.row.item;
+  const commit = tk.commit ?? head;
+  const leftOut = tk.leftOut ?? [];
+  const proven = commit !== null && tk.points.length > 0 && tk.points.every((p) => p.proven);
+  if (proven && tk.reading !== TAKEOVER_READING) return;
+  if (proven && !leftOut.length) {
+    for (const r of tk.reviews) {
+      it.effects.push({ item, as: null, key: `dismiss-review:${itemId(item)}:${r.id}:${commit}:${TAKEOVER_READING}`, kind: "dismiss-review", reviewId: r.id, reviewer: r.login, head: commit, body: dismissMessage(r.login, tk.points, commit), reading: TAKEOVER_READING });
+    }
+    return;
+  }
+  const unproven = tk.points.map((p, i) => ({ p, n: i + 1 })).filter(({ p }) => !p.proven);
+  const list = unproven.map(({ p, n }) => `${n}. ${p.text}${p.why ? ` (${p.why})` : ""}`).join(" ");
+  const why = [
+    ...(tk.error ? [t("the proof could not run: {error}", { error: tk.error })] : unproven.length ? [t("these points are not proven: {list}", { list })] : []),
+    ...(leftOut.length ? [t("it did not read all of the review: {list}", { list: leftOut.join("; ") })] : []),
+  ].join("; ");
+  it.asks.push({
+    kind: "decision",
+    text: t("AutoCraft worked on the changes {reviewers} requested{at}, but {why}. The review was not dismissed: check the changes and dismiss it on GitHub, ask the author, or answer with instructions.", {
+      reviewers: reviewersOf(tk.reviews), at: commit ? t(" (at {commit})", { commit: commit.slice(0, 7) }) : "", why,
+    }),
+    recommendation: [],
+    options: [{ label: t("Ask the author"), commands: [{ word: "ask-author" }] }, { label: t("Hold"), commands: [{ word: "hold" }] }],
+    cause: { kind: "decision", head: commit, taskId: task.id, rule: "takeover-unproven", detail: tk.reviews.map((r) => r.id).join(",") },
+  });
+}
+
+/** The first of `texts` that is not empty, trimmed; undefined when none has text. */
+const textOr = (...texts: (string | null | undefined)[]): string | undefined => {
+  for (const s of texts) if (typeof s === "string" && s.trim()) return s.trim();
+  return undefined;
+};
+
+/** A question's text when the task's end gave none: it names the task. */
+const noReason = (task: Pick<Task, "id" | "kind">): string =>
+  t("Task {id} ({kind}) stopped without saying why. Answer with instructions to go on.", { id: String(task.id), kind: task.kind });
+
+/** A block's detail when the task's end gave none: a clause naming the task, which cannotText's templates take like a path or a reason. */
+const noDetail = (task: Pick<Task, "id" | "kind">): string =>
+  t("task {id} ({kind}) gave no reason", { id: String(task.id), kind: task.kind });
+
+/**
  * The question a person-only blocker found by a task asks: what blocks, why only a person can change it, and what to do. A
  * task finds only a protected file (design 5.2); its detail is the path, or the gate's reason when no path was named.
  */
-function cannotText(c: CannotBlock): string {
+function cannotText(c: CannotBlock, task: Pick<Task, "id" | "kind">): string {
+  c = { ...c, detail: textOr(c.detail) ?? noDetail(task) };
+  // A ci-fix whose change could not go onto the fork's own head left no change to push: a person brings the branch up to date.
+  if (c.rule === "fork-workflows" && c.onHead) return t("AutoCraft cannot push to this pull request's branch: {detail}. {wayOut}", { detail: c.detail, wayOut: onHeadWayOut() });
   // A workflow change on a fork names its own way out: edits by maintainers do not let an app push it.
   if (c.rule === "fork-workflows") return `AutoCraft cannot push to this pull request's branch: ${c.detail}. A person must push this change: the author, or a maintainer on GitHub; AutoCraft goes on at the new head.`;
   if (c.rule === "cannot-push") return `AutoCraft cannot push to this pull request's branch: ${c.detail}. The author can allow edits by maintainers, or a person pushes the change; AutoCraft goes on at the new head.`;
   if (c.rule === "diff-unread") return `${c.detail}. AutoCraft tried ${DIFF_UNREAD_MAX} times at this head. Answer yes to try again, or review the pull request on GitHub yourself; AutoCraft goes on at a new head.`;
+  if (c.rule === "infra-repeats") return `AutoCraft stopped retrying: ${c.detail}. Another retry gives the same end. Answer yes to try again, or with instructions; AutoCraft tries once more after new code is released${c.retried ? "" : " or once the failing layer recovers"}, and goes on at a new head.`;
+  if (c.rule === "lint-timeout") return `AutoCraft's lint stopped twice at its time limit: ${c.detail}. Another try at this head stops the same way, and the limit is part of AutoCraft's own code, which a person cannot change from here. Answer with instructions, for example to make the change smaller, or wait: AutoCraft tries once more after new code is released, and goes on at a new head.`;
   if (c.rule === "package-sources") return `AutoCraft cannot install this repository's packages: ${c.detail}. A person changes those sources or settings on the default branch, or answers with instructions; AutoCraft goes on at the new head.`;
-  if (c.rule !== "protected-file") return c.detail;
+  if (c.rule === "stale-lock") return t("AutoCraft cannot fetch this repository's crates: {detail}. A person updates or adds Cargo.lock at this head or on the default branch, or answers with instructions; AutoCraft goes on at the new head.", { detail: c.detail });
+  if (c.rule === "build-scope") return t("AutoCraft stopped this work: {detail}. Start the item or turn automatic work on for the repository, and AutoCraft goes on; it also goes on at a new head.", { detail: c.detail });
+  if (c.rule === "patch-unbuildable") return t("AutoCraft cannot build this change: {detail}. A person changes the change or its base, or answers with instructions; AutoCraft goes on at the new head.", { detail: c.detail });
+  // A rule with no template asks its detail as the whole question.
+  if (c.rule !== "protected-file") return c.detail === noDetail(task) ? noReason(task) : c.detail;
   const what = /\s/.test(c.detail) ? `The change needs a protected file (${c.detail})` : `The change needs ${c.detail}, a protected file`;
   return `${what}. CI workflows, build scripts, toolchain files, agent instructions, licence and ownership files are protected: only a person may change them. Change the file on GitHub yourself, or answer with instructions that avoid it.`;
 }
 
 /**
- * Whether a push GitHub refuses on the PR's branch carries the PR to a pull request of AutoCraft's own (src/item/carry.ts) instead of
- * stopping. A carry pushes the author's code to a branch of the base repository, where CI runs with the repository's secrets, so:
- * - the refusal lasts: a workflow change on a fork while AutoCraft writes as the GitHub App, or a fork that allows no edits by
- *   maintainers (any other refusal, such as an expired token or a rate limit, is asked as before);
- * - a person accepted the refused head (personAccepted): they approved the merge at it, or started the work at it and a full
- *   review read it (the writer also refuses author commits that change workflows);
- * - the PR is open on the author's fork, carries nothing yet and was not opened by AutoCraft (a carrying PR, the pipeline
- *   account's fork), and a person started or approved it.
+ * The way out of a ci-fix's `fork-workflows` cannot marked `onHead`: the session's change did not go onto the fork's head, so
+ * nothing of AutoCraft's waits to be pushed, and a person brings the branch up to date and fixes the failure.
  */
-function carries(row: ItemRow, task: Task, rule: "fork-workflows" | "cannot-push" | "push-denied", c: CarryCtx | null): boolean {
-  const head = task.headAtStart;
-  if (!c || row.kind !== "pr" || row.carry !== null || row.carriedFrom || head === null || !startedByPerson(row)) return false;
-  if (!(rule === "fork-workflows" ? c.app : c.editsOff)) return false;
-  return personAccepted(row, head, c.reviewed);
+const onHeadWayOut = (): string =>
+  t("No AutoCraft change is waiting to be pushed. The author or a maintainer merges or rebases the branch on the default branch, fixes the failure and pushes; AutoCraft goes on at the new head.");
+
+/** The question of a refused push that a yes carries (carriesOnYes): the yes carries the PR, or a person pushes the change. */
+function carryOfferText(c: CannotBlock): string {
+  if (c.rule === "fork-workflows" && c.onHead) return t("AutoCraft cannot push to this pull request's branch: {detail}. Answer yes to carry it to a pull request of AutoCraft's own, which keeps the author's commits and credits them. {wayOut}", { detail: c.detail, wayOut: onHeadWayOut() });
+  return t("AutoCraft cannot push to this pull request's branch: {detail}. Answer yes to carry it to a pull request of AutoCraft's own, which keeps the author's commits and credits them; or a person pushes this change (the author, or a maintainer on GitHub), and AutoCraft goes on at the new head.", { detail: c.detail });
+}
+
+/** Whether the commands are a yes and nothing else but a weight ("yes, urgent"), which only ranks the work. */
+const saysYes = (commands: readonly { word: string }[] | null): boolean => {
+  const said = (commands ?? []).filter((c) => c.word !== "weight");
+  return said.length > 0 && said.every((c) => c.word === "yes");
+};
+
+/**
+ * A person's yes to an open `fork-workflows` or `cannot-push` question (with or without the carry offer: questions asked before it
+ * was made read the same) on a started or approved fork PR: it accepts the question's head, recorded on the approval or start
+ * (By.head, keeping its login), and carries the PR as the refusal would have at its end. Only while the PR is still at that head
+ * and the refused task started there; otherwise, or when the carry would not hold, the yes does what it does without this.
+ */
+function carryOnYes(it: Intent, f: Facts | null, q: Question | null | undefined, asker: Task | null | undefined, commands: readonly { word: string }[] | null, at: string, by: By): Intent {
+  if (!q || q.state !== "open" || q.cause.kind !== "cannot" || !saysYes(commands)) return it;
+  const rule = q.cause.rule;
+  const head = q.cause.head;
+  if ((rule !== "fork-workflows" && rule !== "cannot-push") || head === null) return it;
+  // A question that offered the carry (cause.carry) promised it: when the yes cannot carry now, the answer says so.
+  const not = (why: string): Intent => (q.cause.kind === "cannot" && q.cause.carry ? { ...it, line: `${it.line ? `${it.line}; ` : ""}it did not carry the pull request: ${why}` } : it);
+  if (f?.kind !== "pr" || f.github.head !== head) return not("the pull request has moved past the head the question was asked at");
+  if (!asker || asker.id !== q.cause.taskId || asker.headAtStart !== head) return not("the refused task did not start at that head");
+  const c = carryCtx(f);
+  const row = acceptedOnYes(it.row, head, c?.reviewed ?? [], by);
+  if (!row) return not("no person accepted that head (approved the merge at it, or started the work at it and a full review read it)");
+  if (!carries(row, asker, rule, c)) return not("the pull request can no longer be carried (it carries nothing yet, is open on the author's fork, and the push is still refused)");
+  const out: Intent = { ...it, row };
+  const answered = it.line;
+  const detail = q.cause.detail ?? "";
+  carryOut(out, asker, detail, at, { kind: "cannot", rule, detail, triesLeft: triesOf(f, asker).work < WORK_TRIES_MAX, ...(q.cause.onHead && { onHead: true as const }) });
+  out.line = answered ? `${answered}; ${out.line}` : out.line;
+  return out;
 }
 
 /**
- * A person accepted `head`: it is the accepted head, and a person approved the merge at it, or started the work at it and a full
- * review read it (By.head). A `do` or an answer that approves nothing moves neither, so they never accept a head.
+ * A person's yes to the question of work a push refused for good dropped (Cause `decision` `carry`), or the same work sent in the
+ * recommendation's words: it accepts the refused head as a yes to the refusal itself does (carryOnYes) and carries the PR. The work
+ * the answer queued goes with it. A yes that cannot carry any more says why, and sends nothing while the push is still refused.
  */
-function personAccepted(row: ItemRow, head: string, reviewed: readonly string[]): boolean {
-  if (row.acceptedHead !== head) return false;
-  const at = (b: ItemRow["approved"]): boolean => !!b && b.login !== AUTO_RULE && b.head === head;
-  return at(row.approved) || (at(row.started) && reviewed.includes(head));
+function carryDropped(it: Intent, f: Facts | null, q: Question | null | undefined, commands: readonly Command[] | null, at: string, by: By): Intent {
+  if (!q || q.state !== "open" || q.cause.kind !== "decision" || !q.cause.carry || !commands?.length) return it;
+  if (!saysYes(commands) && JSON.stringify(commands.filter((c) => c.word !== "weight")) !== JSON.stringify(q.recommendation)) return it;
+  const head = q.cause.head;
+  // The refusal the offer stood on, else another that still holds: one recorded at the same head may have ended since.
+  const refused = f ? carryOffered(f) ?? refusedHere(f)[0] : undefined;
+  const c = carryCtx(f);
+  const told = (out: Intent): Intent => ({ ...out, ...(out.line !== null && { reply: `${out.line}.` }) });
+  // At another head, or once the push is allowed, the work is no longer refused: it runs as it was sent.
+  const runs = (why: string): Intent => told({ ...it, line: `${it.line ? `${it.line}; ` : ""}it did not carry the pull request: ${why}` });
+  if (f?.kind !== "pr" || f.github.head !== head) return runs("the pull request has moved past the head the question was asked at");
+  if (!refused) return runs("GitHub no longer refuses the push to its branch");
+  // Still refused there: nothing the answer queued is sent, and the merge goes on waiting for the work.
+  const not = (why: string): Intent => told({
+    ...it, tasks: [], cancel: [], row: { ...it.row, requests: f.row.requests, droppedWork: f.row.droppedWork ?? null },
+    line: `${answerer(by)} answered, but the pull request was not carried: ${why}. The work was not sent, as GitHub would refuse it again, and the merge still waits for it`,
+  });
+  const row = acceptedOnYes(it.row, refused.head, c?.reviewed ?? [], by);
+  if (!row) return not("no person accepted that head (approved the merge at it, or started the work at it and a full review read it)");
+  if (!carries(row, { headAtStart: refused.head }, refused.why, c)) return not("it can no longer be carried (it carries nothing yet, and is open on the author's fork)");
+  // What the answer queued: the new task, when no other work was before it, and the requests behind it.
+  const known = f.row.requests;
+  const sent = [...it.tasks.map((s): TaskSpec => ({ ...s, headAtStart: null })), ...row.requests.filter((r) => !known.some((k) => sameSpec(k, r)))];
+  const first = sent[0];
+  if (!first) return not("the answer sent no work");
+  const refusal: Carry["refusal"] = first.trigger.update !== undefined
+    ? { kind: "update", landing: { why: refused.why, detail: refused.detail }, model: null }
+    : { kind: "cannot", rule: refused.why === "fork-workflows" ? "fork-workflows" : "cannot-push", detail: refused.detail, triesLeft: false };
+  const why = refusal.kind === "update" ? landingWhy(refusal.landing) : refused.detail;
+  row.requests = [...sent, ...row.requests.filter((r) => known.some((k) => sameSpec(k, r)))];
+  row.carry = { head: refused.head, at, why, task: { id: refused.taskId, kind: first.kind, trigger: first.trigger, requeued: true }, sent: sent.map((s) => ({ kind: s.kind, trigger: s.trigger })), refusal };
+  return told({ ...it, row, tasks: [], line: `${it.line ? `${it.line}; ` : ""}${carryLine(why)}` });
 }
+
+const carryLine = (why: string): string => `AutoCraft cannot push to the author's fork (${why}): it carries the pull request in a pull request of its own`;
 
 /**
  * Carries the PR (ItemRow.carry): next() sends the carry, which moves the item's work to the new pull request. The refused task, when
@@ -782,22 +1500,37 @@ function carryOut(it: Intent, task: Task, why: string, at: string, refusal: Carr
   if (requeued) {
     const again: TaskSpec = { item: task.item, kind: task.kind, scope: task.scope, pushes: task.pushes, instruction: task.instruction, trigger: task.trigger, requestedBy: task.requestedBy, headAtStart: null };
     row.requests = [again, ...row.requests];
+    // The refusal had recorded the task's work as dropped: it runs on the carrying PR now, so nobody is asked to send it again.
+    if (row.droppedWork?.some((d) => d.refused?.taskId === task.id)) row.droppedWork = row.droppedWork.filter((d) => d.refused?.taskId !== task.id);
   }
-  it.line = `AutoCraft cannot push to the author's fork (${why}): it carries the pull request in a pull request of its own`;
+  it.line = carryLine(why);
 }
 
 /**
- * A carry that ended without a carrying PR (ItemEvent `carry-ended`): the refused task put back for the carrying PR is taken out,
+ * A carry that ended without a carrying PR (ItemEvent `carry-ended`): the refused task put back for the carrying PR is taken out
+ * (with every other request a yes to dropped work put back with it, Carry.sent),
  * and its refusal is asked (`cannot`) or answered (a refused update) as it would have been without the carry, saying why it was not
  * carried.
  */
 function carryRefused(it: Intent, c: Carry, why: string): void {
   const row = it.row;
   if (c.task.requeued) {
-    const same = JSON.stringify(c.task.trigger);
-    const i = row.requests.findIndex((s) => s.kind === c.task.kind && JSON.stringify(s.trigger) === same);
-    if (i >= 0) row.requests = row.requests.filter((_, j) => j !== i);
+    // Every request the carry took over goes, not only the refused task's: each would run at the head GitHub refuses.
+    const gone = c.sent ?? [{ kind: c.task.kind, trigger: c.task.trigger }];
+    // The work after the refused update stays for updateRefused, which answers the refusal below: it removes it and says it did not run.
+    const answered = c.refusal.kind === "update" && !row.parked && startedByPerson(row) && c.task.trigger.update !== undefined;
+    for (const g of gone) {
+      if (answered && g.trigger.afterUpdate === c.task.trigger.update) continue;
+      const same = JSON.stringify(g.trigger);
+      const i = row.requests.findIndex((s) => s.kind === g.kind && JSON.stringify(s.trigger) === same);
+      if (i >= 0) row.requests = row.requests.filter((_, j) => j !== i);
+    }
+    // The work asked for after another of the updates among them needs that update's merge too (the first's is updateRefused's).
+    const updates = new Set(gone.map((g) => g.trigger.update).filter((u) => u !== undefined && u !== c.task.trigger.update));
+    if (updates.size) row.requests = row.requests.filter((s) => s.trigger.afterUpdate === undefined || !updates.has(s.trigger.afterUpdate));
   }
+  const refused = c.refusal.kind === "update" ? c.refusal.landing : { why: c.refusal.rule === "fork-workflows" ? "fork-workflows" as const : "push-denied" as const, detail: c.refusal.detail };
+  it.dropRefusal = { head: c.head, taskId: c.task.id, why: refused.why, detail: refused.detail };
   // Work stopped or released since asks nothing: the next refusal at a new head is asked as usual.
   if (row.parked || !startedByPerson(row)) return;
   const r = c.refusal;
@@ -805,9 +1538,9 @@ function carryRefused(it: Intent, c: Carry, why: string): void {
     updateRefused(it, c.task, r.model, r.landing, why);
     return;
   }
-  if (!fixStops(row, c.task, { kind: "cannot", triesLeft: r.triesLeft })) return;
-  const block: CannotBlock = { rule: r.rule, detail: r.detail };
-  it.asks.push({ kind: "cannot", text: `${cannotText(block)} ${t("It was not carried to a pull request of AutoCraft's own: {why}.", { why })}`, recommendation: [], cause: { kind: "cannot", head: c.head, rule: r.rule, detail: r.detail, taskId: c.task.id } });
+  if (c.task.trigger.outsideOnly || !fixStops(row, c.task, { kind: "cannot", triesLeft: r.triesLeft })) return;
+  const block: CannotBlock = { rule: r.rule, detail: r.detail, ...(r.onHead && { onHead: true as const }) };
+  it.asks.push({ kind: "cannot", text: `${cannotText(block, c.task)} ${t("It was not carried to a pull request of AutoCraft's own: {why}.", { why })}`, recommendation: [], cause: { kind: "cannot", head: c.head, rule: r.rule, detail: r.detail, taskId: c.task.id, ...(r.onHead && { onHead: true as const }) } });
 }
 
 const landingWhy = (landing: NonNullable<TaskResult["landing"]>): string =>
@@ -851,10 +1584,17 @@ function afterUpdateReplies(item: ItemKey, gone: readonly { request: TaskSpec; w
   return out;
 }
 
-/** A task's reply: a comment on the item, with the task's kind and model for the note line, and the same text on the surface that asked. */
-function postReply(it: Intent, task: Pick<Task, "id" | "kind" | "trigger">, result: { model?: string | null }, body: string): void {
+/**
+ * A task's reply: a comment on the item, with the task's kind and model for the note line, and the same text on the surface that
+ * asked. A body over GitHub's comment limit is one effect that posts it whole in several comments, one after the other
+ * (`more`: the pieces after the first; commentPieces). The body is scrubbed (src/runner/scrub.ts) before it is split, so a credential
+ * is hidden as a whole and no piece grows past its limit when it is posted.
+ */
+function postReply(it: Intent, task: Pick<Task, "id" | "kind" | "trigger">, result: { model?: string | null; prReview?: PrReview }, body: string, partOf?: PartOf): void {
   const item = it.row.item;
-  it.effects.push({ item, as: null, key: `task-reply:${itemId(item)}:${task.id}`, kind: "comment", body, note: { kind: task.kind, model: result.model ?? null } });
+  const [first, ...more] = commentPieces(scrub(body));
+  const review = result.prReview && prReviewFits(result.prReview, partOf);
+  it.effects.push({ item, as: null, key: `task-reply:${itemId(item)}:${task.id}`, kind: "comment", body: first ?? "", ...(more.length && { more }), note: { kind: task.kind, model: result.model ?? null }, ...(review && { review }) });
   const to = task.trigger.replyTo;
   if (to && (to.via === "discord" || to.via === "agent" || to.via === "dashboard")) {
     it.effects.push({ item, as: null, key: `task-reply-to:${itemId(item)}:${task.id}`, kind: "reply", via: to.via, ref: to.ref ?? null, body });
@@ -862,17 +1602,136 @@ function postReply(it: Intent, task: Pick<Task, "id" | "kind" | "trigger">, resu
 }
 
 /**
+ * A review's pull request form, scrubbed like the reply, when its body and every inline comment fit in one GitHub comment each;
+ * null otherwise, and the reply goes out as split comments. Each comment names its finding's part (`partOf`), by which the part's
+ * thread is found once its fix is confirmed (threadsFixed).
+ */
+function prReviewFits(r: PrReview, partOf?: PartOf): PrReview | null {
+  const body = scrub(r.body);
+  if (commentPieces(body).length > 1) return null;
+  const comments = r.comments.map(({ finding, ...c }) => {
+    const part = finding === undefined ? undefined : partOf?.get(finding);
+    return { ...c, body: scrub(c.body), ...(part !== undefined && { part }) };
+  });
+  return comments.every((c) => commentPieces(c.body).length === 1) ? { ...r, body, comments } : null;
+}
+
+/**
+ * The end of a review that ran on its starter's restricted Task Runner (src/remote/restricted.ts): the machine that ran it is its
+ * author's own, so nothing it says is used for a decision. A review that ended with its reply (`reviewEnd` and the review's lint
+ * passed: replied, nothing to do or a decision) is done as `replied` with only its summary and its posted text kept, no finding,
+ * recommendation, question or acceptance; its text is posted on the item as its author (postOwnReview), and the poster's review goal
+ * ends (endsOwnReview) instead of coming back to a maintainer. A failed end posts nothing: the retry rule tries again where it
+ * would, and where it would stop and ask (failed twice, a blocker, repeated infra failures) the task ends with no question, the goal
+ * ends, and the poster gets one line where they asked. Any other end (infra, a stop) goes by the retry rule as for any task.
+ */
+function restrictedEnds(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tries: Tries, at: string, fns: PureFns, stops: taskData.TaskStops, liveHead: string | null, author: string | null): void {
+  if (end.end === "outcome" && (end.outcome === "replied" || end.outcome === "nothing-to-do" || end.outcome === "needs-decision")) {
+    const r = end.result;
+    const result: TaskResult = { summary: r.summary, ...(r.model !== undefined && { model: r.model }), ...(r.steeredTo !== undefined && { steeredTo: r.steeredTo }), ...(r.reply && { reply: r.reply }) };
+    it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome: "replied", result } });
+    // Its author ran it, and only their own item is reviewed on their restricted Task Runner (src/remote/restricted.ts). Once a
+    // maintainer started or approved the item, its text is not posted.
+    if (r.reply && author && ownReviewHolds(it.row, author)) postOwnReview(it, task, result, r.reply, author);
+    endsOwnReview(it.row, task, author);
+    return;
+  }
+  const stopsHere = (): boolean => {
+    if (end.end === "outcome" && (end.outcome === "pushed" || (end.outcome === "failed" && end.cannot))) return true;
+    if (end.end === "outcome" && end.outcome !== "failed") return false;
+    const d = fns.retryRule(tries, end as Parameters<PureFns["retryRule"]>[1], at, stops.wentOn, task.id);
+    return d.type === "failed-twice" || d.type === "cannot";
+  };
+  if (!stopsHere()) return retry(it, task, end as Parameters<typeof retry>[2], tries, at, fns, stops, liveHead);
+  const why = end.end === "outcome" ? (end.outcome === "failed" ? end.why : t("a review reported a push")) : "error" in end ? end.error : t("the review did not finish");
+  it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome: "failed", result: { summary: why }, tries: task.tries + (end.end === "outcome" ? 1 : 0) } });
+  endsOwnReview(it.row, task, author);
+  const to = task.trigger.replyTo;
+  if (to?.via === "discord") {
+    const body = t("The review of {ref} on your own Task Runner did not finish, so nothing was posted. Post the link again to try once more.", { ref: itemId(it.row.item) });
+    it.effects.push({ item: it.row.item, as: null, key: `own-review-failed:${itemId(it.row.item)}:${task.id}`, kind: "reply", via: "discord", ref: to.ref ?? null, body });
+  }
+}
+
+/**
+ * Whether the row's goal is still the review the item's `author` started, with no approval, started at or before `at` when given:
+ * what a review on the author's restricted Task Runner runs for (src/remote/restricted.ts restrictedStarter).
+ */
+function ownReviewHolds(row: ItemRow, author: string | null, at?: string): boolean {
+  const s = row.started;
+  return row.goal === "review" && row.approved === null && !!s && s.login !== AUTO_RULE && !!author && s.login.toLowerCase() === author.toLowerCase() && (at === undefined || s.at <= at);
+}
+
+/**
+ * Ends the poster's review goal after their own Task Runner's review (restrictedEnds): the goal review its author started before the
+ * task, with no approval, comes to rest with nothing started, so next() starts no other review and asks nobody. A goal a maintainer
+ * started or approved meanwhile stays, and next() reviews it on a trusted runner, as the restricted review counts for nothing. With
+ * no author in the mirror, the start before the task is the poster's: only their own start routes a review to their restricted Task
+ * Runner, and a maintainer's start or approval since is later than the task or sets `approved`.
+ */
+function endsOwnReview(row: ItemRow, task: Task, author: string | null): void {
+  if (!ownReviewHolds(row, author ?? row.started?.login ?? null, task.createdAt)) return;
+  row.goal = null;
+  row.started = null;
+  row.afterReview = null;
+  row.fullReview = false;
+}
+
+/**
+ * Cancels the live reviews on the author's restricted Task Runner once a command or answer took the item's goal from the author's
+ * own review (ownReviewHolds): a maintainer started or approved it, and the restricted review's text must not be posted after that.
+ */
+function ownReviewTaken(it: Intent, f: Facts | null): Intent {
+  if (it.refused || it.cancel === "all" || ownReviewHolds(it.row, f?.github.author ?? null)) return it;
+  const ids = liveList(f).filter((t) => t.restricted && t.kind === "review").map((t) => t.id);
+  return ids.length ? { ...it, cancel: [...new Set([...it.cancel, ...ids])] } : it;
+}
+
+/**
+ * Posts a restricted review's text on the item as its author (Effect `comment` with `own`, src/effects/writers.ts ownReview), never
+ * as AutoCraft. A Discord request gets the text where it was asked only from the writer, once it was posted as its author: without
+ * the author's posting authorization the writer posts nothing, anywhere, and sends the poster the way to authorize (`own.replyRef`).
+ */
+function postOwnReview(it: Intent, task: Task, result: TaskResult, body: string, author: string): void {
+  const item = it.row.item;
+  const to = task.trigger.replyTo;
+  // A review over GitHub's comment limit is posted whole in several comments, one after the other (postReply).
+  const [first, ...more] = commentPieces(scrub(body));
+  it.effects.push({
+    item, as: author, key: `own-review:${itemId(item)}:${task.id}`, kind: "comment", body: first ?? "", ...(more.length && { more }), note: { kind: task.kind, model: result.model ?? null },
+    own: { replyRef: to?.via === "discord" ? to.ref ?? null : null },
+  });
+}
+
+/**
  * The one retry rule applied to the task: a fresh try, a backoff, a queued task held by an infra wait, or failed-twice. An
  * infra end or an own fault while the task's next run is to go on from a progress stop (`stops.pending`) keeps the task's
- * session, so the run after the wait still goes on from that stop's workspace.
+ * session, so the run after the wait still goes on from that stop's workspace. `liveHead`: a PR's head now.
  */
-function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd | FaultEnd | UnreadEnd, tries: Tries, at: string, fns: PureFns, stops: taskData.TaskStops): void {
-  const d: RetryDecision = fns.retryRule(tries, end, at, stops.wentOn);
+function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd | FaultEnd | UnreadEnd | SourceSizeEnd | CloneIncompleteEnd | PackagesMissingEnd, tries: Tries, at: string, fns: PureFns, stops: taskData.TaskStops, liveHead: string | null): void {
+  const d: RetryDecision = fns.retryRule(tries, end, at, stops.wentOn, task.id);
   // A progress stop that does not go on counts as a failed work try (the retry rule's `why` names it).
   const work = end.end === "outcome" || end.end === "stopped";
-  const keepSession = (end.end === "infra" || end.end === "fault" || end.end === "unread") && stops.pending !== null;
+  const keepSession = (end.end === "infra" || end.end === "fault" || end.end === "unread" || end.end === "source-size" || end.end === "clone-incomplete" || end.end === "packages-missing") && stops.pending !== null;
   const requeue = (patch: Omit<TaskMove["patch"], "state" | "at">) => it.moves.push({ id: task.id, from: LIVE, patch: { state: "queued", at, ...(!keepSession && { sessionId: null }), ...patch } });
   const failedTry = () => ({ state: "done" as const, at, outcome: "failed" as const, result: end.end === "outcome" ? (end.result ?? { summary: end.why }) : { summary: end.error }, tries: task.tries + (work ? 1 : 0) });
+  // A fix-up for outside findings alone that confirmed a blocker is not tried again: a second try starts a fresh session, which may
+  // miss it. A person is asked about it.
+  if (task.trigger.outsideOnly && end.end === "outcome" && unpushedBlockers(end.result?.outside).length) {
+    it.moves.push({ id: task.id, from: LIVE, patch: failedTry() });
+    outsideBlockers(it, task, end.result, at);
+    return;
+  }
+  // What such a fix-up's report said, when the gate could not run on its change.
+  const reported = "outside" in end ? { summary: end.error, outside: end.outside } : undefined;
+  // A fix-up for outside findings alone waits for no layer, deploy, image or limit, which would hold the merge: it ends, its findings
+  // are left but for a blocker it confirmed, and no other starts at a head where this one is stuck.
+  if (task.trigger.outsideOnly && (d.type === "infra" || d.type === "fault" || d.type === "hold")) {
+    const patch = failedTry();
+    it.moves.push({ id: task.id, from: LIVE, patch: { ...patch, result: { ...patch.result, stuck: true } } });
+    outsideBlockers(it, task, reported, at);
+    return;
+  }
   switch (d.type) {
     case "continue":
       // The same try goes on in the stopped run's session and workspace (src/task/session.ts continuation), so the session stays bound.
@@ -881,7 +1740,7 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd | 
     case "retry-now":
       // A harness kind's try gives the same answer again at the same head (a conflicting update conflicts again), so its
       // failure ends the task as a counted try and next() picks what follows: check 13 starts `conflict` (design 5.2).
-      if (work && HARNESS_KINDS.includes(task.kind)) {
+      if (work && harnessTask(task)) {
         it.moves.push({ id: task.id, from: LIVE, patch: failedTry() });
         break;
       }
@@ -894,8 +1753,11 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd | 
     case "cannot":
       // Neither a work try nor an infra failure: the task ends and a person is asked.
       it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome: "failed", result: { summary: d.block.detail, cannot: d.block } } });
-      if (task.trigger.carFix) break;
-      it.asks.push({ kind: "cannot", text: cannotText(d.block), recommendation: [], cause: cannotCause(task, d.block, null) });
+      if (task.trigger.outsideOnly) outsideBlockers(it, task, reported, at);
+      // A car's CI fix asks nobody, and neither does a fix-up for outside findings alone, or a task the PR's head has moved past at the
+      // infra bound: its question would end at once.
+      if (task.trigger.carFix || task.trigger.outsideOnly || (d.block.rule === "infra-repeats" && liveHead !== null && task.headAtStart !== null && liveHead !== task.headAtStart)) break;
+      it.asks.push({ kind: "cannot", text: cannotText(d.block, task), recommendation: [], cause: cannotCause(task, d.block, null) });
       break;
     case "infra":
       requeue({ infraFailures: d.infraFailures, notBefore: null });
@@ -904,11 +1766,17 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd | 
       // AutoCraft's own fault counts as no layer's failure: the task's count stays.
       requeue({ notBefore: null });
       break;
+    case "hold":
+      // A source over its size limit, a commit AutoCraft's clone lacks objects of, or a toolchain image that lacks packages the CI
+      // gate installs: queued again with no backoff and no count; the item's source-size, clone or packages wait holds it (queuedHold).
+      requeue({ notBefore: null });
+      break;
     case "failed-twice":
       // The final failure counts too: the question's cause (two work tries at the head) reads the sum of `tries`.
       it.moves.push({ id: task.id, from: LIVE, patch: failedTry() });
-      // A car's CI fix asks nobody: the train goes on with the car as a red car with no fix.
-      if (task.trigger.carFix) break;
+      // A car's CI fix asks nobody: the train goes on with the car as a red car with no fix. Nor does a fix-up for outside findings
+      // alone: they are left, and the merge goes on.
+      if (task.trigger.carFix || task.trigger.outsideOnly) break;
       {
         const own = end.end === "outcome" && end.own === true && (tries.own ?? 0) >= tries.work;
         if (!fixStops(it.row, task, { kind: "failed-twice", own })) break;
@@ -922,7 +1790,24 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd | 
  * The parts a push marks fixed. A fix task's push passed the push check against its trigger's parts, so those count; the
  * report's `fixedParts` only narrows them (its claims about the diff count for nothing, design 3.1). Other kinds: the report's.
  */
+/**
+ * The parts a person's instructions left out of the PR, as the session that carried them out read them (TaskResult.droppedParts):
+ * each is dropped as that person's `drop <n>` would drop it, so no later fix-up makes it and no fix-check asks for it, on this
+ * run and every later one. Only a fix or push `do` a person asked for drops, only a part its instructions (or the option the
+ * person chose) name by number, and never a fixed part.
+ */
+function personDrops(row: ItemRow, task: Task, result: TaskResult | undefined, at: string): void {
+  const asked = result?.droppedParts;
+  const by = task.requestedBy;
+  if (!asked?.length || !by || by.login === AUTO_RULE || task.trigger.preset !== undefined || !(task.kind === "fix" || (task.kind === "do" && task.scope === "push"))) return;
+  const words = `${task.instruction ?? ""}\n${task.trigger.chose ?? ""}`;
+  const named = new Set(asked.filter((n) => new RegExp(`\\b${n}\\b`).test(words)));
+  if (!named.size) return;
+  row.parts = row.parts.map((p) => (named.has(p.n) && (p.state === "planned" || p.state === "listed") ? { ...p, state: "dropped", droppedBy: by.login, droppedAt: at } : p));
+}
+
 function fixedBy(task: Task, result: TaskResult): Set<number> {
+  if (result.reportLost) return new Set();
   const claimed = result.fixedParts ?? [];
   const scope = task.kind === "fix" ? task.trigger.parts ?? [] : [];
   if (!scope.length) return new Set(claimed);
@@ -930,15 +1815,74 @@ function fixedBy(task: Task, result: TaskResult): Set<number> {
   return new Set(narrowed.length ? narrowed : scope);
 }
 
+/** The number a new part of `row` takes after the item's parts and its outside findings (ItemRow.outsideN), given `taken` numbers. */
+const nextFree = (row: ItemRow, taken: Iterable<number>): number => Math.max(0, row.outsideN ?? 0, ...taken) + 1;
+
+/**
+ * The outside findings a fix settled (TaskResult.outside, src/task/outside.ts) become outside parts of the item, numbered as the run
+ * listed them (or after the item's parts, when a part added since holds that number): one it fixed is fixed at the head the run
+ * ended at (its push, or the head it found it made at); a follow-up is listed, under the title and body the session wrote for its
+ * issue, and filed at the merge as AutoCraft's own listed parts are; one it did not change is dropped with its reason. The other
+ * parts' titles name who raised the finding and where (outsideTitle); the part keeps the finding's own text apart (OutsideSource.text). Its fix-check checks each one (src/item/facts.ts fixCheckOf). A finding the
+ * item already has at the same newest comment is not added again. The highest number the run listed is kept (ItemRow.outsideN), so
+ * no later part takes the number of a finding the run left unsettled. A fix-up for outside findings alone, or one that changed no file
+ * for them (TaskTrigger.outsideOnly, outsideLast), plans a blocking follow-up instead: a blocking part with its class that counts as
+ * found not made twice, so its fix asks a person as checkStops asks, and the question holds while it stays planned (next.ts
+ * causeHolds). Pure.
+ */
+function outsideEnds(it: Intent, task: Task, result: TaskResult, head: string | null, at: string): void {
+  const row = it.row;
+  if (task.kind !== "fix" || result.reportLost) return;
+  if (result.outsideN !== undefined) row.outsideN = Math.max(row.outsideN ?? 0, result.outsideN);
+  const given = result.outside ?? [];
+  if (!given.length) return;
+  const taken = new Set(row.parts.map((p) => p.n));
+  const known = new Set(row.parts.flatMap((p) => (p.outside && p.outside.unconfirmed !== "again" ? [`${p.outside.id}\u0000${p.outside.at}`] : [])));
+  const blocked: number[] = [];
+  const plans = task.trigger.outsideOnly === true || task.trigger.outsideLast === true;
+  for (const o of given) {
+    if (known.has(`${o.id}\u0000${o.at}`)) continue;
+    const n = taken.has(o.n) ? nextFree(row, taken) : o.n;
+    taken.add(n);
+    const title = outsideTitle(o);
+    const part: Part = {
+      n, title, source: "outside", blocking: false, ...(o.file && { file: o.file }), ...(o.line && { line: o.line }), taskId: task.id,
+      outside: { id: o.id, login: o.login, url: o.url, at: o.at, text: o.text, ...(o.lens && { lens: o.lens }), ...(o.access && { access: o.access }) }, state: "listed",
+    };
+    const followUp: Part = { ...part, title: o.title ?? title, ...(o.body && { detail: o.body }), ...(o.severity && { severity: o.severity }) };
+    if (o.outcome === "follow-up" && o.blocking && plans) blocked.push(n);
+    row.parts.push(o.outcome === "fixed" ? { ...part, state: "fixed", ...(head && { fixedAt: head }) }
+      : o.outcome === "follow-up" && o.blocking && plans ? { ...followUp, state: "planned", blocking: true, ...(o.class && { class: o.class }), checkFailed: 2 }
+        : o.outcome === "follow-up" ? followUp
+          : { ...part, state: "dropped", droppedAt: at, droppedWhy: o.reason ?? "" });
+  }
+  checkStops(it, task, blocked, task.id, `its fix-up for outside findings found part${blocked.length > 1 ? "s" : ""} ${blocked.join(", ")} blocking the merge`);
+}
+
+/**
+ * A fix-up for outside findings alone that ended failed, with a question or at a gate that could not run (`result`): each finding it confirmed as blocking the merge,
+ * one it fixed in the change that was not pushed too, becomes a planned blocking part that asks a person, as outsideEnds plans one. What
+ * it said of the others settles nothing. Pure.
+ */
+function outsideBlockers(it: Intent, task: Task, result: TaskResult | undefined, at: string): void {
+  const blocking = unpushedBlockers(result?.outside);
+  if (result && blocking.length) outsideEnds(it, task, { ...result, outside: blocking }, null, at);
+}
+
 /**
  * A review's findings become parts, each numbered as the review's commands name it: the number its prompt gave (`Finding.n`),
  * or after the item's parts for a finding without one, or when a part added since the prompt holds that number (the commands
  * then name it by the number the prompt gave). On an item approved for merge the blocking ones are planned, and so is what a
- * full review's recommendation (`rec`) names for fixing (`fix <n…>`, or `fix-up` for every finding and listed part): those that
- * do not block are `recommended`. The rest are listed.
+ * full review's recommendation (`rec`) names for fixing (`fix <n…>`, or `fix-up` for every finding and listed part), and a
+ * pre-merge review's non-blocking findings in files the PR changes (`Finding.inPr`, not placement findings), which check 12 makes
+ * in one fix-up before the merge: those that do not block are `recommended`. The rest are listed, and filed at the merge.
+ * On an item the automatic merge rule approved, a part with a stop (Part.stop) is only listed, whatever blocks or recommends it:
+ * nothing is fixed before a person answers the question next() asks about it.
  */
-function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskResult["recommendation"]): void {
+function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskResult["recommendation"]): PartOf {
+  const partOf = new Map<number, number>();
   const approved = row.goal === "merge" && row.approved !== null;
+  const held = (p: Pick<Part, "stop">): boolean => approved && row.approved?.login === AUTO_RULE && p.stop !== undefined;
   // A person's fix-up sent before anything was listed, with no merge approval: the full review's findings are theirs to fix. An
   // approved item plans only the blocking and recommended ones; the rest are follow-ups (owner, 11-26).
   const fixUp = !approved && row.kind === "pr" && row.afterReview === "fix-up" && task.kind === "review" && task.scope === "full";
@@ -947,26 +1891,207 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
   const recommends = (n: number) => fixes.includes(null) || named.has(n);
   const plan = (p: Part): Part => (fixUp ? { ...p, state: "planned" } : { ...p, state: "planned", ...(!p.blocking && { recommended: true as const }) });
   const before = new Set(row.parts.map((p) => p.n));
-  if (fixUp) row.parts = row.parts.map((p) => (p.state === "listed" && !p.placement ? plan(p) : p));
-  else if (fixes.length) row.parts = row.parts.map((p) => (p.state === "listed" && recommends(p.n) ? plan(p) : p));
-  if (!result.findings?.length) return;
-  const known = new Set(row.parts.filter((p) => p.state !== "dropped").map((p) => `${p.title}\u0000${p.file ?? ""}\u0000${p.line ?? ""}`));
+  if (fixUp) row.parts = row.parts.map((p) => (p.state === "listed" && !p.placement && !p.outside ? plan(p) : p));
+  else if (fixes.length) row.parts = row.parts.map((p) => (p.state === "listed" && !p.outside && recommends(p.n) && !held(p) ? plan(p) : p));
+  if (!result.findings?.length) return partOf;
+  const keyOf = (x: { title: string; file?: string; line?: number }): string => `${x.title}\u0000${x.file ?? ""}\u0000${x.line ?? ""}`;
+  // A finding a part already has (the same title, file and line) is that part, not a new one; a blocking one promotes it (promoted).
+  const known = new Map(row.parts.flatMap((p, i) => (p.state !== "dropped" ? [[keyOf(p), i] as const] : [])));
+  const promote = new Map<number, NonNullable<TaskResult["findings"]>[number]>();
+  const verifying = task.trigger.verify ?? [];
   const taken = new Set(before);
-  const free = () => Math.max(0, ...taken) + 1;
+  const free = () => nextFree(row, taken);
   const added: Part[] = [];
+  const addedKeys = new Map<string, number>();
   result.findings.forEach((f, i) => {
-    const k = `${f.title}\u0000${f.file ?? ""}\u0000${f.line ?? ""}`;
-    if (known.has(k)) return;
-    known.add(k);
+    const k = keyOf(f);
+    const at = known.get(k);
+    // A fresh check's finding that names a part it is deciding is the check's verdict (verifyEnds), not a new part: it is that part
+    // even when another part has its title, file and line, which then takes nothing from it.
+    if (f.blocking && verifying.some((n) => n === f.part) && (at === undefined || row.parts[at]!.n !== f.part)) { partOf.set(i, f.part!); return; }
+    if (at !== undefined) {
+      partOf.set(i, row.parts[at]!.n);
+      if (f.blocking) promote.set(at, f);
+      return;
+    }
+    // A finding twice in one review is one part: the second names the number the first took.
+    const twin = addedKeys.get(k);
+    if (twin !== undefined) { partOf.set(i, twin); return; }
     // The number the commands name it by: the prompt's, else its place after the parts the item had.
-    const said = f.n ?? Math.max(0, ...before) + 1 + i;
+    const said = f.n ?? nextFree(row, before) + i;
     const n = taken.has(said) ? free() : said;
     taken.add(n);
-    const part: Part = { n, title: f.title, detail: f.detail, source: "review", blocking: f.blocking, ...(f.class && { class: f.class }), file: f.file, line: f.line, ...(f.placement && { placement: f.placement }), taskId: task.id, state: "listed" };
+    addedKeys.set(k, n);
+    partOf.set(i, n);
+    // The review's fix goes with the detail: the fix-up and a follow-up issue read it.
+    const part: Part = { n, title: f.title, detail: f.fix ? `${f.detail}\n\n${t("Fix: {text}", { text: f.fix })}` : f.detail, source: "review", blocking: f.blocking, ...(f.class && { class: f.class }), file: f.file, line: f.line, ...(f.placement && { placement: f.placement }), ...(f.severity && { severity: f.severity }), ...(f.stop && { stop: f.stop }), taskId: task.id, state: "listed" };
     // Code that belongs upstream is a follow-up, whatever the recommendation says: moving it is not a change to this PR.
-    added.push((approved && f.blocking) || ((fixUp || (approved && recommends(said))) && !f.placement) ? plan(part) : part);
+    const inPr = approved && task.kind === "review" && task.scope === "pre-merge" && f.inPr === true;
+    added.push(!held(part) && ((approved && f.blocking) || ((fixUp || (approved && (recommends(said) || inPr))) && !f.placement)) ? plan(part) : part);
+  });
+  // Before an approval the part only takes on what the blocking finding says (blocking, class, stop); approval plans it (planBlockersAtApproval).
+  if (promote.size) row.parts = row.parts.map((p, i) => {
+    const finding = promote.get(i);
+    if (!finding) return p;
+    return row.approved !== null ? promoted(p, row.approved, task, finding) : escalated(p, finding);
   });
   if (added.length) row.parts = [...row.parts, ...added];
+  return partOf;
+}
+
+/** The part each finding of a review became or names, by the finding's place in TaskResult.findings (addFindings). */
+type PartOf = ReadonlyMap<number, number>;
+
+/**
+ * A blocking finding of an item not yet approved that a part the item has already names (the same title, file and line) escalates:
+ * the part keeps what the stronger finding says (blocking, class, stop) and stays as it is otherwise, so the approval plans it
+ * (planBlockersAtApproval). Placement, accepted, fixed and dropped parts and parts a fresh check is deciding are not reopened. Pure.
+ */
+function escalated(p: Part, finding: NonNullable<TaskResult["findings"]>[number]): Part {
+  if (p.placement || p.accepted || p.verify || p.state === "dropped" || p.state === "fixed") return p;
+  return { ...p, blocking: true, ...(finding.class && { class: finding.class }), ...(finding.stop && { stop: finding.stop }) };
+}
+
+/**
+ * A blocking finding of an approved item that a part the item has already names (the same title, file and line) promotes it
+ * (addFindings): a listed part the review now finds blocking is planned, so its fix runs before the merge. A fixed part a review
+ * of its own head still finds is not made: it is planned again, one check failure more (checkFailed, as a fix-check's finding is).
+ * Preserve the review's class and stop before deciding whether its blocker can be planned. Placement, accepted parts and
+ * parts a fresh check is deciding are not reopened here. Pure.
+ */
+function promoted(p: Part, approval: By, task: Task, finding: NonNullable<TaskResult["findings"]>[number]): Part {
+  if (p.placement || p.accepted || p.verify) return p;
+  const wasFixed = p.state === "fixed";
+  if (wasFixed && (task.headAtStart === null || p.fixedAt !== task.headAtStart || (p.checkFailed ?? 0) >= 2)) return p;
+  const { fixedAt: _fixedAt, recommended: _recommended, ...rest } = p;
+  const blocker = { ...rest, state: "listed" as const, blocking: true, ...(finding.class && { class: finding.class }), ...(finding.stop && { stop: finding.stop }) };
+  return plannable(blocker, approval)
+    ? { ...blocker, state: "planned", ...(wasFixed && { checkFailed: (p.checkFailed ?? 0) + 1 }) }
+    : blocker;
+}
+
+/**
+ * The end of a fresh check (Part.verify): each part it decides is confirmed when the review reads its defect at the head, and
+ * cleared (dropped, with the reason recorded: droppedWhy) when it verified the defect absent. A part it neither confirms nor clears
+ * (not read, or left out of both lists) is held as a confirmed one (`unclear`). Parts a check did not name are left as they are.
+ */
+function verifyEnds(row: ItemRow, task: Task, result: TaskResult, at: string, liveHead: string | null): void {
+  const head = task.headAtStart;
+  // A retained review can end after the head moved. Require a review started on the live head, with a usable report.
+  if (head === null || head !== liveHead || (result.steeredTo && result.steeredTo !== head) || result.reportLost || result.question) return;
+  const named = new Set(task.trigger.verify ?? []);
+  const findings = result.findings ?? [];
+  const uncovered = result.uncovered ?? [];
+  row.parts = row.parts.map((p) => {
+    if (!named.has(p.n) || !p.verify || p.verify.verdict !== undefined || (p.state !== "listed" && p.state !== "planned")) return p;
+    const verify = { ...p.verify, head };
+    if (findings.some((f) => f.blocking && (f.part === p.n || (f.part === undefined && f.title === p.title && f.file === p.file && f.line === p.line)))) {
+      return { ...p, state: "listed" as const, verify: { ...verify, verdict: "confirmed" as const } };
+    }
+    // A check that could not read the part, or did not clear it, never clears it. It holds the part like a confirmed one: the same final
+    // review at the same head would end the same way, so next() would start it again without end.
+    if ((p.file === undefined ? uncovered.length > 0 : uncovered.includes(p.file)) || !result.verifiedClear?.includes(p.n)) {
+      return { ...p, state: "listed" as const, verify: { ...verify, verdict: "confirmed" as const, unclear: true as const } };
+    }
+    return { ...p, state: "dropped" as const, droppedBy: p.verify.by, droppedAt: at, droppedWhy: t("a fresh check of {head} found no such defect", { head: short(head) }), verify };
+  });
+}
+
+/**
+ * The end of a fix-check (the review of AutoCraft's own fix-up, TaskTrigger.fixTask) that replied. With no finding nothing changes:
+ * the fix-up's push now keeps the cover it reached (src/item/facts.ts checkedOwnPath). A finding that names a part the fix targeted
+ * (`Finding.part`) plans that part again: the first time with `checkFailed` 1, so check 12 sends one more fix-up. A part whose check
+ * failed before has failed twice, and its fix stops as one that failed twice does (fixStops): a part planned only as recommended is
+ * listed again as a follow-up and the merge goes on; any other asks failed-twice about the fix, a question that holds while such a
+ * part stays planned (next.ts causeHolds). A finding that restates a targeted part (its title, file and line) names it. A finding that
+ * names no part is a defect of the fix-up's own diff: a new blocking part, planned (addFindings), which counts one more `checkFailed`
+ * than the parts the check targeted, so a chain of such parts stops at the second link. The finding's text is kept with the part
+ * (`notMade`) for the fix-up that makes it again. The targeted parts include the outside parts the fix-up settled (outsideEnds):
+ * a finding that names one it did not change (dropped with its reason) or made a follow-up plans it the same way; one a person dropped stays dropped.
+ * The check of a fix-up that changed no file for outside findings (TaskTrigger.outsideLast) plans none again: a finding that names one
+ * it did not change makes it a follow-up in the check's words (its title and detail), filed at the merge with the finding's link.
+ * The check of a push `do` that answered a recommendation (TaskTrigger.doHead) marks each part it targeted that no finding names
+ * fixed at the `do`'s push; a part a finding names keeps its state, with `notMade`, and counts no `checkFailed`.
+ */
+function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
+  const row = it.row;
+  const targeted = new Set(task.trigger.parts ?? []);
+  const partKey = (x: { title: string; file?: string | null; line?: number | null }) => `${x.title}\u0000${x.file ?? ""}\u0000${x.line ?? ""}`;
+  // A finding that restates a targeted part in its own words (same title, file and line) names that part: addFindings would skip it.
+  // One that restates a part a person dropped names it too, and such a part is never planned again (below); an outside part the
+  // fix-up did not change is dropped with its reason, and a finding that names it plans it, unless a person dropped it since.
+  const restated = new Map(row.parts.filter((p) => targeted.has(p.n)).map((p) => [partKey(p), p.n] as const));
+  const findings = (result.findings ?? []).map((f) => { const n = f.part === undefined ? restated.get(partKey(f)) : undefined; return n === undefined ? f : { ...f, part: n }; });
+  const twice: number[] = [];
+  const loose = findings.filter((f) => f.part === undefined);
+  if (loose.length) {
+    // A part a check added is itself checked once its fix-up is made: a chain of loose findings counts one more `checkFailed` at
+    // each link, so the second link stops as a part found not made twice does.
+    const depth = 1 + Math.max(0, ...row.parts.filter((p) => targeted.has(p.n)).map((p) => p.checkFailed ?? 0));
+    const had = new Set(row.parts.map((p) => p.n));
+    addFindings(row, task, { ...result, findings: loose });
+    row.parts = row.parts.map((p) => {
+      if (had.has(p.n) || p.state !== "planned") return p;
+      if (depth >= 2) twice.push(p.n);
+      return { ...p, checkFailed: depth };
+    });
+  }
+  // What the check found missing is kept with the part, so the fix-up that makes it again reads it.
+  const reasons = new Map<number, string>();
+  const titles = new Map<number, string>();
+  for (const f of findings) {
+    if (f.part === undefined) continue;
+    reasons.set(f.part, [reasons.get(f.part), f.detail ? `${f.title}: ${f.detail}` : f.title].filter(Boolean).join("\n"));
+    if (!titles.has(f.part) && f.title.trim()) titles.set(f.part, f.title.trim());
+  }
+  const doHead = task.trigger.doHead;
+  if (doHead !== undefined) {
+    // The check of a `do` that answered a recommendation: the parts it made are fixed at its push. One it did not make keeps its
+    // state, with what the check found: the person's instruction may have left it out on purpose, so it is not made again unasked.
+    row.parts = row.parts.map((p) => {
+      if (!targeted.has(p.n) || p.state === "dropped" || p.state === "fixed") return p;
+      const notMade = reasons.get(p.n);
+      return notMade !== undefined ? { ...p, notMade } : { ...p, state: "fixed", fixedAt: doHead };
+    });
+  } else {
+    row.parts = row.parts.map((p) => {
+      // An outside part the fix-up did not change is dropped with its reason; a check that finds the reason wrong plans it. A part
+      // a person dropped stays dropped, an outside one too.
+      if (!reasons.has(p.n) || (p.state === "dropped" && (p.outside === undefined || !targeted.has(p.n) || p.droppedBy !== undefined))) return p;
+      const { droppedAt: _a, droppedWhy: _w, ...rest } = p;
+      // The check of a fix-up that changed no file for outside findings (TaskTrigger.outsideLast) plans none of them again: one it
+      // names becomes a follow-up in the check's own words, linked to the finding, and no fix-up starts for it.
+      if (p.outside && task.trigger.outsideLast) {
+        if (p.state !== "dropped" && p.state !== "fixed") return p;
+        return { ...rest, title: titles.get(p.n) ?? p.title, detail: reasons.get(p.n), state: "listed", outside: { ...p.outside, check: true } };
+      }
+      const failed = (p.checkFailed ?? 0) + 1;
+      if (failed >= 2) twice.push(p.n);
+      return { ...rest, state: "planned", checkFailed: failed, notMade: reasons.get(p.n) };
+    });
+  }
+  threadsFixed(it, task, result, new Set([...targeted].filter((n) => !reasons.has(n))));
+  checkStops(it, task, twice, task.trigger.fixTask ?? task.id, `its check found part${twice.length > 1 ? "s" : ""} ${twice.join(", ")} still not made`);
+}
+
+/**
+ * Resolves the review threads of the parts a fix-check found made (`made`): the only reading that judges a fixed part, as the other
+ * reviews are told not to report a listed part again, so their silence confirms nothing. A part does not record which files its fix
+ * changed, so when the check names any changed file it did not read (`uncovered`), no fix is confirmed whole and every thread stays open.
+ */
+function threadsFixed(it: Intent, task: Task, result: TaskResult, made: ReadonlySet<number>): void {
+  const head = result.steeredTo ?? task.headAtStart;
+  if (it.row.kind !== "pr" || head === null || result.uncovered?.length) return;
+  const parts = it.row.parts.flatMap((p) => (made.has(p.n) && p.state === "fixed" && p.fixedAt !== undefined && p.file !== undefined ? [{ n: p.n, fixedAt: p.fixedAt }] : []));
+  if (parts.length) it.effects.push({ item: it.row.item, as: null, key: `resolve-threads:${itemId(it.row.item)}:${task.id}`, kind: "resolve-threads", head, parts });
+}
+
+/** The fix whose parts failed twice a check of its fix-up (or of its claim that such a part was made already) stops like one that failed twice. */
+function checkStops(it: Intent, task: Pick<Task, "headAtStart">, twice: number[], taskId: number, why: string): void {
+  if (!twice.length) return;
+  const fix = { kind: "fix" as const, scope: null, instruction: null, trigger: { parts: twice }, headAtStart: task.headAtStart };
+  if (!fixStops(it.row, fix, { kind: "failed-twice", own: false })) return;
+  it.failedTwice = { ask: failedTwiceAsk(fix, taskId, why, false, true), own: false };
 }
 
 /**
@@ -976,26 +2101,27 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
  * runs and asks about. Any other recommendation, or a question (`asks`), comes back to the person.
  */
 function reviewEnds(row: ItemRow, task: Task, result: TaskResult, asks: boolean): void {
-  if (row.afterReview === null || task.kind !== "review" || task.scope !== (row.kind === "pr" ? "full" : "issue")) return;
+  if (row.afterReview === null || (row.kind === "pr" ? task.kind !== "review" || task.scope !== "full" : !isIssueReview(task))) return;
   const then = row.afterReview;
   row.afterReview = null;
   if (then === "fix-up" || asks || row.goal !== "review") return;
   const implement = recommendedImplement(result.recommendation);
   if (!implement) return;
-  row.parts = withInstructions(row.parts, implement.instructions);
+  row.parts = withInstructions(row.parts, implement.instructions, row.outsideN);
   if (then === "plan") row.afterReview = "plan";
   else row.goal = "implement";
 }
 
 /**
- * A task that stops at this head, and what its fix's recommended parts become: the parts of a fix's scope planned only because the
- * full review recommended them are listed again (follow-ups; the merge goes on), and the return says whether the stop still asks.
+ * A task that stops at this head, and what its fix's recommended parts become: the parts of a fix's scope planned only because a
+ * review recommended them (the full review's recommendation, or a pre-merge finding in a file the PR changes) are listed again (follow-ups; the merge goes on), and the return says whether the stop still asks.
  * - `cannot` (only a person can clear what stops it): recommended parts alone ask nothing; beside other parts, a fix with a try
  *   left (`triesLeft`) goes on with those only, so a blocker that needs the file asks then (the file may have been needed only
  *   for a part now listed).
  * - `failed-twice`: asks about the other parts only. AutoCraft's own fault (`own`) is tried again under new code (Tries.own), so
  *   its recommended parts stay planned and it asks.
  * - `stalled` (no progress a second time while the parts stay planned): lists them; step() asks.
+ * A part also leaves a fix's scope with no stop when its code is not in the PR's own diff (listNotInPr): that end is no try.
  */
 function fixStops(row: ItemRow, task: Pick<Task, "kind" | "trigger">, stop: { kind: "cannot"; triesLeft: boolean } | { kind: "failed-twice"; own: boolean } | { kind: "stalled" }): boolean {
   if (stop.kind === "failed-twice" && stop.own) return true;
@@ -1017,6 +2143,29 @@ function listRecommended(row: ItemRow, task: Pick<Task, "kind" | "trigger">): { 
     return { ...rest, state: "listed" };
   });
   return { listed, others };
+}
+
+/** The sentence a part listed by listNotInPr gets after its detail. */
+export const notInPrNote = (): string => t("This code is not part of the pull request's own diff, so it is a follow-up, not a fix this pull request makes.");
+
+/**
+ * Lists the planned parts of a fix's scope that its end names as not in the PR's own diff (TaskResult.notInPr): code the PR does
+ * not change is no fix this PR makes. Each becomes a non-blocking listed part with its title, detail, file and line, the note
+ * added to its detail, and no mark of a fix (recommended, a failed check); a low severity of a part that blocked is raised to
+ * medium, so the follow-up is filed. On an item approved for merge it is filed as a follow-up after the merge and never holds it
+ * (followUpEffects); on one that is not approved it stays listed and is not filed. This asks nothing and counts as no try
+ * (endsWithoutProgress).
+ */
+function listNotInPr(row: ItemRow, task: Pick<Task, "kind" | "trigger">, notInPr: readonly number[]): void {
+  const scope = new Set(task.trigger.parts ?? []);
+  const outside = new Set(notInPr.filter((n) => scope.has(n)));
+  const note = notInPrNote();
+  row.parts = row.parts.map((p) => {
+    if (!outside.has(p.n) || p.state !== "planned") return p;
+    const { recommended: _r, checkFailed: _c, notMade: _m, ...rest } = p;
+    const detail = p.detail?.includes(note) ? p.detail : [p.detail, note].filter(Boolean).join("\n\n");
+    return { ...rest, blocking: false, ...(p.blocking && p.severity === "low" && { severity: "medium" as const }), detail, state: "listed" };
+  });
 }
 
 /** The state and wait the row takes for a next() result. A wait on the same kind and ref keeps its `since`. Pure. */
@@ -1043,22 +2192,67 @@ function nextOfRow(row: ItemRow, why: string): Next {
 
 const sameWait = (a: Wait | null, b: Wait | null) => (a === null || b === null ? a === b : a.kind === b.kind && a.ref === b.ref);
 
+/**
+ * A PR task whose run ended at a head the PR has left is not tried again: every retry would read the diff at the stale head and
+ * fail the same way. It is cancelled, as a head move cancels it, with no try and no infra failure counted (no onRunEnd), and
+ * the work of the live head follows from next(). That holds for any PR task whose run's own diff read found the live head
+ * elsewhere (InfraEnd.movedTo); while the mirror still shows the start head, the row keeps that head (ItemRow.headLeft), so next()
+ * waits for the mirror's read instead of starting new work at the stale head. It also holds for a read-only review whose run
+ * ended on the github layer while the stored head has moved on (a head move no head-moved event cancelled it for: someone's push
+ * on top of its start head, or an own push). A person's read-only task (a question) goes back into the row's requests for the
+ * live head, so it still gets its answer. True when it cancelled the task.
+ */
+function leftHead(it: Intent, f: Facts | null, task: Task, end: RunEnd, at: string): boolean {
+  if (f?.kind !== "pr" || end.end !== "infra" || end.layer !== "github" || task.headAtStart === null) return false;
+  const movedTo = end.movedTo !== undefined && end.movedTo !== task.headAtStart ? end.movedTo : null;
+  const staleReview = task.kind === "review" && !task.pushes && task.scope !== "post-merge" && f.github.head !== task.headAtStart;
+  if (movedTo === null && !staleReview) return false;
+  it.moves.push(cancelMove(task.id, at));
+  // A person's read-only work (a question) is not a head-moved cancel's: nothing else would answer it. Its request is put back
+  // for the live head (headAtStart null), so it runs there and the person hears back.
+  if (!task.pushes && task.kind !== "review" && task.requestedBy !== null && task.requestedBy.login !== AUTO_RULE && !task.trigger.preset) {
+    const again: TaskSpec = { item: task.item, kind: task.kind, scope: task.scope, pushes: task.pushes, instruction: task.instruction, trigger: task.trigger, requestedBy: task.requestedBy, headAtStart: null };
+    it.row.requests = [again, ...it.row.requests];
+  }
+  if (movedTo !== null && f.github.head === task.headAtStart) it.row.headLeft = { from: task.headAtStart, to: movedTo, at };
+  return true;
+}
+
+/** The most open outside findings ItemRow.outsideLeft names. */
+const OUTSIDE_LEFT_MAX = 30;
+
+/**
+ * ItemRow.outsideLeft from the facts: an open PR's fresh outside findings at the head that start no fix-up (ReviewFacts.outside
+ * `left`). A merged or closed PR keeps what it had, so its status comment still names them. Pure.
+ */
+function outsideLeftOf(row: ItemRow, f: Facts): Pick<ItemRow, "outsideLeft"> {
+  if (f.kind !== "pr" || f.row.state === "merged" || f.row.state === "closed") return row.outsideLeft ? { outsideLeft: row.outsideLeft } : {};
+  const o = f.review?.outside;
+  return o?.left && o.fresh.length ? { outsideLeft: { why: o.left, head: f.github.head, findings: o.fresh.slice(0, OUTSIDE_LEFT_MAX) } } : {};
+}
+
+/**
+ * The row without the `after` items that have landed (a holding WaitLink in state `merged`, whatever its source: the facts keep
+ * one link per item, so an item the text also names in a `Depends on` line has a `body` link, not an `after` one): nothing waits
+ * for them any more, so the facts' `after` links (itemsAfter) stop reading them. An item closed without landing stays: it still
+ * holds (holdsOf). The row itself when nothing landed.
+ */
+function withoutLandedAfter(row: ItemRow, f: Facts): ItemRow {
+  if (!row.after?.length) return row;
+  const landed = new Set((f.links?.waitsOn ?? []).filter((l) => l.hold && l.state === "merged").map((l) => itemId(l.item)));
+  const after = row.after.filter((k) => !landed.has(itemId(k)));
+  if (after.length === row.after.length) return row;
+  const { after: _after, ...rest } = row;
+  return after.length ? { ...rest, after } : rest;
+}
+
 function sameRow(a: ItemRow, b: ItemRow): boolean {
   const strip = ({ version: _v, updatedAt: _u, ...rest }: ItemRow) => rest;
   return JSON.stringify(strip(a)) === JSON.stringify(strip(b));
 }
 
-/**
- * Work a person asked for in their own words (DroppedWork): a pushing task or request of theirs with instructions, or asked after
- * an update. An autorepin is a preset, not their words.
- */
-function askedWork(s: Pick<TaskSpec, "pushes" | "requestedBy" | "instruction" | "trigger">): boolean {
-  return s.pushes && s.requestedBy !== null && s.requestedBy.login !== AUTO_RULE && !s.trigger.preset && (s.instruction !== null || s.trigger.afterUpdate !== undefined);
-}
-
-function droppedOf(s: Pick<TaskSpec, "requestedBy" | "instruction" | "trigger">, why: string, at: string): DroppedWork {
-  return { by: s.requestedBy!.login, words: s.trigger.chose ?? s.instruction ?? "", why, at, ...(s.trigger.afterUpdate !== undefined ? { afterUpdate: true as const } : {}) };
-}
+/** Who the history names for an answer: AutoCraft for its own (src/item/standing.ts). */
+const answerer = (by: By): string => (by.via === "auto" ? "AutoCraft" : by.login);
 
 /** The row with `drops` recorded, on an item approved for merge only (the row itself when nothing is recorded). */
 function withDropped(row: ItemRow, drops: readonly DroppedWork[]): ItemRow {
@@ -1066,17 +2260,31 @@ function withDropped(row: ItemRow, drops: readonly DroppedWork[]): ItemRow {
   return { ...row, droppedWork: [...(row.droppedWork ?? []), ...drops] };
 }
 
+/** The step's row with the asked work its intent ended without running recorded on it (intentDrops). */
+export function recordDrops(original: ItemRow, it: Intent, event: ItemEvent | null, f: Facts, o: { task: Task | null; cancelled: readonly number[]; at: string }): ItemRow {
+  return withDropped(it.row, intentDrops(original, it.row, it, event, liveList(f), o.task, o.cancelled, o.at, carryCtx(f)));
+}
+
+/** The refused push behind dropped work as it is recorded: null unless the refusal lasts, so the work can be sent again after any other. */
+const refusalDropping = (r: DroppedRefusal | null | undefined, c: CarryCtx | null): DroppedRefusal | null => (r && c && refusalLasts(r.why, c) ? r : null);
+
+/** The refused push a failed task ended on, or null. */
+function refusalOfFailed(task: Task, cannot: CannotBlock | undefined): DroppedRefusal | null {
+  if (!cannot || task.headAtStart === null || (cannot.rule !== "fork-workflows" && cannot.rule !== "cannot-push")) return null;
+  return { head: task.headAtStart, taskId: task.id, why: cannot.rule === "fork-workflows" ? "fork-workflows" : "push-denied", detail: cannot.detail };
+}
+
 /**
  * The asked work (askedWork) the event's intent ended without running: requests taken out, live tasks cancelled, and tasks that
  * failed for good. A person's own command, answer or withdraw of their own message ends their work on purpose: only its failures
  * count. A request a task's end put back (a carry) is not dropped.
  */
-function intentDrops(original: ItemRow, row: ItemRow, it: Intent, event: ItemEvent | null, live: readonly Task[], task: Task | null, cancelled: readonly number[], at: string): DroppedWork[] {
+function intentDrops(original: ItemRow, row: ItemRow, it: Intent, event: ItemEvent | null, live: readonly Task[], task: Task | null, cancelled: readonly number[], at: string, carry: CarryCtx | null): DroppedWork[] {
   const deliberate = event?.kind === "command" || event?.kind === "answer" || (event?.kind === "withdraw" && event.from.toLowerCase() === event.by.login.toLowerCase());
   const why = it.dropWhy ?? dropWhyOf(event);
   const out: DroppedWork[] = [];
   if (!deliberate) {
-    for (const s of original.requests) if (askedWork(s) && !row.requests.some((r) => sameSpec(r, s))) out.push(droppedOf(s, why, at));
+    for (const s of original.requests) if (askedWork(s) && !row.requests.some((r) => sameSpec(r, s))) out.push(droppedOf(s, why, at, refusalDropping(it.dropRefusal, carry)));
     for (const t of live) if (cancelled.includes(t.id) && askedWork(t)) out.push(droppedOf(t, dropWhyOf(event), at));
   }
   const tasks = task ? [task, ...live.filter((t) => t.id !== task.id)] : live;
@@ -1085,7 +2293,7 @@ function intentDrops(original: ItemRow, row: ItemRow, it: Intent, event: ItemEve
     const failed = tasks.find((t) => t.id === m.id);
     if (!failed || !askedWork(failed) || row.requests.some((r) => sameSpec(r, failed))) continue;
     const summary = (m.patch.result?.summary ?? "").split("\n")[0]!.trim();
-    out.push(droppedOf(failed, summary ? t("it failed: {summary}", { summary: summary.length > 200 ? `${summary.slice(0, 199)}…` : summary }) : t("it failed"), at));
+    out.push(droppedOf(failed, summary ? t("it failed: {summary}", { summary: summary.length > 200 ? `${summary.slice(0, 199)}…` : summary }) : t("it failed"), at, refusalDropping(refusalOfFailed(failed, m.patch.result?.cannot), carry)));
   }
   return out;
 }
@@ -1100,12 +2308,37 @@ function dropWhyOf(event: ItemEvent | null): string {
 }
 
 const sameSpec = (a: TaskSpec, b: TaskSpec) =>
-  a.kind === b.kind && a.scope === b.scope && a.instruction === b.instruction && a.requestedBy?.login === b.requestedBy?.login && a.requestedBy?.at === b.requestedBy?.at;
+  a.kind === b.kind && a.scope === b.scope && a.instruction === b.instruction && a.requestedBy?.login === b.requestedBy?.login && a.requestedBy?.at === b.requestedBy?.at
+  && a.trigger.chose === b.trigger.chose;
+
+/**
+ * A person's command or withdraw on a PR spends its automatic review (ItemRow.autoReview), taken or not: what they asked for, or
+ * took back, is their intent, and AutoCraft reviews it on its own no more. The automatic rule's own acts spend nothing.
+ */
+function spendAutoReview(row: ItemRow, login: string, at: string): void {
+  if (row.kind === "pr" && !row.autoReview && login !== AUTO_RULE) row.autoReview = { at, taken: false, by: login };
+}
+
+/** spendAutoReview on the row of a command's intent that was not refused. */
+function spentBy(it: Intent, login: string, at: string): Intent {
+  if (it.refused || it.row.kind !== "pr" || it.row.autoReview || login === AUTO_RULE) return it;
+  return { ...it, row: { ...it.row, autoReview: { at, taken: false, by: login } } };
+}
+
+/**
+ * The PR is the automatic review's (goal review, nobody but the automatic rule's actor started it), a full review of it ended, and
+ * no work a person asked for since (a planned part, a waiting request, a live task) is left on it.
+ */
+function autoReviewed(row: ItemRow, f: Facts | null | undefined): boolean {
+  return row.kind === "pr" && row.goal === "review" && automatic(row) && f?.kind === "pr"
+    && (f.review.recommendationTaskId !== null || (f.review.fullHeads?.length ?? 0) > 0)
+    && !row.parts.some((p) => p.state === "planned") && !row.requests.some(askedByPerson) && !liveList(f).some(askedByPerson);
+}
 
 function viaOf(event: ItemEvent | null): Via | null {
   if (!event) return null;
   if (event.kind === "command" || event.kind === "answer" || event.kind === "message" || event.kind === "note" || event.kind === "proposal" || event.kind === "withdraw") return event.by.via;
-  if (event.kind === "auto-eligible") return "auto";
+  if (event.kind === "auto-eligible" || event.kind === "auto-review") return "auto";
   if (event.kind === "migrated") return "migration";
   return null;
 }
@@ -1116,13 +2349,171 @@ function viaOf(event: ItemEvent | null): Via | null {
 const WOULD_WRITE = new Error("core: the re-check writes");
 
 /** The seams that write. In a re-check's run on a read snapshot each throws WOULD_WRITE instead. */
-const WRITES = ["ensureItemRow", "writeItemRow", "insertEventLine", "insertTask", "moveTask", "insertRun", "answer", "ask", "withdraw", "enqueue",
-  "onMainCi", "tripForPostMerge", "liftMergeBreakers", "emit", "releaseEjection", "stopTasks", "endItemSessions"] as const satisfies readonly (keyof ReduceDeps)[];
+const WRITES = ["ensureItemRow", "createItemRows", "removeItemRows", "writeItemRow", "insertEventLine", "insertEventLines", "insertTask", "moveTask", "insertRun", "answer", "ask", "withdraw", "enqueue",
+  "onMainCi", "emit", "releaseEjection", "pruneCarFixes", "stopTasks", "endItemSessions", "steerReviews"] as const satisfies readonly (keyof ReduceDeps)[];
 
 function dryDeps(d: ReduceDeps): ReduceDeps {
   const refuse = () => Promise.reject(WOULD_WRITE);
   return { ...d, ...Object.fromEntries(WRITES.map((k) => [k, refuse])) } as ReduceDeps;
 }
+
+/** Thrown by a seam of a plan run (`sweepDeps`): the step reads or writes, so the item goes to the joint write, which logs the seam. */
+class WouldRead extends Error {
+  constructor(seam: string) { super(`it reads or writes through ${seam}`); }
+}
+
+/** The seams that neither read nor write: the only ones the sweep's dry run keeps. */
+const PURE = ["next", "applyCommands", "retryRule"] as const satisfies readonly (keyof ReduceDeps)[];
+
+/** The seams of the sweep's dry run: the pure ones, the loaded row and facts; every other one throws WouldRead. */
+function sweepDeps(d: ReduceDeps, loaded: NonNullable<StepOptions["loaded"]>): ReduceDeps {
+  const refuse = (seam: string) => () => Promise.reject(new WouldRead(seam));
+  const refused = Object.fromEntries(Object.keys(d).map((k) => [k, (PURE as readonly string[]).includes(k) ? d[k as keyof ReduceDeps] : refuse(k)])) as ReduceDeps;
+  return { ...refused, lockItemRowApplied: async () => ({ row: loaded.row, applied: new Set<string>() }), loadFacts: async () => loaded.facts };
+}
+
+/**
+ * The write seams a round's plan run (StepOptions.probe) predicts instead of refusing: each is a compare-and-set, a move guarded
+ * by its from-state or an append, which the round's write repeats on the rows its lock read found as the plan read them
+ * (src/item/batch.ts). Every other seam that reads or writes refuses, and the item goes to the joint write (src/item/joint.ts).
+ */
+const PREDICTED = ["writeItemRow", "moveTask", "insertTask", "insertRun", "insertEventLine", "insertEventLines", "enqueue", "emit", "withdraw", "pruneCarFixes"] as const satisfies readonly (keyof ReduceDeps)[];
+
+/** Where the stand-in ids of the tasks a plan run inserts start: above any id the tasks table gives. */
+const PLACEHOLDER_IDS = Number.MAX_SAFE_INTEGER - 1_000_000;
+
+/** What a round's plan run found: how many writes it predicted (0: the step changes nothing). */
+export type Probe = { writes: number };
+
+/**
+ * The reads a step of a round makes after next(), for a PR that ended (its resolution branches, its car fixes, the follow-ups to file,
+ * whether a post-merge review is due). A plan run cannot make them: it puts those it has no answer for in `wanted` and goes on with a
+ * stand-in, the round makes the reads of all its items together, and the item is planned again on `answers`
+ * (src/item/batch.ts). The round's write takes them from `answers` alone.
+ */
+export type Asked = {
+  answers: Map<string, unknown>;
+  /** Each makes its read, of what `given` does not hold. */
+  wanted: Map<string, (given: EndedReads) => Promise<unknown>>;
+  /** The cars the reads name. */
+  cars: Set<number>;
+};
+export const noneAsked = (): Asked => ({ answers: new Map(), wanted: new Map(), cars: new Set() });
+
+/** The seams Asked answers. `planning`: a plan run, which may ask. */
+function askedDeps(d: ReduceDeps, asked: Asked, planning: boolean): Pick<ReduceDeps, "resolutionBranches" | "carFixesOf" | "followUpEffects" | "postMergeReviewDue"> {
+  const get = async <T>(key: string, read: (given: EndedReads) => Promise<T>, standIn: T): Promise<T> => {
+    if (asked.answers.has(key)) return asked.answers.get(key) as T;
+    if (!planning) throw UNPLANNED;
+    asked.wanted.set(key, read);
+    return standIn;
+  };
+  return {
+    resolutionBranches: (db, item) => get("branches", (given) => d.resolutionBranches(db, item, given), []),
+    carFixesOf: (db, item, car) => {
+      if (planning && car !== null) asked.cars.add(car);
+      return get(`car-fixes:${car}`, (given) => d.carFixesOf(db, item, car, given), { landed: [], any: false });
+    },
+    followUpEffects: async (db, item, at, lows = [], samePlaces = [], unfiled = [], held) => {
+      const got = await get("follow-ups", async (given) => {
+        const notes = { lows: [] as string[], samePlaces: [] as string[], unfiled: [] as string[] };
+        return { effects: await d.followUpEffects(db, item, at, notes.lows, notes.samePlaces, notes.unfiled, { ...held, quiet: given.quiet, tasks: given.tasks }), ...notes };
+      }, { effects: [], lows: [], samePlaces: [], unfiled: [] });
+      lows.push(...got.lows);
+      samePlaces.push(...got.samePlaces);
+      unfiled.push(...got.unfiled);
+      return got.effects;
+    },
+    postMergeReviewDue: (db, row, sha, o) => get(`post-merge:${sha}:${JSON.stringify(o ?? {})}`, (given) => d.postMergeReviewDue(db, row, sha, o, given), null),
+  };
+}
+
+/** The seams of a round's plan run: sweepDeps, with the PREDICTED writes counted and answered as they succeed. */
+function planDeps(d: ReduceDeps, loaded: NonNullable<StepOptions["loaded"]>, probe: Probe, asked?: Asked): ReduceDeps {
+  const base = sweepDeps(d, loaded);
+  const wrote = <T>(v: T) => async (): Promise<T> => { probe.writes++; return v; };
+  let placeholder = 0;
+  const predicted: Pick<ReduceDeps, (typeof PREDICTED)[number]> = {
+    writeItemRow: wrote(true), moveTask: wrote(true), insertEventLine: wrote(0), insertEventLines: wrote(true), enqueue: wrote([]), emit: wrote(undefined), withdraw: wrote(true), pruneCarFixes: wrote(undefined),
+    insertTask: async (_db, spec, at) => {
+      probe.writes++;
+      // The table gives the task its id; the plan run names none that a later write or the result could carry. Its stand-in sorts
+      // after every real task, as the new row's id would, and the plan's tasks in the order they were inserted.
+      return {
+        ...spec, id: PLACEHOLDER_IDS + ++placeholder, state: "queued", outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: at, endedAt: null,
+      } as Task;
+    },
+    insertRun: async (_db, run) => { probe.writes++; return { ...run, id: 0, endedAt: null, end: null } as unknown as Awaited<ReturnType<ReduceDeps["insertRun"]>>; },
+  };
+  // The facts after its writes follow in memory (applyPlan); a step that would load them again goes to the joint write.
+  let loads = 0;
+  return { ...base, ...predicted, ...(asked ? askedDeps(d, asked, true) : {}), loadFacts: async () => { if (loads++ > 0) throw new WouldRead("a second facts load"); return loaded.facts; } };
+}
+
+/** A seam a round's write reached that its plan run did not predict: the round's write fails, and the item goes to the joint write. */
+const UNPLANNED = new Error("core: a round's write reached a seam its plan run did not predict");
+
+/**
+ * The seams of a step in a round's write (src/item/batch.ts): the PREDICTED writes and the reads its plan run made (its lock read
+ * and the facts), the others refused. The write holds only its items' row locks, so a step that reaches anything else must not
+ * run there: it throws UNPLANNED, which ends the round's write, and the item goes to the joint write.
+ */
+function roundDeps(d: ReduceDeps, locked: itemData.LockedRow, asked?: Asked): ReduceDeps {
+  const refuse = () => Promise.reject(UNPLANNED);
+  const allowed: readonly string[] = [...PURE, ...PREDICTED, "loadFacts"];
+  const out = Object.fromEntries(Object.keys(d).map((k) => [k, allowed.includes(k) ? d[k as keyof ReduceDeps] : refuse])) as ReduceDeps;
+  return { ...out, ...(asked ? askedDeps(d, asked, false) : {}), lockItemRowApplied: async () => locked };
+}
+
+/**
+ * Tests only: called for each step that wrote before next() with the facts its plan gave (applyPlan; null: they load in full)
+ * and, when it gave some, those a full load reads after its writes, which must be the same; `shadowPlan(null)` removes it.
+ */
+let planShadow: ((item: ItemKey, planned: Facts | null, loaded: Facts | null) => void) | null = null;
+export function shadowPlan(check: typeof planShadow): void {
+  planShadow = check;
+}
+
+/** How a step runs beside its event (stepNow). */
+export type StepOptions = {
+  /** The autorepin readings the registered poll gave (time-due). */
+  pins?: ReadonlyMap<string, string | null>;
+  /** Whether the step reduces the item again once the reads its facts missed land after the commit (default true). */
+  again?: boolean;
+  afterCommit?: "background";
+  /** The key that woke a re-check: the step may end on what it names alone. */
+  woken?: RecheckKey;
+  /** A facts load made before the step (prepareStep, the sweep's page): it serves as the step's own. */
+  given?: Preload;
+  /** False: no run on a read snapshot first; the step takes the write lock at once. */
+  readFirst?: boolean;
+  /** A round's plan run: the row and facts its load read, run in memory with seams that refuse any read or write but those `probe` counts. */
+  loaded?: { row: ItemRow; facts: Facts | null };
+  /**
+   * The locked step of a page of events (reduceBatch): the item's facts the page loaded (`given` is that load; null: it has none),
+   * which serve as the step's own while the lock finds the row, its live tasks and its open question as the load read them; and the
+   * reads the load left for after the step, which run after its commit as the step's own. `made`: the page made the item's row
+   * (createItemRows): the step tells it as one it made itself, while the row is as the page read it.
+   */
+  page?: { facts: Facts | null; later: readonly (readonly [string, LateRead])[]; made?: boolean };
+  /** With `loaded`: the round's plan run, which predicts the PREDICTED writes and counts them here instead of refusing them. */
+  probe?: Probe;
+  /**
+   * The round's write (src/item/batch.ts): the step runs in the caller's open write transaction, on `page`'s facts, with the row
+   * its lock read gave in place of its own lock read. The caller checked that the page's facts hold for it.
+   */
+  round?: itemData.LockedRow;
+  /** With `probe` or `round`: the reads the round makes for the step (Asked). */
+  asked?: Asked;
+  /**
+   * A joint write (src/item/joint.ts): the step runs in the caller's open write transaction with every seam, under its item's domain
+   * and on the row the caller locked. `kept`: for each push of someone else's, the start heads of the running reviews it holds,
+   * read before the transaction (reviewStartsUnder).
+   */
+  joint?: { locked: itemData.LockedRow; kept: ReadonlyMap<string, Set<string>> };
+  /** With `round` or `joint`: takes the reads the step leaves for after its commit, once it committed, in place of the step making them. */
+  late?: (key: string, read: LateRead) => void;
+};
 
 /**
  * One reducer step for one item: lock the row, load its facts, apply the event (none for a re-check), call next(), and
@@ -1131,16 +2522,28 @@ function dryDeps(d: ReduceDeps): ReduceDeps {
  *
  * A re-check (no event) or a READ_FIRST event first runs on a read snapshot, without the write lock: most of them (the sweep,
  * re-check keys, due waits, repeated CI readings) change nothing, and those end there. One that would write runs again in the write transaction, on facts read there.
+ *
+ * With `afterCommit` "background" (a command) the step returns once its transaction committed: what the commit queued (the
+ * late reads and the step they start, the re-checks its emits apply, a stopped task's gate build cancel) may run after it.
  */
-function step(...args: Parameters<typeof stepNow>): Promise<Reduced> {
+export function step(...args: Parameters<typeof stepNow>): Promise<Reduced> {
   return section(`reduce ${itemId(args[1])}`, () => stepNow(...args));
 }
 
-async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | null, lineKind: EventKind, d: ReduceDeps, pins?: ReadonlyMap<string, string | null>, again = true, preloaded?: Facts): Promise<Reduced> {
+/**
+ * `events`: the step's events, in order; none for a re-check. Several fold into one step (reduceBatch): their intents apply in
+ * order, each on the row the one before left, next() runs once, and each event keeps the history line it would have had alone,
+ * the state change on the last.
+ */
+async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemEvent[], lineKind: EventKind, d: ReduceDeps, o: StepOptions = {}): Promise<Reduced> {
+  const { pins, afterCommit, woken, given, loaded } = o;
+  const again = o.again ?? true;
+  // The step's event: of a fold, the last.
+  const last = events.at(-1) ?? null;
   // An event applied before changes nothing (a reading sent again, an inbox row left behind): found by one read outside a
   // transaction, it ends here, before the prefetches and the write lock; only then is the row read, for the answer. The locked
-  // run checks again for one applied in between.
-  const known = event && !db.inTransaction() ? eventKeyOf(event) : null;
+  // run checks again for one applied in between. A page's events were checked together (reduceBatch).
+  const known = last && events.length === 1 && !loaded && !o.page && !db.inTransaction() ? eventKeyOf(last) : null;
   if (known && (await d.eventApplied(db, item, known).catch(() => false))) {
     const seen = await db.read(() => d.lockItemRow(db, item)).catch(() => null);
     if (seen) {
@@ -1148,74 +2551,209 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
       return { item, before: seen.state, after: seen.state, next: nextOfRow(seen, "the event was applied before"), changed: false, line: null };
     }
   }
-  const later = new Map<string, () => Promise<unknown>>();
-  const factsDeps: Partial<FactsDeps> = {
-    ...(pins?.size ? { pins } : {}), readLater: (k: string, read: () => Promise<unknown>) => { if (!later.has(k)) later.set(k, read); },
-  };
+  // A re-check woken by its wait's own key reads the row and what that key names first, in one wave: while the wait holds
+  // (src/item/wait-check.ts waitHolds) the step ends there, before the prefetches and the facts. Any doubt, or a failed read,
+  // goes on to the full step.
+  if (woken && !last && !db.inTransaction()) {
+    const quick = await db.read(() => db.together(() => Promise.all([d.lockItemRow(db, item), d.readWaitState(db, item, woken, at)]))).catch(() => null);
+    const seen = quick?.[0];
+    if (seen && waitHolds(seen, woken, quick[1], at)) {
+      noteStep(lineKind, "dry", false);
+      return { item, before: seen.state, after: seen.state, next: nextOfRow(seen, `the wait on ${woken.kind} ${woken.ref} holds`), changed: false, line: null };
+    }
+  }
+  // With the facts statement, the item's facts are loaded once before the transaction (a caller's own transaction hands its
+  // load in, prepareStep): the prefetches read the item's rows from it, and the step's loads in the transaction take its
+  // routing view, environments and pool (FactsDeps.kept).
+  // The sweep's dry run (`loaded`) reads nothing: its page's load made these reads.
+  const pre = given ?? (loaded || db.inTransaction() ? null : await d.preloadFacts(db, item, at, pins?.size ? { pins } : {}));
+  // Without a load before the transaction the two prefetches read the item's rows once, together (PrefetchShare).
+  const share: PrefetchShare = {};
   // Git and GitHub are read before the transaction: the sensitive-content check of a rule-approved head (GitHub); a step inside a
-  // caller's transaction reads it unread. And a red head's failed logs and unseen workflow diffs (GitHub, git): the transaction
-  // holds only database work. Preloaded facts read them already; the prefetches then wait for a run under the write lock.
-  let prefetched = false;
-  const prefetch = async () => {
-    prefetched = true;
-    if (!db.inTransaction()) await d.prefetchSensitive(db, item, { ruleMayApprove: event?.kind === "auto-eligible", now: at });
-    factsDeps.headRead = await d.prefetchReads(db, item);
+  // caller's transaction reads it unread.
+  if (!loaded && !db.inTransaction()) await d.prefetchSensitive(db, item, { ruleMayApprove: events.some((e) => e.kind === "auto-eligible"), now: at, ...(pre ? { pre } : { share }) });
+  // And a red head's failed logs and unseen workflow diffs (GitHub, git): the transaction holds only database work.
+  const headRead = loaded ? (pre?.headRead ?? new Map<string, never>()) : await d.prefetchReads(db, item, pre ? { pre } : { share });
+  // And, for someone else's push, which start heads of the running reviews the new head holds (git): a review goes on when it
+  // holds its own, and a failed read counts as a rewrite. One read per pushed head.
+  const keptAt = new Map<string, Set<string>>(o.joint?.kept);
+  for (const e of events) {
+    if (e.kind === "head-moved" && !e.own && !keptAt.has(e.head)) keptAt.set(e.head, await d.reviewStartsUnder(db, item, e.head).catch(() => new Set<string>()));
+  }
+  // The reads the page's load left for after the step run after the step's commit, as its own loads' do.
+  const later = new Map<string, LateRead>(o.page?.later ?? []);
+  // The routing view, environments and pool are read once per step, before its transaction (a sweep's step may be handed those of
+  // its page's load, which the sweep hands over only while they are at most AHEAD_KEEP_MS old). None is under the item's lock: the
+  // step's write holds the item's domain, and these rows (Task Runners, calls, environments, workspaces) belong to none it
+  // holds. On Postgres a read of them inside it adds nothing to one just before it (src/db/write-mode.ts): under its domains'
+  // locks the write runs READ COMMITTED, where the read is one more snapshot, and as a serializable write a conflict on these
+  // rows would only run the step again on newer ones. next() reads them only for what a queued task waits on (a
+  // runner, a pod), which a later re-check reads again; the facts read the routing view up to AHEAD_KEEP_MS old outside any
+  // transaction too (src/runner/core-route.ts cachedAhead), and the one check that must see the latest workspaces, a claim's
+  // slot, reads them again under the slots' lock (workspaceSlotFree).
+  const factsDeps = {
+    ...(pins?.size ? { pins } : {}), headRead, ...(pre?.kept ? { kept: pre.kept } : {}),
+    readLater: (k: string, read: LateRead) => { if (!later.has(k)) later.set(k, read); },
   };
-  if (!preloaded) await prefetch();
   // After the commit, outside the transaction: what the facts missed is read, and once it lands the item is reduced again.
   const after = async () => {
     for (const read of later.values()) await read().catch(() => undefined);
-    if (later.size > 0 && again) await step(db, item, at, null, "checks-changed", d, undefined, false);
+    if (later.size > 0 && again) await step(db, item, at, [], "checks-changed", d, { again: false });
   };
   let appliedBefore = false;
   // The step's body, in its transaction: the write transaction, or a re-check's read snapshot with `dryDeps`.
-  const apply = async (d: ReduceDeps, pre?: Facts): Promise<Reduced> => {
-    const key = event ? eventKeyOf(event) : null;
-    let row = await d.lockItemRow(db, item);
+  const apply = async (d: ReduceDeps): Promise<Reduced> => {
+    const keyOfEvent = new Map(events.map((e) => [e, eventKeyOf(e)] as const));
+    const keys = [...new Set([...keyOfEvent.values()].filter((k): k is string => k !== null))];
+    // In a pipelined write the row lock, the facts and a run's task with its runs are read in one message, the lock first
+    // (WriteOptions.pipeline): the facts and the runs are read under the lock, as they would be one after another. A read the
+    // step does not use (the event was applied before) is dropped, with what its facts load asked to read later; its result is
+    // dropped, not its failure: a failed statement aborts the server's transaction, so the write fails as it would on any
+    // other statement's error (src/db/handle.ts #transaction). Only where the
+    // load before the transaction found the item's row (Preload.g): a step that creates the row reads its facts after.
+    const runEvent = last?.kind === "run-ended" || last?.kind === "run-lost" || last?.kind === "task-stranded" ? last : null;
+    // A page's step reads no facts with its lock: the lock reads what decides whether the page's facts still hold.
+    const pageFacts = loaded ? null : o.page?.facts ?? null;
+    const ahead = db.defers() && !pageFacts && !!pre?.g?.present.some((k) => itemId(k) === itemId(item));
+    const lockRead = d.lockItemRowApplied(db, item, keys, pageFacts ? { live: true } : {});
+    const laterAhead = new Map<string, LateRead>();
+    const factsAhead = ahead ? d.loadFacts(db, item, at, { ...factsDeps, readLater: (k: string, read: LateRead) => { if (!laterAhead.has(k)) laterAhead.set(k, read); } }) : null;
+    const runsAhead = ahead && runEvent ? d.loadTaskRuns(db, runEvent.taskId) : null;
+    const settled = async (): Promise<void> => { await Promise.allSettled([factsAhead, runsAhead]); };
+    void factsAhead?.catch(() => undefined);
+    void runsAhead?.catch(() => undefined);
+    const locked = await lockRead.catch(async (e: unknown) => { await settled(); throw e; });
+    let row = locked.row;
+    let applied = locked.applied;
     let created = false;
     if (!row) {
-      if (!event) return { item, before: null, after: "idle", next: { type: "done", state: "idle", why: "the item has no row" }, changed: false, line: null };
-      const kind = event.kind === "opened" ? event.itemKind : await d.itemKindOf(db, item);
+      await settled();
+      if (!last) return { item, before: null, after: "idle", next: { type: "done", state: "idle", why: "the item has no row" }, changed: false, line: null };
+      const opened = events.find((e) => e.kind === "opened");
+      const kind = opened?.kind === "opened" ? opened.itemKind : await d.itemKindOf(db, item);
       if (!kind) return { item, before: null, after: "idle", next: { type: "done", state: "idle", why: "the mirror does not have the item" }, changed: false, line: null };
       await d.ensureItemRow(db, item, kind, at);
-      row = await d.lockItemRow(db, item);
+      const made = await d.lockItemRowApplied(db, item, keys);
+      row = made.row;
+      applied = made.applied;
       if (!row) throw new Error(`core: no item_state row for ${itemId(item)} after creating it`);
       created = true;
     }
     const original = row;
     const unchanged = (why: string): Reduced => ({ item, before: original.state, after: original.state, next: nextOfRow(original, why), changed: false, line: null });
-    if (key && (await d.eventApplied(db, item, key))) { appliedBefore = true; return unchanged("the event was applied before"); }
-    // Preloaded facts hold only while the row is the one they were read with.
-    const facts0 = pre && pre.row.version === original.version ? pre : await d.loadFacts(db, item, at, factsDeps);
+    // The events not applied before, each key once (a page may carry one event twice).
+    const seenKeys = new Set<string>();
+    const evs = events.filter((e) => {
+      const k = keyOfEvent.get(e) ?? null;
+      if (k === null) return true;
+      if (applied.has(k) || seenKeys.has(k)) return false;
+      seenKeys.add(k);
+      return true;
+    });
+    if (events.length && !evs.length) { appliedBefore = true; await settled(); return unchanged("the event was applied before"); }
+    // The step's event: of a fold, the last one not applied before.
+    const event = evs.at(-1) ?? null;
+    // The page's facts hold while the row, its live tasks and its open question are as the page read them; else they load again.
+    const g = pre?.g;
+    // Nor while the sensitive-content check of a rule-approved head is due: prefetchSensitive read it after the page's load, so
+    // the page's facts hold it as unread. A round read the check for its items itself (src/item/batch.ts).
+    const pageHolds = pageFacts !== null && !created && g !== null && g !== undefined && pageFacts.row.version === original.version && (!!o.round || !!o.joint || !sensitiveDue(pageFacts, at))
+      && locked.live === itemData.liveSignature(g.live.get(itemId(item)) ?? []) && locked.question === (g.openQuestions.get(itemId(item))?.id ?? null);
+    const facts0 = pageHolds ? pageFacts : factsAhead && !created ? await factsAhead : await d.loadFacts(db, item, at, factsDeps);
+    if (factsAhead && !created) for (const [k, read] of laterAhead) factsDeps.readLater(k, read);
     if (!facts0) return unchanged("the item is not in the mirror or its repo is not tracked");
+    // A row this step made, or the page made for it just before (StepOptions.page): the history and the assignment start from none.
+    const fresh = created || (o.page?.made === true && (pageHolds || !!loaded));
 
     // 1. The event's intent.
     let task: Task | null = null;
     let end: RunEnd | null = null;
-    if (event?.kind === "run-ended" || event?.kind === "run-lost") task = await d.loadTask(db, event.taskId);
-    if (event?.kind === "run-ended") end = (await d.loadRun(db, event.runId))?.end ?? null;
-    const stops = task && (event?.kind === "run-ended" || event?.kind === "run-lost") ? await d.taskStops(db, task.id, event.runId) : null;
-    const dropped = event?.kind === "head-moved" && !event.own && original.kind === "pr" ? await d.droppedPushes(db, original, event.head) : null;
+    let newest: { id: number; open: boolean } | null = null;
+    let stops: taskData.TaskStops | null = null;
+    if (event?.kind === "run-ended" || event?.kind === "run-lost" || event?.kind === "task-stranded") {
+      const read = runsAhead && !created ? await runsAhead : await d.loadTaskRuns(db, event.taskId);
+      task = read.task;
+      const last = read.runs.at(-1);
+      newest = last ? { id: last.id, open: last.endedAt === null } : null;
+      if (event.kind === "run-ended") end = read.runs.find((r) => r.id === event.runId)?.end ?? null;
+      if (task && event.kind !== "task-stranded") stops = taskData.stopsOfRuns(read.runs, event.runId);
+    }
     let startAccepted: boolean | undefined;
     if (task?.headAtStart && end?.end === "outcome" && end.outcome === "pushed" && original.kind === "pr") {
       startAccepted = task.headAtStart === original.acceptedHead || (await d.headAccepted(db, original, task.headAtStart));
     }
     const q0 = facts0.question;
-    const causeTask = event?.kind === "answer" && q0?.id === event.questionId && q0.cause.kind === "failed-twice" ? await d.loadTask(db, q0.cause.taskId) : null;
+    // A yes to a refused push carries the PR with the task the refusal ended (carryOnYes).
+    const refusedTask = q0?.state === "open" && q0.cause.kind === "cannot" && (q0.cause.rule === "fork-workflows" || q0.cause.rule === "cannot-push") ? q0.cause.taskId ?? null : null;
+    const causeTask = event?.kind === "answer" && q0?.id === event.questionId && q0.cause.kind === "failed-twice" ? await d.loadTask(db, q0.cause.taskId)
+      : (event?.kind === "answer" && q0?.id === event.questionId) || event?.kind === "command" ? (refusedTask !== null ? await d.loadTask(db, refusedTask) : null) : null;
     const tracked = event?.kind === "command" || event?.kind === "answer" ? await d.trackedRepos(db) : undefined;
-    let it = event ? applyIntent(original, event, { facts: facts0, task, end, startAccepted, stops, causeTask, dropped, fns: d, ...(tracked ? { tracked } : {}) }) : blank(original);
+    // Each event's intent on the row the one before it left, all on the facts before the step; the lines of all but the last.
+    // An outside part whose author is not confirmed counts for no event, nor once one lists it (below).
+    let it = blank({ ...original, parts: countedParts(original.parts, at) });
+    const earlier: { event: ItemEvent; line: string | null; refused: string | null }[] = [];
+    // Each push of a fold sees the live tasks as the facts hold them, so a review goes on only if every push of the fold keeps it:
+    // one that a later push does not hold is cancelled, and an earlier push's line must not say it goes on (one by one, the push
+    // that did not hold it would have cancelled it before the next).
+    const pushed = evs.flatMap((e) => (e.kind === "head-moved" && !e.own ? [e.head] : []));
+    const keptBy = (head: string): Set<string> | undefined => {
+      const own = keptAt.get(head);
+      return own && pushed.length > 1 ? new Set([...own].filter((start) => pushed.every((h) => keptAt.get(h)?.has(start)))) : own;
+    };
+    // The approval the item had before the step, as it stands after it: null once an event withdrew it or gave another in its place.
+    let approval = original.approved;
+    // What a person's command or answer asks for: a step of its own (batch.ts FOLDS), so the last one's is the step's.
+    let said: PersonAsk | null = null;
+    for (const [i, e] of evs.entries()) {
+      const before = it.row;
+      // For someone else's push: the heads of our own pushes it dropped, read on the row as the events before it left it.
+      const dropped = e.kind === "head-moved" && !e.own && original.kind === "pr" ? await d.droppedPushes(db, it.row, e.head) : null;
+      const kept = e.kind === "head-moved" && !e.own ? keptBy(e.head) : undefined;
+      const one = applyIntent(it.row, e, { facts: facts0, task, end, newest, startAccepted, stops, causeTask, dropped, ...(kept?.size ? { kept } : {}), fns: d, ...(tracked ? { tracked } : {}) });
+      if (i < evs.length - 1) earlier.push({ event: e, line: one.line, refused: one.refused });
+      if (!(one.said?.approvalStands ?? sameApproval(before.approved, one.row.approved))) approval = null;
+      approval = approval && one.row.approved;
+      if ((e.kind === "command" || e.kind === "answer") && !one.refused) said = askedOf(before, one, e.head ?? null);
+      it = i === 0 ? one : foldIntents(it, one);
+    }
     let wrote = false;
+    // The writes before next(), which its facts follow in memory (applyPlan). `planLost`: a write whose result the plan cannot
+    // tell (a withdrawal that matched no open question): the facts load in full.
+    const plan: FactsPlan = { ...planOn(original), known: [task] };
+    let planLost = false;
     if (event?.kind === "answer" && !it.refused) {
       const answered = await d.answer(db, event.questionId, event.by, event.text, event.commands ?? []);
-      if (answered) wrote = true;
-      else it = { ...blank(original), refused: `${event.by.login} answered a question that was answered already: ${event.text}` };
+      if (answered) { wrote = true; plan.questions.push(answered); }
+      else it = { ...blank(original), refused: `${answerer(event.by)} answered a question that was answered already: ${event.text}` };
     }
     const notes: string[] = [];
-    let row1 = it.row;
+    // Low-severity findings and follow-ups of the merge or the post-merge review: noted in the history line, never filed.
+    const lows: string[] = [];
+    // Those not filed because another follow-up of the item points to the same place: noted too, as they may be other defects.
+    const samePlaces: string[] = [];
+    // Listed parts and follow-ups the merge did not file (refused, or an open issue has the title): noted too, so none drops silently.
+    const unfiled: string[] = [];
+    const counted = countedParts(it.row.parts, at);
+    let row1 = counted === it.row.parts ? it.row : { ...it.row, parts: counted };
     // A merge call the mechanics no longer carry: back in the queue (next() reads inFlight null).
+    let callEnded = evs.some((e) => e.kind === "merge-event" && e.event.kind === "refused" && e.event.head === original.mergeStarted?.head);
     if (facts0.kind === "pr" && original.mergeStarted && row1.mergeStarted === original.mergeStarted && !facts0.merge.inFlight && it.merged === null) {
       row1 = { ...row1, mergeStarted: null };
+      callEnded = true;
       notes.push("the merge call was lost; back in the merge queue");
+    }
+    // The queue mark of a merge call that ended without landing the PR: the call's `working` cleared it, and next() reads it back
+    // (queuedHead), so what takes no PR out of its car takes none out through the call either. Only while the item still worked at the
+    // call's head: a hold, a question or a push during the call took the PR out.
+    const wasQueued = callEnded && facts0.kind === "pr" && original.state === "working" && original.mergeStarted?.head === facts0.github.head
+      && !row1.mergeStarted && !row1.parked && it.merged === null ? { head: original.mergeStarted.head, at: original.mergeStarted.at } : null;
+
+    // A fix-up for outside findings alone that nobody claimed does not wait for a switch that pauses fix-ups: it is cancelled, and its
+    // findings are left while the switch is off (src/task/outside.ts outsideLeft).
+    const waiting = facts0.live.pushing;
+    if (waiting && !waiting.claimed && waiting.task.trigger.outsideOnly && facts0.paused.fix?.by === "switch" && !it.moves.some((m) => m.id === waiting.task.id)) {
+      it.moves.push({ id: waiting.task.id, from: ["queued"], patch: { state: "cancelled", at } });
+      notes.push("the fix-up for other reviewers' findings is cancelled: automatic fixes are off");
     }
 
     // 2. Its writes, before next() reads the facts again.
@@ -1224,9 +2762,32 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     const cancelled: number[] = [];
     // Tasks this step ended done: their gate build tasks are cancelled with the cancelled tasks' work (stopTasks).
     const endedDone: number[] = [];
-    for (const id of cancelIds) if (await d.moveTask(db, id, LIVE, { state: "cancelled", at })) { wrote = true; cancelled.push(id); }
-    for (const m of it.moves) if (await d.moveTask(db, m.id, m.from, m.patch)) { wrote = true; if (m.patch.state === "cancelled") cancelled.push(m.id); else if (m.patch.state === "done") endedDone.push(m.id); }
-    row1 = withDropped(row1, intentDrops(original, row1, it, event, liveList(facts0), task, cancelled, at));
+    for (const id of cancelIds) {
+      const patch = { state: "cancelled" as const, at };
+      if (await d.moveTask(db, id, LIVE, patch)) { wrote = true; cancelled.push(id); plan.moved.push({ id, patch }); }
+    }
+    for (const m of it.moves) {
+      if (!(await d.moveTask(db, m.id, m.from, m.patch))) continue;
+      wrote = true;
+      plan.moved.push({ id: m.id, patch: m.patch });
+      if (m.patch.state === "cancelled") cancelled.push(m.id); else if (m.patch.state === "done") endedDone.push(m.id);
+    }
+    // A place the train tells again (the same car, or only its minutes of CI left) keeps no line; only another wait does.
+    const placeOnly = (e: ItemEvent) => e.kind === "merge-event" && e.event.kind === "car-place";
+    // Of a fold, work is dropped for the last event that ends or moves the item's work (a push, a merge, a close, a reopening), else
+    // the last that tells more than the PR's place.
+    const dropCause = [...evs].reverse().find((e) => e.kind === "head-moved" || e.kind === "merged" || e.kind === "closed" || e.kind === "reopened")
+      ?? [...evs].reverse().find((e) => !placeOnly(e)) ?? event;
+    row1 = recordDrops(original, { ...it, row: row1 }, dropCause, facts0, { task, cancelled, at });
+    // The reviews someone else's push kept are steered to its head once the step committed, by `steer` jobs (queueSteers): git,
+    // the workspace and the calls' leases are reached outside the transaction and outside this step, which the mirror's writes wait
+    // for (src/mirror.ts backgroundWritesApplied). A failure leaves them unsteered, and their delta review follows as before.
+    const steer = it.steer;
+    if (steer && db.inTransaction("write")) {
+      db.afterCommit(async () => {
+        await d.steerReviews(db, [{ item, taskIds: steer.taskIds, head: steer.head }]).catch((e: unknown) => console.error(`reviews of ${itemId(item)} not steered to ${short(steer.head)}: ${e instanceof Error ? e.message : String(e)}`));
+      });
+    }
     if (event?.kind === "withdraw") {
       // A Task Runner claimed a queued task between the facts and the move: that task runs on, and a withdraw that ended nothing is refused.
       const claimed = it.moves.filter((m) => !cancelled.includes(m.id)).map((m) => m.id);
@@ -1234,23 +2795,28 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
         it = { ...it, line: null, refused: `${event.by.login} could not withdraw the message: task ${claimed.join(", ")} already runs on a Task Runner` };
       } else if (claimed.length) notes.push(`task ${claimed.join(", ")} was taken by a Task Runner first and runs on`);
     }
-    for (const spec of it.tasks) { await d.insertTask(db, spec, at); wrote = true; }
+    for (const spec of it.tasks) { plan.inserted.push(await d.insertTask(db, withAnswers(spec, it.row), at)); wrote = true; }
     if (it.release) {
       const r = it.release, key = { ...item, head: r.head };
-      await d.releaseEjection(db, r.by, key, r.batch, r.why);
+      await d.releaseEjection(db, r.by, key, r.batch, r.why, at);
       wrote = true;
       notes.push(`merge car ${r.batch} set aside (${r.why}); back in the merge queue`);
     }
     let asked: Question | null = null;
     let withdrawn = false;
+    const withdrawn0 = async (q: Question, why: string): Promise<void> => {
+      if (await d.withdraw(db, q, why, at)) plan.questions.push({ ...q, state: "withdrawn", withdrawn: { at, why } });
+      else planLost = true;
+    };
     if (it.withdraws && facts0.question && facts0.question.state === "open") {
-      await d.withdraw(db, facts0.question, it.withdraws, at);
+      await withdrawn0(facts0.question, it.withdraws);
       notes.push(`question withdrawn: ${it.withdraws}`);
       withdrawn = wrote = true;
     }
     if (it.asks.length) {
-      if (facts0.question && facts0.question.state === "open" && !withdrawn) await d.withdraw(db, facts0.question, "a newer question replaces it", at);
+      if (facts0.question && facts0.question.state === "open" && !withdrawn) await withdrawn0(facts0.question, "a newer question replaces it");
       asked = await d.ask(db, item, it.asks[0]!, at);
+      plan.questions.push(asked);
       wrote = true;
     }
     let version = original.version;
@@ -1261,9 +2827,15 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
       version++;
       wrote = true;
     }
-    const facts1 = wrote ? await d.loadFacts(db, item, at, factsDeps) : facts0;
+    // The writes apply to the facts in memory (applyPlan), unless they changed what the shared reads depend on; a set-aside
+    // ejection changes the merge reads, so then the facts load in full.
+    plan.row = { ...stored, version };
+    const planned = wrote && !it.release && !planLost ? await applyPlan(db, facts0, plan, factsDeps.readLater) : null;
+    if (wrote && planShadow && !o.probe) planShadow(item, planned, planned ? await d.loadFacts(db, item, at, { ...factsDeps, readLater: () => undefined }) : null);
+    const facts1 = !wrote ? facts0 : planned ?? (await d.loadFacts(db, item, at, factsDeps));
     // next() reads the event's row: the stored row's state and wait may be provisional.
-    let facts: Facts = withMergeEvent(facts1 ? ({ ...facts1, row: { ...facts1.row, state: row1.state, wait: row1.wait } } as Facts) : { ...facts0, row: row1 }, event);
+    let facts: Facts = withMergeEvent(facts1 ? ({ ...facts1, row: { ...facts1.row, state: row1.state, wait: row1.wait } } as Facts) : { ...facts0, row: row1 }, evs);
+    if (wasQueued && !facts.row.mergeQueued) facts = { ...facts, row: { ...facts.row, mergeQueued: wasQueued } } as Facts;
     // Work asked for after an update whose merge the head will not hold: next() leaves it out, and the step drops it below. On an
     // approved item it is recorded first, so this next() already holds the merge for it.
     const gone = afterUpdateDropped(facts);
@@ -1275,19 +2847,41 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     }
 
     // 3. next().
+    // The approved version a car keeps after someone else's push: next() reads whether the newer head waits for that car.
+    const rides = ridingOf(original, facts, evs.some((e) => e.kind === "head-moved" && !e.own), approval, said);
+    if (JSON.stringify(rides) !== JSON.stringify(row1.mergeRiding ?? null)) {
+      row1 = { ...row1, mergeRiding: rides };
+      facts = { ...facts, row: { ...facts.row, mergeRiding: rides } } as Facts;
+    }
     let n = d.next(facts);
     if (it.merged !== null) n = { type: "done", state: "merged", why: "the merge call returned merged" };
-    if (task && !task.trigger.carFix && end?.end === "outcome" && taskData.endsWithoutProgress(task, end.outcome, end.result ?? null) && !taskData.notOursEnd(task, end.outcome, end.result ?? null) && n.type === "start-task" && n.task.taskId === undefined && n.task.kind === task.kind) {
+    if (task && !task.trigger.carFix && !task.trigger.outsideOnly && !(n.type === "start-task" && n.task.trigger.outsideOnly) && end?.end === "outcome" && taskData.endsWithoutProgress(task, end.outcome, end.result ?? null) && !taskData.notOursEnd(task, end.outcome, end.result ?? null) && n.type === "start-task" && n.task.taskId === undefined && n.task.kind === task.kind) {
       // The task ended without progress (nothing to do, a reply from a pushing kind, a delta review with no verdict), yet its trigger still holds: that counts as a failed try (design 3.4).
-      // A CI fix that found the failure not the PR's is none: next() updates the branch or reruns the failed jobs after it.
+      // A CI fix that found the failure not the PR's is none: next() updates the branch or reruns the failed jobs after it. A fix-up
+      // for outside findings alone asks nobody, and one that starts after a part's fix-up is not that part's trigger.
       const r = d.retryRule(triesOf(facts0, task), { end: "trigger-holds" }, at);
       if (r.type === "failed-twice") n = { type: "ask", ask: failedTwiceAsk(task, task.id, r.why), why: "no progress twice while its trigger holds" };
     }
     // A task's second failed try asks failed-twice, in the try's own words. A conflict resolved for a merge batch is the exception:
     // next() routes it to the PR's author or the maintainers (check 13), unless AutoCraft's own fault failed it.
     const routed = task?.kind === "conflict" && task.trigger.batchResolve === true && !it.failedTwice?.own;
+    // While a person's pushing task is live the item works or waits beside its open question (next.ts besideQuestion): the
+    // question is asked and next()'s result stands, so the item is not stored as asking until a later step corrects it.
+    const runsBeside = !!facts.live.pushing && askedByPerson(facts.live.pushing.task) && (n.type === "start-task" || n.type === "wait" || (n.type === "done" && n.state === "working"));
+    let askedBeside = false;
     if (it.failedTwice && !routed && it.merged === null && !(n.type === "done" && ["merged", "closed", "parked"].includes(n.state))) {
-      n = { type: "ask", ask: it.failedTwice.ask, why: "two tries failed at this head" };
+      if (runsBeside) {
+        const open = facts.question && facts.question.state === "open" ? facts.question : null;
+        if (open && sameQuestion(open, it.failedTwice.ask)) {
+          notes.push(`question ${open.id} stays open: asked again unchanged`);
+        } else {
+          if (open) await d.withdraw(db, open, "a newer question replaces it", at);
+          asked = await d.ask(db, item, it.failedTwice.ask, at);
+        }
+        askedBeside = true;
+      } else {
+        n = { type: "ask", ask: it.failedTwice.ask, why: "two tries failed at this head" };
+      }
     }
 
     // 4. The result's writes.
@@ -1302,10 +2896,8 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     // The goal work's update reached the head: the tie ends.
     const tie = row2.updateFirst;
     if (tie && tie.why === undefined && facts.kind === "pr" && facts.afterUpdate?.[tie.key]?.state === "holds") row2 = { ...row2, updateFirst: null };
-    if (task && task.kind === "review" && task.scope === "post-merge" && end?.end === "outcome" && end.outcome === "replied" && original.state === "merged") {
-      const filed = await postMergeEffects(db, item, task.id, end.result);
-      effects.push(...filed);
-      await d.tripForPostMerge(db, item, task.id, end.result, at, new Set(filed.flatMap((e) => (e.key === null ? [] : [e.key]))));
+    if (task && task.kind === "review" && task.scope === "post-merge" && end?.end === "outcome" && end.outcome === "replied" && (original.state === "merged" || original.mergeLanded)) {
+      effects.push(...await postMergeEffects(db, item, task.id, end.result, lows, samePlaces));
     }
     let queued = row2.mergeQueued;
     let started = false;
@@ -1316,7 +2908,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
         let id = spec.taskId ?? same?.id;
         let tries = same?.tries ?? 0;
         if (id === undefined) {
-          const inserted = await d.insertTask(db, spec, at);
+          const inserted = await d.insertTask(db, withAnswers(spec, row2), at);
           id = inserted.id;
           tries = inserted.tries;
           if (spec.requestedBy) {
@@ -1336,6 +2928,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
         break;
       }
       case "merge": {
+        effects.push(...n.effects ?? []);
         if (!queued || queued.head !== n.head) {
           queued = { head: n.head, at };
           effects.push({ item, as: null, key: `request-merge:${itemId(item)}:${n.head}:${at}`, kind: "request-merge", head: n.head });
@@ -1343,7 +2936,16 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
         break;
       }
       case "ask": {
-        if (facts.question && facts.question.state === "open") await d.withdraw(db, facts.question, n.why, at);
+        const open = facts.question && facts.question.state === "open" ? facts.question : null;
+        // next() asks the open question again either unchanged (the open one stays, so a disagreement between it and causeHolds
+        // cannot withdraw and re-ask it on every pass) or, after a person's push while its cause holds (pushedAgain), with a
+        // new first sentence, which is a different question: the open one is withdrawn and asked again.
+        if (open && sameQuestion(open, n.ask)) {
+          notes.push(`question ${open.id} stays open: asked again unchanged`);
+          queued = null;
+          break;
+        }
+        if (open) await d.withdraw(db, open, n.why, at);
         asked = await d.ask(db, item, n.ask, at);
         queued = null;
         break;
@@ -1357,25 +2959,46 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
         break;
     }
     const { state, wait } = stateOf(n, { ...row2, wait: original.wait });
+    // Held out of the queue only by a merge pause or an unread check of its head (mergePauseOf) at the head it was queued at: the PR stays in its car, whose
+    // landing the guard refuses until next() queues it again (ItemRow.mergePaused). So it does while tasks only judge other reviewers'
+    // findings on it (judgesOnly), until one has a change to push; the train bounds how long that holds a car up, and in no car the place
+    // ends after JUDGING_HOLD_MS. Every other result clears the mark.
+    const was = original.mergeQueued ?? original.mergePaused ?? wasQueued;
+    const placed = !queued && was && facts.kind === "pr" && was.head === facts.github.head ? { head: was.head, at: was.at } : null;
+    const judging = placed && it.merged === null && !evs.some((e) => e.kind === "outside-fix") && judgesOnly(facts, n, d.next) && facts.kind === "pr" ? original.mergePaused?.judging ?? facts.review.outside?.judgedSince ?? at : null;
+    const inCar = facts.kind === "pr" && facts.merge.batch?.head === placed?.head;
+    const paused = judging !== null ? (inCar || Date.parse(at) < Date.parse(judging) + JUDGING_HOLD_MS ? { ...placed!, judging } : null) : mergePauseOf(n) ? placed : null;
+    // Out of the merge queue: the repo's pass is woken to take the PR out of any car that holds it. Compared with the stored row:
+    // the provisional row of a hold has the queue cleared already. A landing, and a step on the train's own event, need none, and
+    // neither does what only holds it out of the queue (`paused`) or a version that rides on, which keep the PR in its car.
+    const ride = row2.mergeRiding ?? null;
+    const riding = ride && !TERMINAL_STATES.includes(state) && state !== "parked" && ridesOn(ride, facts, n, { said, ciFailed: facts.kind === "pr" && newOwnFailure(facts) }) ? ride : null;
+    const left = was ?? original.mergeRiding ?? null;
+    if (left && !queued && !paused && !riding && it.merged === null && !(evs.length > 0 && evs.every((e) => e.kind === "merge-event"))) {
+      effects.push({ item, as: null, key: `leave-merge:${itemId(item)}:${left.head}:${at}`, kind: "leave-merge", head: left.head });
+    }
     // A proposal stays open beside the workflow while its cause holds.
     const offered = !!proposalOf(facts.question) && causeHolds(facts.question!, facts);
-    if (facts.question && facts.question.state === "open" && n.type !== "ask" && state !== "asking" && !offered) {
+    // A person's pushing work runs beside an open question whose cause holds: the question stays while it runs (next.ts keptBeside).
+    const beside = keptBeside(facts, n);
+    if (facts.question && facts.question.state === "open" && n.type !== "ask" && state !== "asking" && !offered && !beside && !askedBeside) {
       // New code released its own faults after the question was asked (Facts.released): the tries it named no longer count.
+      // A person's push since it was asked moved the head it was asked at (ReviewFacts.personPush): a new head arrived.
       const q = facts.question;
+      const pushed = facts.kind === "pr" && facts.review.personPush !== undefined && facts.review.personPush.at > q.askedAt;
       const why = q.kind === "failed-twice" && facts.released !== undefined && facts.released > q.askedAt ? `new AutoCraft code tries again what failed for its own fault (${n.why})`
-        : proposalOf(q) ? goneWhy(q, facts) : n.why;
+        : proposalOf(q) || pushed ? goneWhy(q, facts) : n.why;
       await d.withdraw(db, facts.question, why, at);
       notes.push(`question withdrawn: ${why}`);
     }
     const entering = (s: State) => state === s && original.state !== s;
     if (entering("merged") || entering("closed")) {
       for (const t of liveList(facts)) {
-        if (t.kind === "review" && t.scope === "post-merge") continue;
+        // A chat a runner works on goes on: whoever asked gets the answer.
+        if ((t.kind === "review" && t.scope === "post-merge") || (isChat(t) && t.state === "running")) continue;
         if (await d.moveTask(db, t.id, LIVE, { state: "cancelled", at })) cancelled.push(t.id);
       }
       row2 = { ...row2, requests: [] };
-      // A follow-up issue closing as fixed, or a revert merging, may end a pause of the repo's merges.
-      await d.liftMergeBreakers(db, [item.repo]);
     }
     // The branches that held the PR's conflict resolutions and car fixes are AutoCraft's own: they go once the PR ended, and so do
     // its car fixes. Those the car that landed it was built with go to the post-merge review.
@@ -1384,73 +3007,157 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
       for (const b of await d.resolutionBranches(db, item)) {
         effects.push({ item, as: null, key: `delete-resolution:${itemId(item)}:${b.remote}:${b.branch}`, kind: "delete-branch", branch: b.branch, remote: b.remote });
       }
-      const call = original.mergeStarted?.call;
+      // Of a fold, the landing's own event may have come with its `merge-started`.
+      const start = evs.findLast((e) => e.kind === "merge-event" && e.event.kind === "merge-started");
+      const call = start?.kind === "merge-event" && start.event.kind === "merge-started" ? start.event.call : original.mergeStarted?.call;
       const landedBy = entering("merged") && call?.by === "batch" ? call.batch : null;
-      carFixes = await d.carFixesEnded(db, item, landedBy ?? null);
+      const fixes = await d.carFixesOf(db, item, landedBy ?? null);
+      carFixes = fixes.landed;
+      if (fixes.any) await d.pruneCarFixes(db, item);
     }
     if (entering("merged")) {
-      effects.push(...(await d.followUpEffects(db, item, at)));
-      const sha = it.merged ?? (event?.kind === "merged" ? event.sha : null) ?? (facts.kind === "pr" ? facts.github.head : null);
-      if (sha && (await d.postMergeReviewDue(db, original, sha, { carFixed: carFixes.length > 0 }))) {
-        await d.insertTask(db, { item, kind: "review", scope: "post-merge", pushes: false, instruction: null, trigger: carFixes.length ? { carFixes } : {}, requestedBy: null, headAtStart: sha }, at);
+      effects.push(...(await d.followUpEffects(db, item, at, lows, samePlaces, unfiled, { row: stored })));
+      const mergedEvent = [...evs].reverse().find((e) => e.kind === "merged");
+      const sha = it.merged ?? (mergedEvent?.kind === "merged" ? mergedEvent.sha : null) ?? (facts.kind === "pr" ? facts.github.head : null);
+      // The head a pre-merge review covered, when it is the head that merged: the post-merge review then reads only what the merge
+      // landed beyond it (a conflict resolution made on AutoCraft's side, a car fix), and none runs when it landed nothing more.
+      const reviewed = facts.kind === "pr" && facts.review.preMerge?.covered ? facts.github.head : null;
+      const combined = facts.kind === "pr" && !!facts.landing.resolution?.commit;
+      const due = sha ? await d.postMergeReviewDue(db, original, sha, { carFixed: carFixes.length > 0, reviewed, combined }) : null;
+      if (sha && due) {
+        const trigger = { ...(carFixes.length ? { carFixes } : {}), ...(due.reviewed ? { reviewed: due.reviewed } : {}) };
+        await d.insertTask(db, { item, kind: "review", scope: "post-merge", pushes: false, instruction: null, trigger, requestedBy: null, headAtStart: sha }, at);
         started = true;
       }
     }
-    if (cancelled.length || endedDone.length) await d.stopTasks(db, [...cancelled, ...endedDone], at);
-    if (entering("parked") || entering("merged") || entering("closed")) await d.endItemSessions(db, item, at, `${itemId(item)} is ${state}`);
+    // Closed with an approved version landed (ItemRow.mergeLanded): the merge of that version has its follow-ups and its post-merge review
+    // now, as nothing more of the PR merges. The landing's own event may come after the close.
+    const landed = state === "closed" && facts.kind === "pr" && (entering("closed") || !original.mergeLanded) ? row2.mergeLanded : null;
+    if (landed) {
+      effects.push(...(await d.followUpEffects(db, item, at, lows, samePlaces, unfiled, { row: stored, landed })));
+      if (await d.postMergeReviewDue(db, original, landed.sha, { landed })) {
+        await d.insertTask(db, { item, kind: "review", scope: "post-merge", pushes: false, instruction: null, trigger: { landed: landed.head, landedBase: landed.base }, requestedBy: null, headAtStart: landed.sha }, at);
+        started = true;
+      }
+    }
+    // The tasks this step cancelled, and the one whose run ended when it ended it done, are as read but for their state.
+    const known = new Map(liveList(facts0).filter((t) => cancelled.includes(t.id)).map((t) => [t.id, { ...t, state: "cancelled" as const }] as [number, Task]));
+    if (task && endedDone.includes(task.id) && !cancelled.includes(task.id)) known.set(task.id, { ...task, state: "done" });
+    if (cancelled.length || endedDone.length) await d.stopTasks(db, [...cancelled, ...endedDone], at, known);
+    // In a round, a merged item's idle session is the session sweep's to end (src/task/session.ts sweepSessions).
+    if (entering("parked") || (entering("merged") && !o.round && !o.probe) || entering("closed")) await d.endItemSessions(db, item, at, `${itemId(item)} is ${state}`);
     // The pipeline's account follows whether AutoCraft works the item or it waits on a person.
-    const assign = assignmentEffect(item, created ? null : { state: original.state, wait: original.wait, goal: original.goal }, { state, wait, goal: row2.goal }, at);
+    const assign = assignmentEffect(item, fresh ? null : { state: original.state, wait: original.wait, goal: original.goal }, { state, wait, goal: row2.goal }, at);
     if (assign) effects.push(assign);
-    // I4: no merge is requested while a question is open.
-    const send = state === "asking" ? effects.filter((e) => e.kind !== "request-merge") : effects;
+    // An approved PR's outside findings are read once at each new head, beside whatever next() decided (outsideReadEffect).
+    const outsideRead = outsideReadEffect(facts);
+    if (outsideRead) effects.push(outsideRead);
+    // I4: no merge is requested while a question is open, also while a person's work runs beside it.
+    const send = state === "asking" || beside ? effects.filter((e) => e.kind !== "request-merge") : effects;
     // Effect keys are unique across items: a key that does not name its item would drop the same write on every other item.
     const unnamed = send.find((e) => e.key !== null && !e.key.includes(itemId(e.item)));
     if (unnamed) throw new Error(`effect key ${unnamed.key} does not name its item ${itemId(unnamed.item)}`);
     if (send.length) await d.enqueue(db, send, at);
 
-    const final: ItemRow = { ...row2, state, wait, parked: state === "parked" ? row2.parked : null, mergeQueued: queued, redMain: facts.kind === "pr" ? facts.redMain : null, updatedAt: at };
-    const rowWritten = !sameRow(final, stored);
+    // Whether the merge call's PR has its place in its car without the call (MergeStarted `stands`), judged at every step while it
+    // runs. An approval given during the call counts only when it was given at the call's head.
+    const { stands: _s, ...call } = row2.mergeStarted ?? { head: "", at: "", call: null };
+    const stands = !!row2.mergeStarted && state === "working" && facts.kind === "pr" && (approval !== null || row2.approved?.head === call.head) && placeStands(facts, call, d.next);
+
+    const { outsideLeft: _left, ...kept } = withoutLandedAfter(row2, facts);
+    let final: ItemRow = {
+      ...kept, state, wait, parked: state === "parked" ? row2.parked : null, mergeQueued: queued, ...(paused || row2.mergePaused ? { mergePaused: paused } : {}),
+      ...(riding || row2.mergeRiding ? { mergeRiding: riding } : {}), ...(row2.mergeLanded && state === "merged" ? { mergeLanded: null } : {}),
+      redMain: facts.kind === "pr" ? facts.redMain : null, ...outsideLeftOf(row2, facts), updatedAt: at,
+      ...(row2.mergeStarted ? { mergeStarted: { ...call, ...(stands ? { stands: original.version } : {}) } as ItemRow["mergeStarted"] } : {}),
+    };
+    const rowWritten = !sameRow(final, stored) || (stands && version !== original.version);
+    if (rowWritten && stands) final = { ...final, mergeStarted: { ...final.mergeStarted!, stands: version + 1 } };
     if (rowWritten) await writeRow(db, d, final, version);
 
     // 5. The history line (I9).
-    const before = created ? null : original.state;
+    const before = fresh ? null : original.state;
     const moved = before !== state || !sameWait(original.wait, wait);
     // A PR that stops waiting for its head's dependency manifests without them says so (src/deps/policy.ts).
     const gaveUp = facts.links?.depsGaveUp;
     if (moved && gaveUp && original.wait?.kind === "github" && original.wait.detail.what === "deps") {
       notes.push(`the dependency pins at ${gaveUp.head.slice(0, 7)} could not be read (${gaveUp.fails} tries): it goes on with the pins CI built`);
     }
-    const changedAny = wrote || rowWritten || started || send.length > 0 || asked !== null;
+    if (lows.length) notes.push(`not filed as issues (low severity): ${lows.join(", ")}`);
+    if (samePlaces.length) notes.push(`not filed as issues (same place as another follow-up): ${samePlaces.join(", ")}`);
+    if (unfiled.length) notes.push(`not filed as issues: ${unfiled.join(", ")}`);
+    const changedAny = wrote || rowWritten || started || send.length > 0 || asked !== null || lows.length > 0 || samePlaces.length > 0 || unfiled.length > 0;
+    // An event's line is due when the step moved the item (the event that moved it: of a fold, the last one that can move the item,
+    // `dropCause`, else the last), for the kinds that always keep one, for a keyed event of a step that changed anything (its key
+    // records it as applied) and for a refusal. Of a fold, the other events' lines tell no state change.
+    const lineDue = (e: ItemEvent | null, mover: boolean, refused: string | null) =>
+      (mover && moved) || (e !== null && LINE_KINDS.includes(e.kind) && !placeOnly(e)) || (e !== null && keyOfEvent.get(e) !== null && changedAny) || refused !== null;
+    const lines: { line: Omit<EventLine, "id">; key: string | null }[] = [];
+    for (const p of earlier) {
+      const mover = p.event === dropCause;
+      if (!lineDue(p.event, mover, p.refused)) continue;
+      const after = mover ? state : before ?? state;
+      lines.push({
+        line: { item, at: p.event.at, kind: p.event.kind, actor: actorOf(p.event), via: viaOf(p.event), data: p.event, before, after, line: p.refused ?? p.line ?? (mover ? eventLine(p.event, before, state) : eventLine(p.event, after, after)) },
+        key: p.refused ? null : keyOfEvent.get(p.event) ?? null,
+      });
+    }
     const refused = it.refused;
-    // A place the train tells again (the same car, or only its minutes of CI left) keeps no line; only another wait does.
-    const placeOnly = event?.kind === "merge-event" && event.event.kind === "car-place";
-    const lineDue = moved || (event !== null && LINE_KINDS.includes(event.kind) && !placeOnly) || (event !== null && key !== null && changedAny) || refused !== null;
+    const lastMover = event === dropCause;
+    if (lineDue(event, lastMover, refused)) {
+      // The last event of a fold that is not the one that moved the item words no state change (the mover's line has it).
+      const quiet = !lastMover && earlier.length > 0, after = quiet ? before ?? state : state;
+      const base = refused ?? it.line ?? (event ? eventLine(event, quiet ? after : before, after) : recheckLine(lineKind, before, state, wait));
+      lines.push({ line: { item, at, kind: lineKind, actor: event ? actorOf(event) : null, via: viaOf(event), data: event ?? { kind: lineKind, ...(wait ? { wait: { kind: wait.kind, ref: wait.ref, detail: wait.detail } } : {}) }, before, after, line: base }, key: refused || !event ? null : keyOfEvent.get(event) ?? null });
+    }
     let line: string | null = null;
-    if (lineDue) {
-      const base = refused ?? it.line ?? (event ? eventLine(event, before, state) : recheckLine(lineKind, before, state, wait));
+    const lastLine = lines.at(-1);
+    if (lastLine) {
       const extra = [...notes, ...(asked ? [`asks: ${asked.text}`] : [])];
-      line = extra.length ? `${base}; ${extra.join("; ")}` : base;
-      const id = await d.insertEventLine(db, { item, at, kind: lineKind, actor: event ? actorOf(event) : null, via: viaOf(event), data: event ?? { kind: lineKind }, before, after: state, line }, refused ? null : key);
-      if (id === null && key !== null && !refused) throw new Error(`core: event ${key} on ${itemId(item)} was applied by another step`);
+      if (extra.length) lastLine.line.line = `${lastLine.line.line}; ${extra.join("; ")}`;
+      line = lastLine.line.line;
+      if (lines.length === 1) {
+        const id = await d.insertEventLine(db, lastLine.line, lastLine.key);
+        if (id === null && lastLine.key !== null) throw new Error(`core: event ${lastLine.key} on ${itemId(item)} was applied by another step`);
+      } else if (!(await d.insertEventLines(db, lines))) {
+        throw new Error(`core: an event of ${lines.flatMap((l) => (l.key ? [l.key] : [])).join(", ")} on ${itemId(item)} was applied by another step`);
+      }
     }
     if (before !== state) await d.emit(db, { kind: "item-moved", other: item, state, at, keys: [{ kind: "item", ref: itemId(item) }] });
     // What waits on the items it links to, and a cycle through it, follow its goal, its parking and its ignores: when one of
     // them changes, the items it links to (before and after) and the PRs of a cycle through it hear it.
     const ended = (x: State): boolean => x === "merged" || x === "closed";
-    if (final.goal !== original.goal || !!final.parked !== !!original.parked || JSON.stringify(final.ignored) !== JSON.stringify(original.ignored) || (ended(state) && !ended(original.state))) {
+    if (final.goal !== original.goal || !!final.parked !== !!original.parked || JSON.stringify(final.ignored) !== JSON.stringify(original.ignored)
+      || JSON.stringify(final.after ?? []) !== JSON.stringify(original.after ?? []) || (ended(state) && !ended(original.state))) {
       const ons = new Map<string, ItemKey>();
       for (const f of [facts0, facts]) {
         for (const l of f.links?.waitsOn ?? []) ons.set(itemId(l.item), l.item);
         for (const k of f.links?.cycle?.chain ?? []) if (itemId(k) !== itemId(item)) ons.set(itemId(k), k);
       }
       for (const x of final.ignored) if (x.item) ons.set(itemId(x.item), x.item);
+      for (const x of [...(original.after ?? []), ...(final.after ?? [])]) ons.set(itemId(x), x);
       if (ons.size) await d.emit(db, ...[...ons.values()].map((on): ItemEvent => ({ item: on, at, key: `links:${itemId(item)}:${at}`, kind: "links-changed", from: item })));
     }
-    return { item, before, after: state, next: n, changed: changedAny || line !== null, line };
+    return { item, before, after: state, next: n, changed: changedAny || line !== null, line, ...(it.reply !== undefined && { reply: it.reply }) };
   };
-  if ((event === null || READ_FIRST.includes(event.kind)) && !db.inTransaction()) {
+  if (loaded) {
+    // Outside any transaction and with no statement: a seam it reaches throws, and the caller takes the full step.
+    const dry = await apply(o.probe ? planDeps(d, loaded, o.probe, o.asked) : sweepDeps(d, loaded));
+    if (!o.probe || o.probe.writes === 0) noteStep(lineKind, "dry", dry.changed);
+    return dry;
+  }
+  if (o.round || o.joint) {
+    const locked = o.round ?? o.joint!.locked, late = o.late;
+    db.afterCommit(late ? () => { for (const [key, read] of later) late(key, read); } : after);
+    // A joint step's row is locked already; one it makes itself is read again.
+    let first = true;
+    const out = await apply(o.round ? roundDeps(d, locked, o.asked) : { ...d, lockItemRowApplied: async (...args) => { if (!first) return await d.lockItemRowApplied(...args); first = false; return locked; } });
+    noteStep(lineKind, appliedBefore ? "applied" : "locked", out.changed);
+    return out;
+  }
+  if (o.readFirst !== false && events.every((e) => READ_FIRST.includes(e.kind)) && !db.inTransaction()) {
     // Any failure of the read-only run (a write seam, or a write a loader makes) leaves the answer to the locked run.
-    const dry = await db.read(() => apply(dryDeps(d), preloaded)).catch(() => null);
+    const dry = await db.read(() => apply(dryDeps(d))).catch(() => null);
     if (dry) {
       noteStep(lineKind, "dry", dry.changed);
       await after();
@@ -1458,23 +3165,24 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     }
     later.clear();
   }
-  if (!prefetched) await prefetch();
   // Under the item's domain: the step reads and writes the item's own rows; what it reaches outside them (breaker trips,
   // the merge train's ejections) runs it again under the writer lock (Db.requireWriter).
   const out = await db.write(async () => {
     db.afterCommit(after);
     return await apply(d);
-  }, { locks: [itemDomain(item)] });
+  }, { locks: [itemDomain(item)], pipeline: true, ...(afterCommit ? { afterCommit } : {}) });
   noteStep(lineKind, appliedBefore ? "applied" : "locked", out.changed);
   return out;
 }
 
 /**
  * A merge event's own step reads what it carries before the history line keeps it: an ejection's failing tests, and the place the
- * train gave the PR at its current head.
+ * train gave the PR at its current head (of a fold, the last one that fits).
  */
-function withMergeEvent(f: Facts, event: ItemEvent | null): Facts {
-  if (f.kind !== "pr" || event?.kind !== "merge-event") return f;
+const withMergeEvent = (f: Facts, events: readonly ItemEvent[]): Facts => events.reduce(withOneMergeEvent, f);
+
+function withOneMergeEvent(f: Facts, event: ItemEvent): Facts {
+  if (f.kind !== "pr" || event.kind !== "merge-event") return f;
   const m = event.event;
   const ejected = f.merge.ejected;
   if (m.kind === "ejected" && ejected?.car === m.car) {
@@ -1492,7 +3200,7 @@ function withMergeEvent(f: Facts, event: ItemEvent | null): Facts {
  * a hold on an open one, a resumed parked row). Only this transaction sees it; the step's final write sets the real state.
  */
 function provisional(row: ItemRow): ItemRow {
-  if (row.parked) return { ...row, state: "parked", wait: null, mergeQueued: null };
+  if (row.parked) return { ...row, state: "parked", wait: null, mergeQueued: null, ...(row.mergePaused ? { mergePaused: null } : {}) };
   const fits = row.state !== "parked" && !(row.state === "idle" && row.goal !== null) && (row.mergeQueued === null || row.state === "waiting" || row.state === "working");
   return fits ? row : { ...row, state: "working", wait: null };
 }

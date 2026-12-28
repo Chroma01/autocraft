@@ -16,11 +16,15 @@ for (const [name, script] of [["cache", CACHE_STEP_WRAPPER], ["warm", WARM_STEP_
       chmodSync(join(dir, "sccache"), 0o755);
       // The first line copies the source tree from a pod mount; the rest is the wrapper under test.
       const body = script.split("\n").slice(1).join("\n");
-      const out = execFileSync("sh", ["-c", body, "step", "30", "sh", "-c", 'exec env CARGO_BIN_EXE_my-bin=x "$RUSTC_WRAPPER" rustc'], {
-        env: { PATH: `${dir}:${process.env.PATH}`, SCCACHE_WEBDAV_ENDPOINT: "http://cache.invalid", AUTOCRAFT_CI_TERM_COLOR: "always" },
+      const run = (cmd: string) => execFileSync("sh", ["-c", body, "step", "30", "sh", "-c", cmd], {
+        env: { PATH: `${dir}:${process.env.PATH}`, SCCACHE_WEBDAV_ENDPOINT: "http://cache.invalid", AUTOCRAFT_CI_TERM_COLOR: "always", CARGO_BUILD_JOBS: "4", AUTOCRAFT_RUSTC_DROP_JOBS: "4" },
         encoding: "utf8",
       });
+      const out = run('exec env CARGO_BIN_EXE_my-bin=x "$RUSTC_WRAPPER" rustc');
       assert.match(out, /^CARGO_BIN_EXE_my-bin=x$/m);
+      // sccache keys on CARGO_* variables: the job count the pod set must not reach it, one the step's command sets must.
+      assert.doesNotMatch(out, /^CARGO_BUILD_JOBS=/m);
+      assert.match(run('exec env CARGO_BUILD_JOBS=2 "$RUSTC_WRAPPER" rustc'), /^CARGO_BUILD_JOBS=2$/m);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

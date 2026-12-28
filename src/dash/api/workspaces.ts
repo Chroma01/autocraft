@@ -3,7 +3,7 @@
 // see the repo's security pseudo repo (operators, and maintainers who can see the repo). Operators and maintainers with write on
 // the repo also read errors, sessions' prompts, replies and outcomes, call arguments, outputs and screenshots (the rule for job
 // logs and model outputs). Everything a pod or a model wrote is text, never HTML; images are served with a sandbox policy.
-import type { WorkspaceCall, WorkspaceCallOutput, WorkspaceCalls, WorkspaceDetail, WorkspacePage, WorkspaceSession, WorkspaceState, WorkspaceSummary } from "../../../web/src/api/types.ts";
+import type { AgentBuildQueue, WorkspaceCall, WorkspaceCallOutput, WorkspaceCalls, WorkspaceDetail, WorkspacePage, WorkspaceSession, WorkspaceState, WorkspaceSummary } from "../../../web/src/api/types.ts";
 import { OWN_CALLS } from "../../build/workspace-tools.ts";
 import { warmOf } from "../../build/workspace-layout.ts";
 import { isSecurityWorkspace, loadCallImage, loadCallOutput, loadWorkspaceCalls, loadWorkspacePage, loadWorkspaces } from "../../data/build/index.ts";
@@ -13,11 +13,12 @@ import { securityRepo } from "../../security/rules.ts";
 import type { Db } from "../../db/index.ts";
 import { audit } from "../audit.ts";
 import { agentOf } from "../../build/agent-workspaces.ts";
+import { agentBuildQueue } from "../../build/agent-build-slots.ts";
 import { mayRunRepo } from "../repo-access.ts";
 import { HttpError } from "../server/util.ts";
 import type { Req, Res } from "../types.ts";
 import { hiddenRepos } from "./visible.ts";
-import { canSeeInternals } from "./staff.ts";
+import { isWriter } from "./visible.ts";
 
 const PAGE = 30;
 const CALL_PAGE = 60;
@@ -75,6 +76,15 @@ async function summaries(db: Db, req: Req, rows: Row[]): Promise<WorkspaceSummar
   });
 }
 
+/**
+ * The agent build share (src/build/agent-build-slots.ts): who has agent workspaces and builds, the slots in use of the total and
+ * the line. Writers only; other users' workspace ids only for operators, as in workspace_queue.
+ */
+export async function agentBuilds(db: Db, req: Req): Promise<AgentBuildQueue> {
+  if (!await isWriter(db, req)) throw new HttpError(403, "the agent build share needs write access to a tracked repo");
+  return await agentBuildQueue(db, { login: req.user.login, operator: req.user.role === "operator" });
+}
+
 /** Newest first, keyset-paged by id; `state=live` (default) leaves out ended and failed ones. */
 export async function list(db: Db, req: Req): Promise<WorkspacePage> {
   const state = req.query.get("state") || "live";
@@ -82,7 +92,7 @@ export async function list(db: Db, req: Req): Promise<WorkspacePage> {
   const cursor = req.query.get("cursor");
   if (cursor && !/^\d{1,15}$/.test(cursor)) throw new HttpError(400, "bad cursor");
   const limit = limitOf(req, PAGE, 100);
-  const page = await loadWorkspacePage(db, { state, cursor: cursor || undefined, limit }, { hiddenRepos: await hiddenRepos(db, req), staff: canSeeInternals(req) });
+  const page = await loadWorkspacePage(db, { state, cursor: cursor || undefined, limit }, { hiddenRepos: await hiddenRepos(db, req), staff: await isWriter(db, req) });
   // An agent workspace (opened over MCP) is its starter's; operators see all.
   const rows = page.rows.filter((r) => mayOpenAgent(req, r));
   return { workspaces: await summaries(db, req, rows), next: page.next };

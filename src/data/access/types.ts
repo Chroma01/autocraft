@@ -1,5 +1,6 @@
 import type { Selectable } from "kysely";
 import type { DB } from "../../db/types.ts";
+import type { RepoLevel } from "../../permissions/model.ts";
 
 export type Role = "operator" | "maintainer" | "viewer";
 /** Compared without letter case; keyed maps use the lower-cased login. */
@@ -11,11 +12,9 @@ export type PermKey = string;
 export type Sealed = string & { readonly __sealed: true };
 
 export type AccessRow = Omit<Selectable<DB["access"]>, "role"> & { role: Role };
-export type PermRow = Selectable<DB["repo_permissions"]>;
-export type PermEntry = { permission: string; checkedAt: string };
 export type RemovedSummary = { login: string; role: string | null; sessions: number; tokens: number; userTokens: number; links: number };
 
-export type ActFacts = { login: string | null; role: Role | null; githubId: number | null; perm: PermEntry | null };
+export type ActFacts = { login: string | null; role: Role | null; githubId: number | null; perm: RepoLevel | null };
 export type ActRefusal = "no-login" | "no-role" | "no-write" | "box-identity";
 export type ActVerdict =
   | { ok: true; role: "operator" | "maintainer"; basis: "live" | "cached" }
@@ -31,14 +30,18 @@ export type NewSession = { idHash: string; login: string; csrf: string; sealedTo
 export type OauthState = Selectable<DB["oauth_states"]>;
 export type NewOauthState = { state: string; verifier: string; returnTo: string | null; identity: string; createdAt: string };
 
-/** The columns loaders return: no hash, and none of the helper columns that moved to `runners.remote_helpers`. */
-export type McpTokenRow = Pick<Selectable<DB["mcp_tokens"]>, "id" | "login" | "label" | "kind" | "can_answer" | "can_agent" | "can_run" | "created_at" | "last_used_at" | "expires_at">;
+/**
+ * The columns loaders return: `token_hash` and `cf_client_hash` (what a credential is found by; the dashboard only compares them to tell
+ * a bearer token from a service token), and none of the helper columns that moved to `runners.remote_helpers`.
+ */
+export type McpTokenRow = Pick<Selectable<DB["mcp_tokens"]>, "id" | "login" | "label" | "kind" | "can_answer" | "can_agent" | "can_run" | "created_at" | "last_used_at" | "expires_at" | "restricted" | "token_hash" | "cf_client_hash">;
 export type TokenScopes = { canAnswer?: boolean; canAgent?: boolean; canRun?: boolean };
-export type NewToken = { login: string; hash: string; label: string | null; kind: string; scopes: TokenScopes; expiresAt: string; parentId?: number | null };
+/** `taskRunner`: a runner credential approved from a Task Runner's login (mcp_tokens.task_runner). */
+export type NewToken = { login: string; hash: string; label: string | null; kind: string; scopes: TokenScopes; expiresAt: string; parentId?: number | null; taskRunner?: boolean; cfTokenId?: string | null };
 export type RunnerTokenRow = Pick<McpTokenRow, "id" | "label" | "created_at" | "expires_at" | "can_agent" | "can_answer">;
-export type McpCaller = McpTokenRow & { role: Role | null; workspaces: number };
+export type McpCaller = McpTokenRow & { role: Role | null; workspaces: number; workspaces_off: number; task_runner: number; cf_token_id: string | null; reported_at: number | string | null };
 export type RunnerLoginRow = Selectable<DB["runner_logins"]>;
-export type NewRunnerLogin = Pick<RunnerLoginRow, "user_code" | "secret_hash" | "label" | "machine" | "ip" | "helper_version" | "created_at" | "expires_at" | "want_agent" | "want_answer">;
+export type NewRunnerLogin = Pick<RunnerLoginRow, "user_code" | "secret_hash" | "label" | "machine" | "ip" | "helper_version" | "created_at" | "expires_at" | "want_agent" | "want_answer"> & Partial<Pick<RunnerLoginRow, "want_runner">>;
 export type LoginState = { state: string; token?: string };
 
 export type UserTokenStatus = "ok" | "refresh-failed";
@@ -48,6 +51,8 @@ export type SealedStore = "sessions" | "user_tokens" | "user_token_revocations" 
 export type SealedRow = { store: SealedStore; id: number | string; sealed: Sealed; aadFields: Record<string, string | number | null> };
 export type ReporterSealed = { login: string; sealed: Sealed; version: number; status: UserTokenStatus };
 export type AppSealed = { appId: number; slug: string; sealed: Sealed };
+/** The app row as read: the App with its keys (null: none stored) and the row's `updated_at` (null: no row). */
+export type AppRead = { app: AppSealed | null; mark: string | null };
 export type AppState = Selectable<DB["github_app_states"]>;
 export type SetupLink = Selectable<DB["github_setup_links"]>;
 export type NewSetupLink = Pick<SetupLink, "id" | "org" | "created_by" | "hash" | "created_at" | "expires_at">;

@@ -5,7 +5,8 @@
 // `waiting` with the wait's keys and the time its next check is due, holds no process and counts against no job ceiling. The
 // event the wait was for wakes it inside its own transaction (src/data/jobs/park.ts wakeJobs: a call ended, given back or put back
 // in the queue, a workspace that left its start, a task that stopped) or right after it (a build task that ended,
-// src/data/build/ended.ts), and the runner tick wakes it at `wake_at`. A woken job is queued like a resumed one and its next run
+// src/data/build/ended.ts), and the runner tick wakes it at `wake_at`, stamping its queued calls as offered for another
+// PARK_RECHECK_MS while it waits to start. A woken job is queued like a resumed one and its next run
 // goes on through the restart-resume path: a task run adopts its open call (src/task/session.ts cutOff), finds its workspace
 // (src/task/workspace.ts) or the build task it waited for (src/build/tasks.ts createTaskOnce), with a fresh deadline. There is
 // no limit on a job's parks: each one waits for an event, and a wake that finds its wait unchanged parks again with a later
@@ -14,6 +15,7 @@
 // alone, and a parked job ends in its worker like a job whose step returned. Setting `runner_park` (read at the job's start) turns it on.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { scoped } from "./job-scope.ts";
+import { leaseGivenUp } from "../db/fence.ts";
 import type { Db } from "../db/index.ts";
 import { SETTINGS, type SettingsSnapshot } from "../data/control/index.ts";
 import { parkJob as writePark, wakeDue, wakeKey, wakeKeysOf } from "../data/jobs/index.ts";
@@ -39,7 +41,7 @@ export const PARK_BACKOFF_MAX_MS = scaled(2 * 3600_000);
 export const PARKED_EXIT = 76;
 /** Least time between two looks of one park point, once it may park. */
 const LOOK_MS = scaled(15_000);
-/** How often a wait that only an event ends looks whether it should park (src/task/build-check.ts awaitBuildTask). */
+/** How often the gate's wait for a build task reads its task again and looks whether it should park (src/task/build-check.ts awaitBuildTask). */
 export const PARK_LOOK_MS = LOOK_MS;
 /** The steps whose runs park: task runs only; every other wait stays in its process. */
 const PARKING_STEPS = new Set(["task"]);
@@ -172,6 +174,7 @@ const idsOf = (keys: readonly string[], cls: string): number[] => keys.filter((k
  * was asked). On Postgres one statement in one round trip; `look` is SQLite's reads of the same rows.
  */
 export async function parkJob(db: Db, jobId: number, req: ParkRequest): Promise<"waiting" | "queued" | null> {
+  leaseGivenUp(jobId);
   const since = req.since;
   const named = idsOf(req.on, "call"), workspaces = idsOf(req.on, "workspace"), tasks = idsOf(req.on, "task"), builds = idsOf(req.on, "build");
   return await writePark(db, jobId, {
@@ -189,8 +192,14 @@ export async function parkJob(db: Db, jobId: number, req: ParkRequest): Promise<
   });
 }
 
-/** The runner tick's wake of the parked jobs whose `wake_at` has come; their ids. */
-export const wakeDueJobs = (db: Db, nowMs: number = Date.now()): Promise<number[]> => wakeDue(db, { now: new Date(nowMs).toISOString() });
+/**
+ * The runner tick's wake of the parked jobs whose `wake_at` has come; their ids. Their calls still queued get a caller stamp
+ * PARK_RECHECK_MS ahead, as the park gives them, in the wake's own transaction (wakeDue `stampAt`): a woken job may wait for a job
+ * process a while before it starts and polls its call, and meanwhile the call stays claimable, and an adoption counts that wait
+ * in its queued_ms.
+ */
+export const wakeDueJobs = (db: Db, nowMs: number = Date.now()): Promise<number[]> =>
+  wakeDue(db, { now: new Date(nowMs).toISOString(), stampAt: nowMs + PARK_RECHECK_MS });
 
 /** `autocraft-server runner unpark`: wakes every parked job now (the rollback of `runner_park`); their ids. */
 export const unparkAll = (db: Db): Promise<number[]> => wakeDue(db, { all: true });

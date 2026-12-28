@@ -56,15 +56,21 @@ const parseRefs = (s: string): [number[], number[]] => {
   return [[], []];
 };
 
+/** The issues a PR closes (its closing links, and a closing keyword in its text) and the issues its text mentions (closes included). */
+export function prIssueRefs(p: Pick<OpenPrRow, "closing_issues" | "text_refs" | "title" | "body">): { closes: Set<number>; mentions: number[] } {
+  const [textCloses, mentions] = parseRefs(p.text_refs ?? textRefs(p.title ?? null, p.body ?? null));
+  const closes = new Set<number>();
+  try {
+    for (const n of JSON.parse(p.closing_issues ?? "[]") as unknown[]) if (typeof n === "number") closes.add(n);
+  } catch { /* fall through to the text */ }
+  for (const n of textCloses) closes.add(n);
+  return { closes, mentions };
+}
+
 function openPrMap(prs: readonly OpenPrRow[]): Map<number, OpenPr> {
   const out = new Map<number, OpenPr>();
   for (const p of prs) {
-    const [textCloses, mentions] = parseRefs(p.text_refs ?? textRefs(p.title ?? null, p.body ?? null));
-    const closes = new Set<number>();
-    try {
-      for (const n of JSON.parse(p.closing_issues ?? "[]") as unknown[]) if (typeof n === "number") closes.add(n);
-    } catch { /* fall through to the text */ }
-    for (const n of textCloses) closes.add(n);
+    const { closes, mentions } = prIssueRefs(p);
     for (const n of closes) out.set(n, { number: p.number, closes: true });
     if (/\[bot\]$/i.test(p.author ?? "")) continue;
     for (const n of mentions) if (!out.has(n)) out.set(n, { number: p.number, closes: false });

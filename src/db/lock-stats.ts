@@ -1,7 +1,6 @@
 // How long this process's write transactions waited for their lock and held it, as in-process histograms: a few array
 // increments per write, no rows. The runner reads and resets its own every SCALE_EVERY_MS for the `scale` mark
 // (src/runner/scale.ts); other processes keep theirs for a reader that may come later.
-import { AsyncLocalStorage } from "node:async_hooks";
 import { dbRole } from "./role.ts";
 import type { DbRole } from "./index.ts";
 
@@ -69,22 +68,6 @@ export function noteWriteLock(kind: LockKind, waitMs: number, holdMs: number): v
   const h = window[kind];
   h.wait.add(waitMs);
   h.hold.add(holdMs);
-  const w = watching.getStore();
-  if (w) { w.writes++; w.waitMs += waitMs; }
-}
-
-/** The write transactions of one `watchWriteLocks` call: how many, and their summed lock wait in ms. */
-export type WatchedLocks = { writes: number; waitMs: number };
-const watching = new AsyncLocalStorage<WatchedLocks>();
-
-/**
- * Runs `fn` and sums the lock waits of the write transactions it ends, at any depth of awaits, beside the process's windows
- * (which it neither reads nor resets): a job's own share of the waits. A watch inside another counts for the inner one only.
- */
-export async function watchWriteLocks<T>(fn: () => Promise<T>): Promise<{ value: T; locks: WatchedLocks }> {
-  const locks: WatchedLocks = { writes: 0, waitMs: 0 };
-  const value = await watching.run(locks, fn);
-  return { value, locks };
 }
 
 export function noteDomainRetry(): void {

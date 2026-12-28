@@ -1,6 +1,7 @@
 # Test files that open no database (test/no-database.ts). One path from test/ per line.
 autocraft-cli-layout.test.ts
 autocraft-runner-migrate.test.ts
+autocraft-runner-proxy.test.ts
 autocraft-runner-retry.test.ts
 autocraft-runner-selfupdate.test.ts
 autocraft-runner-setup.test.ts
@@ -20,6 +21,7 @@ hardening-visibility.test.ts
 helper-supervision.test.ts
 helper-usage-reads.test.ts
 install-token.test.ts
+investigate.test.ts
 item-chat-rows.test.ts
 jev-cloudflare.test.ts
 kube-exec.test.ts
@@ -29,24 +31,27 @@ main-qualified-writes.test.ts
 markdown-html.test.ts
 mention-name.test.ts
 merge-hardening.test.ts
+merge-landing.test.ts
 mirror-wait.test.ts
 model-output-gates.test.ts
 no-floating-promises.test.ts
 no-package-imports.test.ts
 no-raw-sql.test.ts
 old-links.test.ts
+pasted-prs.test.ts
 pg-schema.test.ts
 prepush.test.ts
 prompt-harness.test.ts
 prompt-segments.test.ts
 prose.test.ts
 referee-final.test.ts
-remote-archive.test.ts
 reply-lint.test.ts
 repo-docs.test.ts
 runner-sec3.test.ts
+runner-watchdog.test.ts
 rustc-wrapper.test.ts
 sched-idle.test.ts
+sched-wait-line.test.ts
 search-github-url.test.ts
 sensitive.test.ts
 tarball-symlink.test.ts
@@ -55,6 +60,7 @@ warm-copy.test.ts
 warm-manifest.test.ts
 warm-sync.test.ts
 warm-trim.test.ts
+worker-artifacts.test.ts
 worker-image.test.ts
 worker-patch.test.ts
 worker-sec3.test.ts

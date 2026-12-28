@@ -5,8 +5,9 @@
 // carries an ETag and is kept in a small in-process cache.
 import { createHash } from "node:crypto";
 import type { Db } from "../db/index.ts";
-import { loadCiRun, loadTaskLog, type CiRunRow } from "../data/build/index.ts";
+import { loadCiRun, loadTaskLog, loadTasks, type CiRunRow } from "../data/build/index.ts";
 import { loadRepos } from "../data/mirror/index.ts";
+import { stepLines } from "./report.ts";
 
 export const CI_LOG_PATH = /^\/ci\/(\d{1,12})\/log$/;
 /** The end of the log a page shows. */
@@ -21,7 +22,11 @@ export type CiLogPage = { status: number; text: string; etag?: string };
 /** An ended run's page changes only when the run starts again (a new task or start) or ends anew. */
 const etagOf = (run: CiRunRow): string => `"${createHash("sha256").update(`${run.id}:${run.taskId}:${run.createdAt}:${run.endedAt}`).digest("hex").slice(0, 32)}"`;
 
-/** The page at `pathname` (CI_LOG_PATH): the run's head, its state and the end of its latest task's log, or a 404. */
+/**
+ * The page at `pathname` (CI_LOG_PATH): the run's head, its state, the steps its latest task ended so far with their times (the
+ * steps of a parallel run, which ran at the same time and whose output is interleaved in the log, together), and the end of the
+ * task's log; or a 404.
+ */
 export async function ciLogPage(db: Db, pathname: string, o: { ifNoneMatch?: string } = {}): Promise<CiLogPage> {
   const id = Number(CI_LOG_PATH.exec(pathname)?.[1]);
   const run = Number.isSafeInteger(id) ? await loadCiRun(db, id) : null;
@@ -39,8 +44,10 @@ export async function ciLogPage(db: Db, pathname: string, o: { ifNoneMatch?: str
   let text: string;
   if (run.taskId === null) text = `${head}No build has started yet.\n`;
   else {
-    const log = await loadTaskLog(db, run.taskId, CI_LOG_PAGE_BYTES);
-    text = `${head}${log.truncated ? `[only the last ${CI_LOG_PAGE_BYTES / (1024 * 1024)} MB of the log are shown]\n` : ""}${log.text || "No output yet.\n"}`;
+    const [log, task] = await Promise.all([loadTaskLog(db, run.taskId, CI_LOG_PAGE_BYTES), loadTasks(db, [run.taskId]).then((m) => m.get(run.taskId!))]);
+    const lines = task ? stepLines(task.plan, task.results) : [];
+    const steps = lines.length ? `Steps:\n${lines.join("\n")}\n\n` : "";
+    text = `${head}${steps}${log.truncated ? `[only the last ${CI_LOG_PAGE_BYTES / (1024 * 1024)} MB of the log are shown]\n` : ""}${log.text || "No output yet.\n"}`;
   }
   const page: CiLogPage = { status: 200, text, ...(etag ? { etag } : {}) };
   if (etag) {

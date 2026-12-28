@@ -1,9 +1,11 @@
 import type { HiddenRepos } from "../../hidden-sql.ts";
-import { knownOwner } from "../../owners.ts";
+import { homeOwner, knownOwner, knownSlug, shownRepo } from "../../owners.ts";
 import { HttpError } from "../server/util.ts";
+import type { RepoNames } from "../../../web/src/api/types.ts";
 import type { Req, User } from "../types.ts";
 import { securityRepo } from "../../security/rules.ts";
-import { canSeeInternals } from "./staff.ts";
+import { reposWith } from "../repo-access.ts";
+import { listQuietPrs, loadQuiet } from "../../data/security/index.ts";
 import type { Db } from "../../db/index.ts";
 import { knownNames, loadVisibilityInputs } from "../../data/views/visibility.ts";
 import type { VisibilityInputs } from "../../data/views/types.ts";
@@ -50,11 +52,19 @@ export async function allVisibleRepos(db: Db, req: Req): Promise<string[]> {
   return p;
 }
 
-/** Owner of each visible repo with a known owner; the web app builds GitHub links from it. */
-export async function repoOwners(db: Db, req: Req): Promise<Record<string, string>> {
-  const out: Record<string, string> = {};
-  for (const r of await allVisibleRepos(db, req)) { const o = knownOwner(r); if (o) out[r] = o; }
-  return out;
+/**
+ * GET /api/repos/owners: by repo key, each visible repo's owner and its `owner/name` on GitHub (knownSlug), for repos with a
+ * known owner, and the home owner. The web app builds GitHub links and routes from the slugs, writes a repo to the API as its
+ * slug, and shows a home owner's repo by its name alone.
+ */
+export async function repoOwners(db: Db, req: Req): Promise<RepoNames> {
+  const owners: Record<string, string> = {}, slugs: Record<string, string> = {};
+  for (const r of await allVisibleRepos(db, req)) {
+    const o = knownOwner(r), slug = knownSlug(r);
+    if (o) owners[r] = o;
+    if (slug) slugs[r] = slug;
+  }
+  return { owners, slugs, home: homeOwner() };
 }
 
 /**
@@ -69,11 +79,59 @@ export async function hiddenRepos(db: Db, req: Req): Promise<HiddenRepos> {
   const visibleList = await visibleRepos(db, req);
   const visible = new Set(visibleList);
   const known = knownNames(await inputsOf(db, req));
-  const staff = canSeeInternals(req);
+  const scans = new Set(await scanRepos(db, req, visibleList));
   const hidden = known.filter((r) => !visible.has(r));
   // The list stays the denylist for text matching; SQL filters use the allow-list attached to it (see excludeHiddenExpr).
-  // Staff who can see a repo also see its security pseudo repo, so it belongs in the allow-list.
-  return Object.assign([...hidden, ...known.filter((r) => !staff || !visible.has(r)).map(securityRepo)], { visible: staff ? [...visibleList, ...visibleList.map(securityRepo)] : visibleList });
+  // Staff who see a repo's security scans have its security pseudo repo in the allow-list.
+  return Object.assign([...hidden, ...known.filter((r) => !scans.has(r)).map(securityRepo)], { visible: [...visibleList, ...visibleList.filter((r) => scans.has(r)).map(securityRepo)] });
+}
+
+const repoOfRef = (ref: string): string => ref.slice(0, ref.lastIndexOf("#"));
+
+const insideMemo = new WeakMap<Req["user"], Promise<Set<string>>>();
+
+/** The visible repos whose internals the requester sees (`internals`, src/permissions/model.ts); read once per request. */
+export function internalRepos(db: Db, req: Pick<Req, "user">): Promise<Set<string>> {
+  let p = insideMemo.get(req.user);
+  if (!p) insideMemo.set(req.user, (p = visibleTo(db, req.user).then((repos) => reposWith(db, req.user, "internals", repos))));
+  return p;
+}
+
+/** Whether the requester sees the internals of some repo, and with them the aggregates that name none (`aggregates`). */
+export const isWriter = async (db: Db, req: Pick<Req, "user">): Promise<boolean> => req.user.role === "operator" || (await internalRepos(db, req)).size > 0;
+
+/** Whether the requester sees the internals of `repo`; of a row that names no repo, only one who sees every tracked repo's. */
+export async function seesInternals(db: Db, req: Pick<Req, "user">, repo: string | null): Promise<boolean> {
+  if (req.user.role === "operator") return true;
+  const inside = await internalRepos(db, req);
+  if (repo !== null) return inside.has(repo);
+  return inside.size > 0 && [...(await loadVisibilityInputs(db)).tracked.keys()].every((r) => inside.has(r));
+}
+
+/** hiddenRepos for stored internals: every known repo whose internals the requester does not see; `within` narrows it to those too. */
+export async function hiddenInternals(db: Db, req: Req): Promise<HiddenRepos> {
+  if (req.user.role === "operator") return hiddenRepos(db, req);
+  const inside = await internalRepos(db, req);
+  const list = (await visibleRepos(db, req)).filter((r) => inside.has(r));
+  const known = knownNames(await inputsOf(db, req));
+  const held = new Set(list);
+  return Object.assign([...known.filter((r) => !held.has(r)), ...known.filter((r) => !held.has(r)).map(securityRepo)], { visible: [...list, ...list.map(securityRepo)] });
+}
+
+/** Quiet pull requests (`repo#number`) the requester may not see: those of the repos whose internals it does not. `refs`: only these are looked up. */
+export async function quietHidden(db: Db, req: Pick<Req, "user">, refs?: readonly string[]): Promise<Set<string>> {
+  if (req.user.role === "operator") return new Set();
+  const all = refs ? await loadQuiet(db, [...refs]) : await listQuietPrs(db);
+  if (!all.size) return all;
+  const inside = await internalRepos(db, req);
+  return new Set([...all].filter((ref) => !inside.has(repoOfRef(ref))));
+}
+
+/** Of the repos the requester sees, those whose security scans and quiet fixes it sees too. */
+export async function scanRepos(db: Db, req: Pick<Req, "user">, visible: readonly string[]): Promise<string[]> {
+  if (req.user.role === "operator") return [...visible];
+  const inside = await internalRepos(db, req);
+  return visible.filter((r) => inside.has(r));
 }
 
 /**
@@ -82,14 +140,14 @@ export async function hiddenRepos(db: Db, req: Req): Promise<HiddenRepos> {
  */
 async function scopedHiddenRepos(db: Db, req: Req, repo: string): Promise<HiddenRepos> {
   await needVisible(db, req, repo);
-  const staff = canSeeInternals(req);
+  const staff = (await scanRepos(db, req, [repo])).length > 0;
   const others = knownNames(await inputsOf(db, req)).filter((r) => r !== repo);
   return Object.assign([...others, ...others.map(securityRepo), ...(staff ? [] : [securityRepo(repo)])], { visible: staff ? [repo, securityRepo(repo)] : [repo] });
 }
 
 /** 404 unless the repo is tracked and visible to the requester; the message is the same for both. */
 export async function needVisible(db: Db, req: Req, repo: string): Promise<void> {
-  if (!(await allVisibleRepos(db, req)).includes(repo)) throw new HttpError(404, `${repo} is not a tracked repo`);
+  if (!(await allVisibleRepos(db, req)).includes(repo)) throw new HttpError(404, `${shownRepo(repo)} is not a tracked repo`);
 }
 
 const namePatterns = new WeakMap<string[], RegExp | null>();

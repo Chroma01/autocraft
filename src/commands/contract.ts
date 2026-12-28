@@ -10,25 +10,36 @@ export type CloseReason = { as: "completed" | "not-planned" } | { as: "duplicate
  * expandAnswer): its instructions are a model's words, not the person's, so they never become the task's instruction, which the
  * gate and the push check read as the person's (TaskTrigger.chose). A person's own command never carries it.
  */
+/**
+ * Which text of an issue the work reads, on a command nobody with write access typed (src/task/pinned-issue.ts): `kept`, the one it
+ * had, for a chosen option, a change to a plan, and a review-only or trusted user's command; `now`, the one at this answer, for the
+ * option that takes the issue as it is now. Absent: typed, so the text at the command.
+ */
+type IssueText = { issueText?: "kept" | "now" };
+
 export type Command =
   | { word: "yes" }
-  /** Goal review: the work comes back to the person. "don't merge" and "review only" read as this. */
-  | { word: "review" }
+  /**
+   * Goal review: the work comes back to the person. "don't merge" and "review only" read as this. `investigate` (an issue only): the
+   * review is the investigation of a bug (review scope `investigate`), whatever the issue's classification.
+   */
+  | { word: "review"; investigate?: true } & IssueText
   /** `merge`: approved, no full review. `review and merge`: approved, a full review first. */
   | { word: "merge"; fullReview: boolean }
   /**
    * An issue: `implement` gives its PR goal review, `implement and merge` goal merge with a full review. `reviewFirst`
    * (`review and implement`): the issue is reviewed first, and implemented when the review recommends it. `instructions`: the
-   * person's words for the implementation (`implement: <words>`).
+   * person's words for the implementation (`implement: <words>`). `investigate` with `reviewFirst` (`investigate and implement`): the
+   * review is the investigation of a bug, and the implementation goes on when it confirms the bug.
    */
-  | { word: "implement"; thenMerge: boolean; reviewFirst?: true; instructions?: string; chosen?: true }
+  | { word: "implement"; thenMerge: boolean; reviewFirst?: true; investigate?: true; instructions?: string; chosen?: true } & IssueText
   /**
    * An issue's implementation plan. `reviewFirst` (`review and plan`): the issue is reviewed first, planned when the review
    * recommends implementing it, and comes back with the plan; `thenMerge` (`review and plan and merge`) approves the merge too,
    * so a yes to the plan implements and merges it. Without `reviewFirst`: a new revision of the plan that follows
    * `instructions`, a maintainer's changes to it (their free text on a planned issue, or a chosen option of a plan's question).
    */
-  | { word: "plan"; reviewFirst?: true; thenMerge?: true; instructions?: string; chosen?: true }
+  | { word: "plan"; reviewFirst?: true; investigate?: true; thenMerge?: true; instructions?: string; chosen?: true } & IssueText
   /** `fix <n…>` plans those parts; `fix-up` (parts omitted) plans every listed part, or what the next full review finds. */
   | { word: "fix"; parts: number[] | null }
   /** A part named by number, or by words from its title. */
@@ -58,7 +69,12 @@ export type Command =
    */
   | { word: "update" }
   /** Clears the goal; the item is idle (design 7.1). */
-  | { word: "release" };
+  | { word: "release" }
+  /**
+   * `after #N`: the work the same message sets waits until these items have landed (a PR merged, an issue closed as completed);
+   * kept as ItemRow.after. Each is resolved to a tracked repo before the event is stored.
+   */
+  | { word: "after"; on: ItemKey[] };
 
 export type CommandWord = Command["word"];
 
@@ -115,7 +131,7 @@ export type Request = {
   at?: string;
 };
 
-export type RefusedCode = "not-signed-in" | "no-write-access" | "not-tracked" | "not-found" | "already-answered" | "not-applicable" | "core-off" | "no-runner";
+export type RefusedCode = "not-signed-in" | "no-write-access" | "not-tracked" | "not-found" | "already-answered" | "not-applicable" | "core-off" | "no-runner" | "repo-disabled" | "train-off";
 
 /** One item's result. `line` is the same one-line confirmation (or refusal) on every surface. */
 export type ItemResult =

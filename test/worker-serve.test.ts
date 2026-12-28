@@ -59,7 +59,8 @@ function harness(over: Partial<ServeDeps> = {}, slots = 2) {
   const done = serve(deps, ac.signal);
   return { cfg, lines, delays, ac, done, stop: async () => (ac.abort(), done) };
 }
-const until = async (f: () => boolean, ms = 8000) => {
+// A ceiling, not a timing: a busy CI node can take far longer than a laptop.
+const until = async (f: () => boolean, ms = 60_000) => {
   const t = Date.now();
   while (!f()) {
     if (Date.now() - t > ms) throw new Error("timeout waiting");

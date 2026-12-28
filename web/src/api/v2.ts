@@ -6,4 +6,5 @@ import type { InfraLayer, Outcome, TaskKind, TaskState } from "../../../src/task
 
 export type * from "../../../src/dash/api/v2/shapes.ts";
 export type { CarFeedEntry, CarWait } from "../../../src/merge/car-feed.ts";
+export type { CarLanding, NextCarLanding } from "../../../src/merge/landing.ts";
 export type { Command, RequestResult, ItemKey, ItemKind, Part, ViewLabel, EventKind, TaskKind, TaskState, Outcome, InfraLayer };

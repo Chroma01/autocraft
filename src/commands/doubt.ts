@@ -1,5 +1,5 @@
 // What keeps a reading of a person's text from running: negation, hedges, questions, conditions and later times, and after an entry
-// word's colon the clauses about the process rather than the code. The exact match (parse.ts) uses colonEnd on `fix-up: <words>`;
+// word's colon the clauses about the process rather than the code. The exact match (parse.ts) uses colonEnd on a merge's colon tail and a close's comment;
 // the router (read.ts) uses hedged and instructionsInDoubt before a reading runs without asking. Pure; no Node imports.
 
 /** Inline code is the person's words about the code, never about the process. */
@@ -33,10 +33,56 @@ const ACCEPTED: readonly { re: RegExp; needs: "merge" | "entry" }[] = [
   { re: /(?<![\w-])(?:only\s+)?(?:(?:after|once|when|if)\s+(?:the\s+|a\s+)?review(?:\s+(?:is\s+)?(?:done|passes|finished|clean))?|(?:after|once|when)\s+(?:it's\s+|it is\s+|it has been\s+)?reviewed)(?![\w-])/gi, needs: "entry" },
 ];
 
-/** The text without the conditions the plan's workflow meets anyway: green CI beside a merge, the review beside a merge that reviews first. */
-export function withoutAccepted(text: string, o: { merges: boolean; reviews: boolean }): string {
+/** An item as a wait names it: `#12`, `repo#12`, `owner/repo#12`, or `issue 12`, `PR 12`, `pull request #12`. */
+const WAIT_REF = String.raw`(?:(?:(?:the\s+)?(?:issue|pr|pull\s+request)\s+)?(?:[\w.-]+\/)?[\w.-]*#\d+|(?:the\s+)?(?:issue|pr|pull\s+request)\s+\d+)`;
+/**
+ * The end of a wait clause: only the sentence's end follows, politeness aside, or the comma or "and" a condition stripped before
+ * leaves. Anything more ("on Friday", "and I approve", "is reverted") is more of the condition, which keeps the clause.
+ */
+const CLAUSE_END = String.raw`(?![\w-])(?=(?:\s*(?:,|&|and(?![\w-])))?(?:\s*(?:please|pls|thanks|thank\s+you|thx)(?![\w-]))*\s*(?:$|[.!;:]+(?:\s|$)))`;
+/** A wait for items to land: "after #443", "once lib#12 lands", "only after issue 443 and #450 are merged". */
+const AFTER_ITEMS = new RegExp(String.raw`(?<![\w-])(?:only\s+)?(?:after|once|when|as\s+soon\s+as)\s+(${WAIT_REF}(?:\s*(?:,|\band\b|&)\s*${WAIT_REF})*)(?:\s+(?:(?:has|have)\s+(?:landed|been\s+merged|been\s+closed)|(?:is|are)\s+(?:merged|closed|done|in|landed)|lands?|merges?|closes?|(?:gets?|goes|go)\s+(?:merged|closed|in)))?${CLAUSE_END}`, "gi");
+/** Going on without an item: "without #450", "without waiting for lib#12". */
+const WITHOUT_ITEM = new RegExp(String.raw`(?<![\w-])without\s+(?:waiting\s+(?:for|on)\s+)?(${WAIT_REF})${CLAUSE_END}`, "gi");
+
+type WaitRef = { owner: string | null; repo: string; number: number };
+/** `owner/name` or a bare name ("" when none is written) as its owner (null when not written) and name. */
+const splitRepo = (s: string): { owner: string | null; repo: string } => {
+  const i = s.indexOf("/");
+  return i < 0 ? { owner: null, repo: s } : { owner: s.slice(0, i), repo: s.slice(i + 1) };
+};
+/** The items a wait clause names, as written owner and repo name and number. */
+const waitRefs = (s: string): WaitRef[] =>
+  [...s.matchAll(/(?:((?:[\w.-]+\/)?[\w.-]+)?#|(?:issue|pr|pull\s+request)\s+)(\d+)/gi)].map((m) => ({ ...splitRepo(m[1] ?? ""), number: Number(m[2]) }));
+/**
+ * Whether every item of a wait clause is one of the plan's own (`mine`, as written): the same number and repo, where none written is
+ * `repo`, and the same owner when both have one. A bare name's owner is `owner(name)`; without it only written owners are compared.
+ */
+const allMine = (clause: string, mine: readonly string[], repo: string, owner?: (name: string) => string | null): boolean => {
+  const here = splitRepo(repo);
+  const full = (r: WaitRef): { owner: string | null; repo: string } => {
+    const at = r.repo ? r : here;
+    return { owner: (at.owner ?? (at.repo && owner ? owner(at.repo) : null))?.toLowerCase() ?? null, repo: at.repo.toLowerCase() };
+  };
+  const own = mine.flatMap(waitRefs).map((r) => ({ ...full(r), number: r.number }));
+  const said = waitRefs(clause).map((r) => ({ ...full(r), number: r.number }));
+  return said.length > 0 && said.every((r) => own.some((o) => o.number === r.number && o.repo === r.repo && (o.owner === null || r.owner === null || o.owner === r.owner)));
+};
+
+/**
+ * The text without the conditions the plan meets anyway: green CI beside a merge, the review beside a merge that reviews first, a
+ * wait for exactly the items its after waits for (`after`), and going on without the item its ignore names (`ignore`). `repo`: the
+ * item's, which a bare #n names. `owner`: the owner of a repo named without one, so another owner's same-name repo is not the plan's.
+ */
+export function withoutAccepted(text: string, o: { merges: boolean; reviews: boolean; after?: readonly string[]; ignore?: readonly string[]; repo?: string; owner?: (name: string) => string | null }): string {
   let s = text;
   for (const { re, needs } of ACCEPTED) if (o.merges && (needs === "merge" || o.reviews)) s = s.replace(re, " ");
+  // Again until nothing changes: a wait that ends the sentence only once the clause after it is gone ("after #3 without #4").
+  for (let before = ""; before !== s;) {
+    before = s;
+    if (o.after?.length) s = s.replace(AFTER_ITEMS, (m, refs: string) => (allMine(refs, o.after!, o.repo ?? "", o.owner) ? " " : m));
+    if (o.ignore?.length) s = s.replace(WITHOUT_ITEM, (m, ref: string) => (allMine(ref, o.ignore!, o.repo ?? "", o.owner) ? " " : m));
+  }
   return s;
 }
 
@@ -46,16 +92,21 @@ export function hedged(text: string): boolean {
   return GUARD.test(s) || MEANING_WORDS.test(s) || LATER.test(s) || s.toLowerCase().split(/[^\p{L}']+/u).some((w) => CONDITION.test(w));
 }
 
-// After an entry word's colon a clause about the code is the person's instructions, whatever words it uses ("merge the two layers",
+// After a merge or close colon a clause about the code is the person's instructions, whatever words it uses ("merge the two layers",
 // "we keep both rows"); only a clause about the process counts: the merge, waiting or holding, keeping the item open, a person looking
 // or approving first, or a time. One that clearly puts the merge off ("we'll merge it later", "let me look before it goes in") keeps the
 // work from merging; any other ("then merge", "once CI is green", "don't wait for me") leaves the end open. Code words err toward the
 // process: a clause about code that reads as a wait only keeps the work from merging, and one that reads as anything else runs nothing.
+/** The default branch, as merged into the pull request's branch: "main", "the latest main", "current master", "origin/main", "the base branch". */
+const DEFAULT_BRANCH = String.raw`(?:the\s+)?(?:(?:latest|current|new)\s+)?(?:main|master|trunk|upstream|origin\/[\w./-]+|default\s+branch|base\s+branch|target\s+branch)(?![\w-])`;
+/** After a merge word: a merge of the default branch into the pull request's branch ("merge main", "merging in current main"). */
+const NOT_DEFAULT_BRANCH = String.raw`(?!\s+(?:(?:in|from)\s+)?${DEFAULT_BRANCH})`;
 /**
  * A verb of the process rather than the code; "the review" names what it found. A merge conflict, merge marker or merge commit is code,
- * and so is merging the default branch into the pull request's branch ("merge main first", "merge in the latest default branch").
+ * and so is merging the default branch into the pull request's branch ("merge main first", "merge in the latest default branch",
+ * "after merging current main").
  */
-const PROCESS_WORD = /(?<![\w-])(?:merg(?:e|es|ed|ing)(?!\s+(?:conflicts?|markers?|commits?|base|(?:(?:in|from)\s+)?(?:the\s+)?(?:latest\s+)?(?:main|master|trunk|upstream|origin\/[\w./-]+|default\s+branch|base\s+branch|target\s+branch)(?![\w-])))|land(?:s|ed)?|ship(?:s|ped)?|push(?:es|ed)?|approv(?:e|es|ed|al)|decid(?:e|es|ed)|ping|tell|wait(?:s|ing)?|hold(?:s|ing)?|leave|(?<!(?:the|a|this|that|its|their|our|latest|last)\s+)review(?:s|ed)?|look(?:s|ed)?|check\s+with|goes\s+in|go\s+in|keep\s+(?:it|this|that)\s+open|rush|hurry)(?![\w-])/i;
+const PROCESS_WORD = new RegExp(String.raw`(?<![\w-])(?:merg(?:e|es|ed|ing)(?!\s+(?:conflicts?|markers?|commits?|base))${NOT_DEFAULT_BRANCH}|land(?:s|ed)?|ship(?:s|ped)?|push(?:es|ed)?|approv(?:e|es|ed|al)|decid(?:e|es|ed)|ping|tell|wait(?:s|ing)?|hold(?:s|ing)?|leave|(?<!(?:the|a|this|that|its|their|our|latest|last)\s+)review(?:s|ed)?|look(?:s|ed)?|check\s+with|goes\s+in|go\s+in|keep\s+(?:it|this|that)\s+open|rush|hurry)(?![\w-])`, "i");
 /** A condition word, which is about the process when the checks follow it ("once CI is green"). */
 const PROCESS_CONDITION = /(?<![\w-])(?:as\s+soon\s+as|once|when(?:ever)?|after|before|until|till|if|unless)(?![\w-])(.*)$/i;
 const CHECKS = /(?<![\w-])(?:ci|checks?|green|tests?\s+pass(?:es)?|builds?\s+pass(?:es)?|ready)(?![\w-])/i;
@@ -69,7 +120,7 @@ const COLON_WAIT = new RegExp([
   String.raw`(?<![\w-])hold(?:s|ing)?(?:\s+(?:off|it|this|that|merging|the\s+(?:merge|pr|pull\s+request|merging)|for\s+now|until|till)(?![\w-])|\s*$)`,
   String.raw`(?<![\w-])(?:keep|leave)\s+(?:it|this|that|the\s+(?:pr|pull\s+request|issue))\s+open(?![\w-])`,
   String.raw`(?<![\w-])(?:later|tomorrow|tonight|eventually|someday|sometime|for\s+now|next\s+(?:week|time|release|sprint))(?![\w-])`,
-  String.raw`(?<![\w-])(?:before|until|till|after)\s+(?:.*\s)?(?:merg(?:e|es|ed|ing)|land(?:s|ed|ing)?|(?:goes|go|gets|get)\s+in|releases?|approv(?:e|es|ed|al)|reviews?|reviewed|sign(?:s|ed)?\s+off|i|we|me|us|you|@[\w-]+)(?![\w-])`,
+  String.raw`(?<![\w-])(?:before|until|till|after)\s+(?:.*\s)?(?:merg(?:e|es|ed|ing)${NOT_DEFAULT_BRANCH}|land(?:s|ed|ing)?|(?:goes|go|gets|get)\s+in|releases?|approv(?:e|es|ed|al)|reviews?|reviewed|sign(?:s|ed)?\s+off|i|we|me|us|you|@[\w-]+)(?![\w-])`,
 ].join("|"), "i");
 /** The merge as the process: landing, shipping or going in. */
 const COLON_MERGE = /(?<![\w-])(?:land(?:s|ed)?|ship(?:s|ped)?\s+(?:it|this|that)|(?:goes|go|gets|get)\s+in)(?![\w-])/i;

@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { createServer } from "node:http";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -18,6 +20,8 @@ void [
   same<protocol.HelperStatus, H.HelperStatus>((b) => b), same<H.HelperStatus, protocol.HelperStatus>((b) => b),
   same<protocol.StatusReply, H.StatusReply>((b) => b), same<H.StatusReply, protocol.StatusReply>((b) => b),
   same<protocol.Heartbeat, H.Heartbeat>((b) => b), same<H.Heartbeat, protocol.Heartbeat>((b) => b),
+  same<protocol.SteerMessage, H.SteerMessage>((b) => b), same<H.SteerMessage, protocol.SteerMessage>((b) => b),
+  same<protocol.HeartbeatReply, H.HeartbeatReply>((b) => b), same<H.HeartbeatReply, protocol.HeartbeatReply>((b) => b),
   same<protocol.Machine, H.Machine>((b) => b), same<H.Machine, protocol.Machine>((b) => b),
   same<protocol.LoginStart, H.LoginStart>((b) => b), same<H.LoginStart, protocol.LoginStart>((b) => b),
   same<protocol.LoginStartReply, H.LoginStartReply>((b) => b), same<H.LoginStartReply, protocol.LoginStartReply>((b) => b),
@@ -191,9 +195,96 @@ test("a Claude run that started without one of the call's MCP servers is stopped
   const servers = ["items", "work"];
   assert.equal(helper.claudeMcpProblem(init([{ name: "items", status: "connected" }, { name: "work", status: "pending" }]), servers), null);
   // Claude Code leaves a server it will not load (a reserved name) out of the list, and marks one it could not reach failed.
-  assert.match(helper.claudeMcpProblem(init([{ name: "items", status: "connected" }]), servers) ?? "", /no work tools/);
-  assert.match(helper.claudeMcpProblem(init([{ name: "items", status: "failed" }, { name: "work", status: "connected" }]), servers) ?? "", /no items tools/);
+  const missing = helper.claudeMcpProblem(init([{ name: "items", status: "connected" }]), servers);
+  assert.deepEqual(missing?.servers, ["work"]);
+  assert.match(missing?.problem ?? "", /no work tools/);
+  const both = helper.claudeMcpProblem(init([{ name: "items", status: "failed" }]), servers);
+  assert.deepEqual(both?.servers, ["items", "work"], "every server that is down is named, for the check");
+  assert.match(both?.problem ?? "", /MCP server items failed/);
   assert.equal(helper.claudeMcpProblem(init([]), []), null);
+});
+
+test("the check of an MCP server that did not start says what the server answered, or that it did not", async () => {
+  const answers: Record<string, { status: number, body: string, headers?: Record<string, string> }> = {
+    down: { status: 503, body: "upstream restarting" },
+    gone: { status: 410, body: '{"error":{"message":"the lease is gone"}}' },
+    busy: { status: 429, body: "too many requests", headers: { "retry-after": "17" } },
+    refused: { status: 403, body: '{"error":{"message":"this call has no refused tools"}}' },
+    items: { status: 200, body: '{"jsonrpc":"2.0","id":0,"result":{}}' },
+    login: { status: 200, body: "<html>sign in</html>" },
+  };
+  const seen: { auth?: string, method?: string }[] = [];
+  const srv = createServer((req, res) => {
+    let body = "";
+    req.on("data", (d) => { body += d; });
+    req.on("end", () => {
+      seen.push({ auth: req.headers.authorization, method: (JSON.parse(body) as { method?: string }).method });
+      const a = answers[req.url!.split("/").at(-1)!]!;
+      res.writeHead(a.status, { "content-type": "application/json", ...a.headers });
+      res.end(a.body);
+    });
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+  try {
+    const down = await helper.probeMcp(base, "down", "aclease_probe_secret");
+    assert.match(down.text, /503 upstream restarting/);
+    assert.ok(!down.final && !down.gone);
+    assert.deepEqual(seen[0], { auth: "Bearer aclease_probe_secret", method: "initialize" }, "the request Claude Code starts the server with");
+    assert.ok((await helper.probeMcp(base, "gone", "s")).gone);
+    const busy = await helper.probeMcp(base, "busy", "s");
+    assert.ok(!busy.final && (busy.waitMs ?? 0) > 0, "a rate refusal passes, after the wait it asks for");
+    assert.ok((await helper.probeMcp(base, "refused", "s")).final);
+    const fine = await helper.probeMcp(base, "items", "s");
+    assert.match(fine.text, /^answered/);
+    assert.ok(!fine.final);
+    const login = await helper.probeMcp(base, "login", "s");
+    assert.match(login.text, /proxy/, "a 2xx HTML page is a proxy's, not the server's answer");
+    const stop = new AbortController();
+    stop.abort();
+    assert.equal((await helper.probeMcp(base, "items", "s", 30_000, stop.signal)).status, null, "a stopped check does not wait for an answer");
+  } finally {
+    srv.closeAllConnections();
+    await new Promise((r) => srv.close(r));
+  }
+  const closed = await helper.probeMcp(base, "items", "s");
+  assert.match(closed.text, /^network error: \S/);
+  assert.equal(closed.status, null);
+});
+
+test("a run whose MCP server did not start runs once more, unless the check says that cannot help", async () => {
+  type Run = { unexpected?: string, mcpDown?: string[], stderr: string, gone: boolean, stopped: boolean, n?: number };
+  const down: Run = { unexpected: "the harness has no items tools: MCP server items failed", mcpDown: ["items"], stderr: "MCP error -32000", gone: false, stopped: false };
+  const up: Run = { stderr: "", gone: false, stopped: false };
+  const check = (c: Partial<H.McpCheck>): H.McpCheck => ({ text: "HTTP 503 upstream restarting", status: 503, gone: false, final: false, waitMs: null, ...c });
+  const attempt = async (runs: Run[], checks: H.McpCheck[], o: { again?: boolean, before?: () => string | null } = {}) => {
+    let started = 0, checked = 0;
+    const waits: number[] = [];
+    const out = await helper.runWithMcpRetry(async () => ({ ...runs[started++]!, n: started }), async () => checks[checked++] ?? checks.at(-1)!, { again: o.again ?? true, ...(o.before && { before: o.before }), wait: async (ms) => { waits.push(ms); } });
+    return { out, started, waits };
+  };
+  const recovered = await attempt([down, up], [check({})]);
+  assert.equal(recovered.started, 2);
+  assert.ok("r" in recovered.out && recovered.out.r.n === 2, "the second run's result goes on");
+  const twice = await attempt([down, down], [check({}), check({ text: "answered in 40 ms", status: 200 })]);
+  assert.equal(twice.started, 2);
+  assert.ok("fail" in twice.out);
+  assert.match("fail" in twice.out ? twice.out.fail : "", /no items tools.*failed twice.*answered in 40 ms.*MCP error -32000.*first .*HTTP 503 upstream restarting/);
+  const forbidden = await attempt([{ ...up, unexpected: "unexpected tool: Bash" }, up], [check({})]);
+  assert.equal(forbidden.started, 1, "a forbidden tool never starts the harness again");
+  const gone = await attempt([down, up], [check({ status: 410, gone: true })]);
+  assert.equal(gone.started, 1);
+  assert.ok("gone" in gone.out);
+  const refused = await attempt([down, up], [check({ text: "HTTP 403 this call has no items tools", status: 403, final: true })]);
+  assert.equal(refused.started, 1);
+  assert.match("fail" in refused.out ? refused.out.fail : "", /HTTP 403/);
+  const resumed = await attempt([down, up], [check({})], { again: false });
+  assert.equal(resumed.started, 1, "a resumed session is not started again");
+  assert.match("fail" in resumed.out ? resumed.out.fail : "", /HTTP 503/);
+  const held = await attempt([down, up], [check({})], { before: () => "the login expires" });
+  assert.deepEqual([held.started, "held" in held.out && held.out.held], [1, "the login expires"]);
+  const busy = await attempt([down, up], [check({ status: 429, waitMs: 20_000 })]);
+  assert.ok(busy.waits[0]! >= 20_000 && busy.started === 2, "a rate refusal's wait is kept before the second start");
 });
 
 test("only audited Codex versions run, and a tool outside the call's MCP servers and view_image fails the call", () => {
@@ -336,7 +427,7 @@ const CLAUDE_USAGE = {
   ],
 };
 
-test("readiness from plan usage: claims only above the reserve in every window, holds on anything unknown or stale, and a local reserve only raises", () => {
+test("readiness from plan usage: claims only above the reserve in every window, holds on anything unknown or stale, and the server's reserve is the only one", () => {
   const now = Date.parse("2026-11-19T20:00:00Z");
   const r20 = { fiveHour: 20, weekly: 20 };
   const claude = helper.parseClaudeUsage(CLAUDE_USAGE, ["opus", "sonnet", "haiku"], now);
@@ -361,9 +452,9 @@ test("readiness from plan usage: claims only above the reserve in every window, 
   assert.equal(!cv.ok && cv.until, 1796000000 * 1000);
   assert.match(held(helper.quotaVerdict(helper.parseCodexRateLimits({ ...codex, ordinaryUsageAllowed: false }, [], now), { fiveHour: 0, weekly: 0 }, now)), /used up/);
   assert.match(held(helper.quotaVerdict(helper.parseCodexRateLimits({ rateLimits: { primary: { usedPercent: 1, windowDurationMins: 60 } } }, [], now), r20, now)), /60-minute/);
-  // The local reserve only raises the server's; before the server answers, the default holds.
-  assert.deepEqual(helper.effectiveReserve({ fiveHour: 30, weekly: 10 }, { fiveHour: 5, weekly: 40 }), { fiveHour: 30, weekly: 40 });
-  assert.deepEqual(helper.effectiveReserve(undefined, { fiveHour: 0, weekly: 0 }), { fiveHour: 20, weekly: 20 });
+  // The server's reserve applies as sent; before the server answers, the default holds.
+  assert.deepEqual(helper.effectiveReserve({ fiveHour: 30, weekly: 10 }), { fiveHour: 30, weekly: 10 });
+  assert.deepEqual(helper.effectiveReserve(undefined), { fiveHour: 20, weekly: 20 });
   // A pause outranks recovered headroom; a park without a trusted time ends with a passing reading taken after it.
   const ok = { ok: true } as const;
   assert.equal(helper.quotaReadiness({ pause: { until: now + 60_000, at: now }, verdict: ok, readingAt: now, now }).readiness, "paused");
@@ -430,4 +521,268 @@ test("the slots run up to Max calls at once, and a lowered limit lets running ca
   stop.abort();
   ends.shift()!();
   await slots.done;
+});
+
+test("on macOS the runner keeps the Mac awake from the first running call to the end of the last, and never on other platforms", () => {
+  type Fake = EventEmitter & { pid?: number, killed?: NodeJS.Signals, args: string[], kill: (sig?: NodeJS.Signals) => boolean };
+  const started: Fake[] = [];
+  let nextPid = 500;
+  const start = (_bin: string, args: string[]) => {
+    const c: Fake = Object.assign(new EventEmitter(), { pid: nextPid++, args, kill(this: Fake, sig?: NodeJS.Signals) { this.killed = sig ?? "SIGTERM"; return true; } });
+    started.push(c);
+    return c;
+  };
+  const notes: unknown[] = [];
+  const mac = helper.stayAwake({ platform: "darwin", pid: 4242, start, log: () => {}, note: (h) => notes.push(h) });
+  mac.acquire();
+  mac.acquire();
+  assert.equal(started.length, 1, "two running calls share one caffeinate");
+  const args = started[0]!.args;
+  for (const f of ["-i", "-s", "-w"]) assert.ok(args.includes(f), `caffeinate gets ${f}`);
+  assert.equal(args[args.indexOf("-w") + 1], "4242", "caffeinate ends with the runner");
+  assert.ok(!args.includes("-d"), "the display may still sleep");
+  assert.ok(mac.held());
+  mac.release();
+  assert.ok(mac.held() && started[0]!.killed === undefined, "one call still runs");
+  mac.release();
+  assert.ok(!mac.held() && started[0]!.killed !== undefined, "the last call's end lets the Mac sleep");
+  assert.equal(notes.at(-1), null);
+  mac.acquire();
+  assert.equal(started.length, 2, "the next call holds it again");
+  // caffeinate exiting on its own: the hold is gone, and the next call to start, even while another still runs, starts another.
+  started[1]!.emit("exit", 1, null);
+  assert.ok(!mac.held());
+  mac.acquire();
+  assert.equal(started.length, 3, "a busy runner holds again at its next call");
+  assert.ok(mac.held());
+  mac.release();
+  assert.ok(mac.held(), "one call still runs");
+  mac.release();
+  assert.ok(!mac.held());
+  mac.acquire();
+  assert.equal(started.length, 4);
+  mac.stop();
+  assert.ok(!mac.held() && started[3]!.killed !== undefined, "stopping the runner ends the hold");
+
+  const linux = helper.stayAwake({ platform: "linux", start, log: () => {} });
+  linux.acquire();
+  assert.equal(started.length, 4, "other platforms start nothing");
+  assert.ok(!linux.held());
+
+  // A caffeinate that cannot start: calls run on without the hold, and it is logged.
+  const said: string[] = [];
+  const throws = helper.stayAwake({ platform: "darwin", start: () => { throw new Error("EAGAIN"); }, log: (l) => said.push(l) });
+  assert.doesNotThrow(() => throws.acquire());
+  assert.ok(!throws.held() && said.length > 0);
+  const noPid = helper.stayAwake({ platform: "darwin", start: (_b, a) => { const c = start(_b, a); delete c.pid; return c; }, log: (l) => said.push(l) });
+  noPid.acquire();
+  const failed = started.at(-1)!;
+  const before = said.length;
+  failed.emit("error", new Error("spawn /usr/bin/caffeinate ENOENT"));
+  assert.ok(!noPid.held() && said.length > before, "a spawn error is logged and nothing is held");
+});
+
+const FAKE_CLAUDE = new URL("../scripts/fake-claude.mjs", import.meta.url).pathname;
+
+test("a steerable run takes the prompt as its first user message and a steer message as a further one before its result", async () => {
+  const b: H.TaskBundle = { callId: 1, promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 60, maxTurns: 10, stdin: "review the PR", system: null, mounts: [], mcpServers: [], keepSession: false, transcriptAfter: true, steer: true,
+    hints: { claude: { args: ["-p", "--model", "opus", "--output-format", "stream-json", "--verbose"] } } };
+  const acks: number[] = [];
+  let attached = false;
+  // The heartbeats hand over one message after the spawn, as a reply would.
+  const beat = {
+    gone: new AbortController().signal, running() {}, progress() {},
+    onSteer(fn: (m: H.SteerMessage) => void) { attached = true; setTimeout(() => fn({ seq: 1, text: "The PR has a new head: review that one.", by: "bob" }), 100); return () => { attached = false; }; },
+    ack(seq: number) { acks.push(seq); },
+  };
+  const args = [FAKE_CLAUDE, ...helper.withStreamInput(b.hints.claude!.args)];
+  const r = await helper.harness({ cmd: process.execPath, args, env: { ...process.env, FAKE_CLAUDE_STEER_WAIT: "1" } as Record<string, string> }, b, beat, undefined, helper.claudeAdapter, "", null, 30_000);
+  assert.equal(r.code, 0, r.stderr);
+  const reply = helper.claudeAdapter.parse(r.stdout, "opus");
+  assert.ok(reply.ok);
+  const report = JSON.parse(reply.text) as { promptChars: number; steered: string[] };
+  assert.equal(report.promptChars, b.stdin.length, "the prompt came as the first user message");
+  assert.deepEqual(report.steered, ["The PR has a new head: review that one."]);
+  assert.deepEqual(acks, [1]);
+  assert.ok(!attached, "the run's end detaches it from the heartbeats");
+  const events = [...r.events.head, ...r.events.tail].map((l) => (JSON.parse(l) as { event: { type: string; steer?: { seq: number; by: string } } }).event);
+  const steered = events.findIndex((e) => e.type === "user" && e.steer?.by === "bob");
+  const result = events.findIndex((e) => e.type === "result");
+  assert.ok(steered >= 0 && steered < result, "the transcript shows the steer message, with its sender, before the result");
+});
+
+const steerBundle = (): H.TaskBundle => ({ callId: 1, promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 60, idleSeconds: 1, maxTurns: 10, stdin: "review the PR", system: null, mounts: [], mcpServers: [], keepSession: false, steer: true,
+  hints: { claude: { args: ["-p", "--model", "opus", "--output-format", "stream-json", "--verbose"] } } });
+const quietBeat = () => ({ gone: new AbortController().signal, running() {}, progress() {}, onSteer() { return () => {}; }, ack() {} });
+
+/** A second copy of the helper with its time windows scaled (AUTOCRAFT_REMOTE_TIME_SCALE is read as the module loads). */
+async function scaledHelper(scale: string): Promise<typeof helper> {
+  const before = process.env.AUTOCRAFT_REMOTE_TIME_SCALE;
+  process.env.AUTOCRAFT_REMOTE_TIME_SCALE = scale;
+  try { return await import(`${new URL("../worker/autocraft.mjs", import.meta.url).href}?scale=${scale}`) as typeof helper; }
+  finally { if (before === undefined) delete process.env.AUTOCRAFT_REMOTE_TIME_SCALE; else process.env.AUTOCRAFT_REMOTE_TIME_SCALE = before; }
+}
+/** Runs the fake claude as a steering run that gets one steer message. */
+async function steeredRun(h: typeof helper, idleSeconds: number, env: Record<string, string>) {
+  const b = { ...steerBundle(), idleSeconds };
+  const acks: number[] = [];
+  const beat = { ...quietBeat(), onSteer(fn: (m: H.SteerMessage) => void) { setTimeout(() => fn({ seq: 1, text: "one more thing", by: "bob" }), 100); return () => {}; }, ack(seq: number) { acks.push(seq); } };
+  const args = [FAKE_CLAUDE, ...h.withStreamInput(b.hints.claude!.args)];
+  const r = await h.harness({ cmd: process.execPath, args, env: { ...process.env, FAKE_CLAUDE_STEER_WAIT: "1", ...env } as Record<string, string> }, b, beat, undefined, h.claudeAdapter, "", null, 30_000);
+  const reply = h.claudeAdapter.parse(r.stdout, "opus");
+  assert.ok(reply.ok, reply.error ?? "no reply");
+  assert.deepEqual(acks, [1]);
+  return { r, report: JSON.parse(reply.text) as { steered?: string[] } };
+}
+
+test("a further turn that answers a steer message after the first result is not cut off by the exit grace", async () => {
+  const h = await scaledHelper("0.1");
+  const { r, report } = await steeredRun(h, 20, { FAKE_CLAUDE_LATER_TURN: String(h.STEER_EXIT_GRACE_MS * 3) });
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(report.steered, ["one more thing"], "the later turn's result is the answer");
+});
+
+test("the progress limit holds while a later turn runs", async () => {
+  const { r } = await steeredRun(helper, 5, { FAKE_CLAUDE_LATER_TURN: "20000" });
+  assert.equal(r.timedOut, true, r.stderr);
+  assert.equal(r.limit, "idle");
+});
+
+test("a steered run that answers and does not exit is stopped without a limit, and its answer stands", async () => {
+  const { r, report } = await steeredRun(helper, 5, { FAKE_CLAUDE_LINGER: "1" });
+  assert.equal(r.timedOut, false, r.stderr);
+  assert.equal(r.limit, undefined);
+  assert.deepEqual(report.steered, ["one more thing"]);
+});
+
+test("a steering run that answers and does not exit is stopped without a limit, and its answer stands", async () => {
+  const helper = await scaledHelper("1");
+  const b = { ...steerBundle(), idleSeconds: 4 };
+  assert.ok(b.idleSeconds * 1000 < helper.STEER_EXIT_GRACE_MS, "the progress limit would end the run first");
+  const cap = 30_000, began = Date.now();
+  const args = [FAKE_CLAUDE, ...helper.withStreamInput(b.hints.claude!.args)];
+  const r = await helper.harness({ cmd: process.execPath, args, env: { ...process.env, FAKE_CLAUDE_LINGER: "1" } as Record<string, string> }, b, quietBeat(), undefined, helper.claudeAdapter, "", null, cap);
+  assert.ok(Date.now() - began < cap, "it ended before the cap");
+  assert.equal(r.timedOut, false, r.stderr);
+  assert.equal(r.limit, undefined);
+  const reply = helper.claudeAdapter.parse(r.stdout, "opus");
+  assert.ok(reply.ok, reply.error ?? "no reply");
+  assert.equal((JSON.parse(reply.text) as { promptChars: number }).promptChars, b.stdin.length);
+});
+
+test("a steering run whose harness writes its result only once stdin ends gets stdin closed at the end of its turn", async () => {
+  const b = { ...steerBundle(), idleSeconds: 20 };
+  const cap = 30_000, began = Date.now();
+  const args = [FAKE_CLAUDE, ...helper.withStreamInput(b.hints.claude!.args)];
+  const r = await helper.harness({ cmd: process.execPath, args, env: { ...process.env, FAKE_CLAUDE_RESULT_AT_EOF: "1" } as Record<string, string> }, b, quietBeat(), undefined, helper.claudeAdapter, "", null, cap);
+  assert.ok(Date.now() - began < b.idleSeconds * 1000, "it ended well before the progress limit");
+  assert.equal(r.timedOut, false, r.stderr);
+  assert.equal(r.limit, undefined);
+  assert.equal(r.code, 0, "the harness exited by itself once stdin closed");
+  const reply = helper.claudeAdapter.parse(r.stdout, "opus");
+  assert.ok(reply.ok, reply.error ?? "no reply");
+});
+
+test("a steering run whose turn ends with stop_sequence and whose result waits for stdin to end gets stdin closed and an ok reply", async () => {
+  const b = { ...steerBundle(), idleSeconds: 20 };
+  const cap = 30_000, began = Date.now();
+  const args = [FAKE_CLAUDE, ...helper.withStreamInput(b.hints.claude!.args)];
+  const env = { ...process.env, FAKE_CLAUDE_RESULT_AT_EOF: "1", FAKE_CLAUDE_STOP_REASON: "stop_sequence" } as Record<string, string>;
+  const r = await helper.harness({ cmd: process.execPath, args, env }, b, quietBeat(), undefined, helper.claudeAdapter, "", null, cap);
+  assert.ok(Date.now() - began < b.idleSeconds * 1000, "it ended well before the progress limit");
+  assert.equal(r.timedOut, false, r.stderr);
+  assert.equal(r.limit, undefined);
+  assert.equal(r.code, 0, "the harness exited by itself once stdin closed");
+  const reply = helper.claudeAdapter.parse(r.stdout, "opus");
+  assert.ok(reply.ok, reply.error ?? "no reply");
+});
+
+test("a steering run whose harness gives no stop_reason and holds its result until stdin ends submits once its turn goes quiet", async () => {
+  const h = await scaledHelper("0.1");
+  const b = { ...steerBundle(), idleSeconds: 60 };
+  const began = Date.now();
+  const args = [FAKE_CLAUDE, ...h.withStreamInput(b.hints.claude!.args)];
+  // The turn's first text is followed by a tool call and a pause longer than the quiet window: the tool call must cancel it.
+  const env = { ...process.env, FAKE_CLAUDE_TURN_MS: String(h.STEER_TURN_QUIET_MS + 1000) } as Record<string, string>;
+  const r = await h.harness({ cmd: process.execPath, args, env }, b, quietBeat(), undefined, h.claudeAdapter, "", null, 90_000);
+  assert.ok(Date.now() - began < b.idleSeconds * 1000, "it ended well before the progress limit");
+  assert.equal(r.timedOut, false, r.stderr);
+  assert.equal(r.limit, undefined);
+  assert.equal(r.code, 0, "the harness exited by itself once stdin closed");
+  const reply = h.claudeAdapter.parse(r.stdout, "opus");
+  assert.ok(reply.ok, reply.error ?? "no reply");
+  assert.equal((JSON.parse(reply.text) as { inputEndedEarly: boolean }).inputEndedEarly, false, "stdin stayed open while the turn still ran");
+});
+
+test("a later turn answering a steer message written before the quiet close is not cut off", async () => {
+  const h = await scaledHelper("0.1");
+  const b = { ...steerBundle(), idleSeconds: 20 };
+  const acks: number[] = [];
+  const beat = { ...quietBeat(), onSteer(fn: (m: H.SteerMessage) => void) { setTimeout(() => fn({ seq: 1, text: "one more thing", by: "bob" }), 100); return () => {}; }, ack(seq: number) { acks.push(seq); } };
+  const args = [FAKE_CLAUDE, ...h.withStreamInput(b.hints.claude!.args)];
+  const env = { ...process.env, FAKE_CLAUDE_LATER_TURN: String(h.STEER_EXIT_GRACE_MS * 3) } as Record<string, string>;
+  const r = await h.harness({ cmd: process.execPath, args, env }, b, beat, undefined, h.claudeAdapter, "", null, 30_000);
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(acks, [1]);
+  const reply = h.claudeAdapter.parse(r.stdout, "opus");
+  assert.ok(reply.ok, reply.error ?? "no reply");
+  assert.deepEqual((JSON.parse(reply.text) as { steered?: string[] }).steered, ["one more thing"], "the later turn's result is the answer");
+});
+
+test("a quiet text of the main session may end a steering run's turn, and any assistant or user line shows it still at work", () => {
+  const line = (o: Record<string, unknown>, content: unknown[], stop: string | null = null) => JSON.stringify({ type: "assistant", ...o, message: { role: "assistant", content, stop_reason: stop } });
+  const text = [{ type: "text", text: "Done." }];
+  const toolResult = JSON.stringify({ type: "user", parent_tool_use_id: null, message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_1", content: "ok" }] } });
+  assert.ok(helper.claudeSteer.turnQuiet(line({ parent_tool_use_id: null }, text)));
+  assert.ok(!helper.claudeSteer.turnQuiet(line({ parent_tool_use_id: "toolu_1" }, text)), "a subagent's text");
+  assert.ok(!helper.claudeSteer.turnQuiet(line({ parent_tool_use_id: null }, [...text, { type: "tool_use", id: "toolu_2", name: "Read", input: {} }])), "a text with a tool call");
+  assert.ok(!helper.claudeSteer.turnQuiet(toolResult), "a tool result");
+  assert.ok(helper.claudeSteer.turnBusy(line({ parent_tool_use_id: null }, text)));
+  assert.ok(helper.claudeSteer.turnBusy(toolResult));
+  assert.ok(!helper.claudeSteer.turnBusy(JSON.stringify({ type: "system", subtype: "status" })), "a system notice");
+  assert.ok(!helper.claudeSteer.turnBusy(JSON.stringify({ type: "result", subtype: "success", result: "x" })), "a result");
+});
+
+test("only the main session's final stop reasons end a steering run's turn", () => {
+  const line = (o: Record<string, unknown>, stop: string | null) => JSON.stringify({ type: "assistant", ...o, message: { role: "assistant", content: [{ type: "text", text: "x" }], stop_reason: stop } });
+  for (const stop of ["end_turn", "stop_sequence", "max_tokens", "refusal"]) {
+    assert.ok(helper.claudeSteer.turnEnded(line({ parent_tool_use_id: null }, stop)), `the main session's ${stop}`);
+    assert.ok(!helper.claudeSteer.turnEnded(line({ parent_tool_use_id: "toolu_1" }, stop)), `a subagent's ${stop}`);
+  }
+  assert.ok(!helper.claudeSteer.turnEnded(line({ parent_tool_use_id: null }, "tool_use")), "a turn that waits on a tool");
+  assert.ok(!helper.claudeSteer.turnEnded(line({ parent_tool_use_id: null }, "pause_turn")), "a paused turn");
+  assert.ok(!helper.claudeSteer.turnEnded(line({ parent_tool_use_id: null }, null)), "no stop reason");
+});
+
+test("a steer message the harness's stdin did not take is neither acknowledged nor recorded, and stays with the heartbeats", async () => {
+  const b: H.TaskBundle = { callId: 1, promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 60, maxTurns: 10, stdin: "review the PR", system: null, mounts: [], mcpServers: [], keepSession: false, transcriptAfter: true, steer: true,
+    hints: { claude: { args: ["-p", "--model", "opus", "--output-format", "stream-json", "--verbose"] } } };
+  const acks: number[] = [], taken: boolean[] = [];
+  // The harness does not start: the message handed over right after the spawn finds no process to write to.
+  const beat = {
+    gone: new AbortController().signal, running() {}, progress() {},
+    onSteer(fn: (m: H.SteerMessage) => boolean) { taken.push(fn({ seq: 1, text: "too late", by: "bob" })); return () => {}; },
+    ack(seq: number) { acks.push(seq); },
+  };
+  const r = await helper.harness({ cmd: "/nonexistent/claude-for-steer-test", args: [], env: {} }, b, beat, undefined, helper.claudeAdapter, "", null, 30_000);
+  assert.notEqual(r.code, 0);
+  assert.deepEqual(taken, [false], "the listener did not take it, so the heartbeats keep it for the next start");
+  assert.deepEqual(acks, []);
+  assert.ok(![...r.events.head, ...r.events.tail].some((l) => l.includes("too late")), "the transcript does not show a message the agent never got");
+});
+
+test("a run that cannot be steered gets its prompt as plain stdin, and only a Claude claim says it steers", async () => {
+  const b: H.TaskBundle = { callId: 1, promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 60, maxTurns: 10, stdin: "review the PR", system: null, mounts: [], mcpServers: [], keepSession: false, hints: {} };
+  const r = await helper.harness({ cmd: process.execPath, args: [FAKE_CLAUDE, "-p"], env: { ...process.env } as Record<string, string> }, b, null, undefined, helper.claudeAdapter, "", null, 30_000);
+  assert.equal((JSON.parse(helper.claudeAdapter.parse(r.stdout, "opus").text) as { promptChars: number }).promptChars, b.stdin.length);
+  assert.deepEqual(helper.claimSteer(helper.claudeAdapter), { steer: true });
+  assert.deepEqual(helper.claimSteer(helper.codexAdapter), {}, "Codex has no way to take input mid-run here");
+  assert.deepEqual(helper.withStreamInput(["-p", "--input-format", "text", "--model", "opus"]), ["-p", "--input-format", "stream-json", "--model", "opus"]);
+});
+
+test("a heartbeat reply's steer messages are new only above the last seen seq", () => {
+  const reply = { ok: true, steer: [{ seq: 2, text: "b", by: "x" }, { seq: 1, text: "a", by: "x" }, { seq: 3, text: "", by: "x" }, { seq: "4", text: "d", by: "x" }] };
+  assert.deepEqual(helper.newSteers(reply, 0).map((m) => m.seq), [1, 2], "oldest first, malformed ones left out");
+  assert.deepEqual(helper.newSteers(reply, 1).map((m) => m.seq), [2]);
+  assert.deepEqual(helper.newSteers({ ok: true }, 0), []);
 });

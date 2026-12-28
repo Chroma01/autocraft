@@ -8,8 +8,9 @@ import { after, before, describe, test } from "node:test";
 import type { RunnersReply } from "../web/src/api/types.ts";
 import { addLogin, setWorkspaces } from "../src/access.ts";
 import { splitRunnerTokens } from "../src/db.ts";
+import { STDIN_MAX_BYTES } from "../src/build/workspace-tool-specs.ts";
 import { apiRoutes } from "../src/dash/api/index.ts";
-import { createToken } from "../src/dash/mcp/tokens.ts";
+import { callerOfRequest, createToken } from "../src/dash/mcp/tokens.ts";
 import { loadConfig } from "../src/dash/server/config.ts";
 import { randomToken, sha256hex } from "../src/dash/server/crypto.ts";
 import { startServer, SUBMIT_BODY_LIMIT } from "../src/dash/server/index.ts";
@@ -21,6 +22,7 @@ import { PROTOCOL_VERSION, ROUTES, type LoginStartReply, type PendingRunnerLogin
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { sqliteOnly } from "./test-db.ts";
+import { grantWrite } from "./helpers/writers.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "runner-credentials-"));
@@ -74,6 +76,7 @@ describe("over HTTP", async () => {
   let close: () => Promise<void>;
   before(async () => {
     await addLogin(db, "cli", "maint", "maintainer", null);
+    await grantWrite(db, "maint");
     await addLogin(db, "cli", "watcher", "viewer", null);
     await addLogin(db, "cli", "boss", "operator", null);
     const config = loadConfig({ AUTOCRAFT_DEV_AUTH: "1", AUTOCRAFT_LISTEN: "127.0.0.1:0", AUTOCRAFT_DB: file, AUTOCRAFT_DEV_PERMS: perms });
@@ -94,8 +97,8 @@ describe("over HTTP", async () => {
   const claimBody = () => ({ requestId: `req-${randomToken(8)}`, protocol: PROTOCOL_VERSION, helperVersion: "1.3.0", harness: "claude", harnessVersion: "2.1", tiers: { top: "opus" } });
   const claim = (bearer: string) => post(ROUTES.claim, claimBody(), bearer);
   const poll = async (credential: string) => (await post(ROUTES.loginPoll, {}, credential)).body.state;
-  const start = async (credential: string, scopes?: { agent?: boolean; answer?: boolean }) => {
-    const r = await post(ROUTES.loginStart, { credentialHash: sha256hex(credential), label: "laptop", machine: { hostname: "box1", platform: "linux", arch: "x64" }, helperVersion: "1.3.0", ...(scopes && { scopes }) });
+  const start = async (credential: string, scopes?: { agent?: boolean; answer?: boolean }, runner?: boolean) => {
+    const r = await post(ROUTES.loginStart, { credentialHash: sha256hex(credential), label: "laptop", machine: { hostname: "box1", platform: "linux", arch: "x64" }, helperVersion: "1.3.0", ...(scopes && { scopes }), ...(runner && { runner }) });
     assert.equal(r.status, 200, JSON.stringify(r.body));
     return r.body as unknown as LoginStartReply;
   };
@@ -143,16 +146,18 @@ describe("over HTTP", async () => {
     assert.equal((await mcp(connector)).status, 200);
     const noAgent = await mcp(runner);
     assert.equal(noAgent.status, 403);
-    assert.match(String((noAgent.body.error as { message: string }).message), /tick Agent access/);
+    assert.match(String((noAgent.body.error as { message: string }).message), /turn on Agent access in its row under Task Runners/);
   });
 
-  test("with the workspaces permission an operator grants, a tool call of a credential that sends commands may carry a patch of up to 1 MiB, past the dashboard's usual body cap", async () => {
+  test("with the workspaces permission, which a maintainer has by default, a tool call of a credential that sends commands may carry a patch at the workspace limit that JSON escaping doubles, past the dashboard's usual body cap", async () => {
     const commands = (await createToken(db, "maint", "patcher", { canAnswer: true })).token;
     const large = (token: string) => post("/mcp", { jsonrpc: "2.0", id: 1, method: "ping", params: { pad: "x".repeat(100 * 1024) } }, token);
-    assert.equal((await large(commands)).status, 413, "no permission yet");
-    const open = async () => await post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "workspace_open", arguments: { repo: "app", patch: "+".repeat(900 * 1024) } } }, commands);
+    const open = async () => await post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "workspace_open", arguments: { repo: "app", patch: "\t".repeat(STDIN_MAX_BYTES - 1) } } }, commands);
+    // Turned off, the usual cap holds; turned back on, a credential made before reaches the tool.
+    await setWorkspaces(db, "cli", "maint", false);
+    assert.equal((await large(commands)).status, 413, "turned off");
     assert.equal(await setWorkspaces(db, "cli", "maint", true), true);
-    // The tool refuses the arguments; the point is that the body reaches it instead of a 413, for a credential made before the grant.
+    // The tool refuses the arguments; the point is that the body reaches it instead of a 413.
     const r = await open();
     assert.equal(r.status, 200, JSON.stringify(r.body).slice(0, 300));
     assert.equal((r.body.result as { isError?: boolean }).isError, true);
@@ -189,6 +194,33 @@ describe("over HTTP", async () => {
     const list = await maint<RunnersReply>("POST", "/api/runners/approve", { code: userCode, agent: true, answer: true });
     assert.ok(list.runners.some((r) => r.label === "laptop" && r.agent && r.answer));
     assert.ok((await toolNames(credential)).includes("command"));
+  });
+
+  test("a maintainer adds a Task Runner on the dashboard and is shown its credential once; a viewer cannot add one", async () => {
+    await (await signedIn("watcher"))("POST", "/api/runners/add", { label: "spare", agent: false, answer: false }, 403);
+    const maint = await signedIn("maint");
+    const made = await maint<RunnersReply & { id: number; token: string }>("POST", "/api/runners/add", { label: "rack", agent: false, answer: true });
+    const caller = await callerOfRequest(db, { authorization: `Bearer ${made.token}` }, null);
+    assert.ok(caller && caller.kind === "runner" && caller.taskRunner, "the credential is a Task Runner's, not a CLI login's");
+    assert.equal(caller.login, "maint");
+    assert.equal((await claim(made.token)).status, 200);
+    assert.ok(made.runners.some((r) => r.tokenId === made.id && r.taskRunner && r.answer && !r.agent));
+    assert.ok(!JSON.stringify(await maint<RunnersReply>("GET", "/api/runners")).includes(made.token), "the list never shows it again");
+  });
+
+  test("a CLI login is listed apart from Task Runners and gets its commands switch; a Task Runner's login is listed as one", async () => {
+    const cli = `acrun_${randomToken(32)}`, runner = `acrun_${randomToken(32)}`;
+    const a = await start(cli), b = await start(runner, undefined, true);
+    const maint = await signedIn("maint");
+    assert.equal((await maint<PendingRunnerLogin>("GET", `/api/runners/pending?code=${a.userCode}`)).runner, false);
+    assert.equal((await maint<PendingRunnerLogin>("GET", `/api/runners/pending?code=${b.userCode}`)).runner, true);
+    await maint("POST", "/api/runners/approve", { code: a.userCode, label: "kind-cli", agent: true, answer: false });
+    const list = await maint<RunnersReply>("POST", "/api/runners/approve", { code: b.userCode, label: "kind-runner", agent: true, answer: false });
+    const row = (label: string) => list.runners.find((r) => r.label === label)!;
+    assert.deepEqual([row("kind-cli").taskRunner, row("kind-runner").taskRunner], [false, true]);
+    assert.ok(!(await toolNames(cli)).includes("command"));
+    await maint("POST", "/api/runners/scopes", { id: row("kind-cli").tokenId, agent: true, answer: true });
+    assert.ok((await toolNames(cli)).includes("command"));
   });
 
   test("device login: the runner starts, a maintainer looks up the code and approves, the runner polls and claims", async () => {

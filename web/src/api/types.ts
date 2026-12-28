@@ -1,9 +1,17 @@
 // Wire types for the dashboard API. They mirror the server's tables
 // (docs/dashboard-spec.md, Data) in camelCase.
 
-import type { UserSettings, UserSettingsReply } from "../../../src/remote/protocol.ts";
+import type { RunnersReply, UserSettings, UserSettingsReply } from "../../../src/remote/protocol.ts";
 import type { DiffLine } from "../../../src/prompts/diff.ts";
 export type RepoName = string;
+
+/** GET /api/repos/owners: by repo key, each visible repo's owner and its `owner/name` on GitHub, for repos with a known owner. */
+export interface RepoNames {
+  owners: Record<RepoName, string>;
+  slugs: Record<RepoName, string>;
+  /** The home owner, whose repos a bare name means; null when none is set. */
+  home: string | null;
+}
 
 export interface ItemRef {
   repo: RepoName;
@@ -89,12 +97,15 @@ export interface Progress {
   mainCi: MainCiSummary;
 }
 
-/** CI on a repo's default branch: red = a gate check failed; optional = only optional checks failed; none = no checks. */
-export type MainCiState = "green" | "red" | "optional" | "running" | "none";
+/**
+ * CI on a repo's default branch: red = a gate check failed; optional = only optional checks failed; superseded = the run ended
+ * untested because a newer commit became the tip; none = no checks.
+ */
+export type MainCiState = "green" | "red" | "optional" | "running" | "superseded" | "none";
 export type MainCiSummary = Record<MainCiState, number>;
 export interface MainCiRepo {
   repo: RepoName;
-  /** What the branch counts as: red also while the newest head's checks run after a red head. */
+  /** What the branch counts as: red also while the newest head's checks run, or its run was superseded, after a red head. */
   state: MainCiState;
   /** The newest head's own state. */
   headState: MainCiState;
@@ -113,7 +124,7 @@ export interface MainCiRepo {
   /** What AutoCraft is doing about the red head ("rerunning failed jobs", "asked an operator", "needs a fix", ...); null when nothing. */
   autocraft: string | null;
 }
-/** GET /api/main-ci: red first, then optional, running, none, green; each group by name. */
+/** GET /api/main-ci: red first, then optional, running, superseded, none, green; each group by name. */
 export interface MainCi {
   summary: MainCiSummary;
   repos: MainCiRepo[];
@@ -128,6 +139,10 @@ export interface User {
   writeRepos: RepoName[];
   /** repos the user runs: an operator on every repo, a maintainer where GitHub grants write; per-repo and per-item actions (commands, hold, releases, areas) show for these */
   runRepos: RepoName[];
+  /** the user's level on each repo it sees */
+  levels: Record<RepoName, "read" | "write">;
+  /** agent tokens, CLI logins and Task Runners; `reason` says why they are not held */
+  credentials: { held: boolean; reason: string | null };
 }
 export type InferenceTier = "top" | "mid" | "small";
 export type InferenceEffort = "low" | "medium" | "high" | "xhigh" | "max";
@@ -156,7 +171,10 @@ export interface Contributor {
   overrideNote?: string | null;
   overrideBy: string | null;
   overrideAt: string | null;
+  /** Merged PRs a person was behind: merged on GitHub by a person, or by AutoCraft on a person's approval or command. */
   merged: number;
+  /** Merged PRs AutoCraft merged on the automatic merge rule's approval alone: left out of `merged` and the rate. */
+  ruleMerged: number;
   closedUnmerged: number;
   open: number;
   /** merged / (merged + closed unmerged); null with no finished PRs */
@@ -224,18 +242,41 @@ export interface RepoLabels {
   conflicts: number;
 }
 
-/**
- * A repo's switch for automatic work (GET /api/repos/:repo/switch; POST with `{ on }` answers the same). On: AutoCraft also works the
- * items nobody started there (triage, reviews, fixes, the automatic merge rule); off: only what people start, approve or command runs.
- */
-export interface RepoSwitch {
-  repo: RepoName;
+/** A repo's switches. AutoCraft Enabled (`enabled`): off, AutoCraft starts and writes nothing in the repo. Merge train (`train`): off,
+ * nothing lands in the repo and merge commands are refused; it is the repo's merge break. Review: triage of new issues and review of pull requests nobody started; off, AutoCraft does
+ * nothing on its own in the repo. Fix: pushes fix-ups, CI fixes and conflict updates on items it works on its own. Merge: takes
+ * eligible pull requests to the merge queue without a merge command. Fix and Merge are off while Review is off. Fix red main
+ * (`mainfix`) works on a red default branch and is independent of the others. */
+export type SwitchName = "enabled" | "train" | "review" | "fix" | "merge" | "mainfix";
+
+export interface SwitchState {
   on: boolean;
   /** who last flipped it; null when nobody has */
   by: string | null;
   at: string | null;
-  /** the viewer may flip it: an operator, or a maintainer with write access to the repo */
+  /** why it is off, when that was given (a merge break's reason) */
+  note?: string;
+}
+
+/** A repo's switches (GET /api/repos/:repo/switch; POST with `{ switch, on }` answers the same). */
+export interface RepoSwitch {
+  repo: RepoName;
+  /** the Review switch */
+  on: boolean;
+  by: string | null;
+  at: string | null;
+  switches: Record<SwitchName, SwitchState>;
+  /** the viewer may flip them: an operator, or a maintainer with write access to the repo */
   mayFlip: boolean;
+}
+
+/** GET /api/repos/:repo/trusted: a person who may send review, investigate and fix-up on the repo's items from GitHub, with no AutoCraft login. */
+export interface TrustedUser {
+  /** The login when they were added; they are matched by `githubId`. */
+  login: string;
+  githubId: number;
+  addedBy: string;
+  addedAt: string;
 }
 
 export interface TrackedRepo {
@@ -256,9 +297,11 @@ export interface TrackedRepo {
   optionalChecks: string[];
   /** Check names seen on the repo's recent PRs and default-branch heads, with each workflow's `<workflow> / *` prefix. */
   seenChecks: string[];
-  /** The repo's switch for automatic work (RepoSwitch). False for repos that are not tracked. */
+  /** The repo's Review switch (RepoSwitch). False for repos that are not tracked. */
   on: boolean;
-  /** Whether the viewer may flip this repo's switch: an operator, or a maintainer with write access to the repo. */
+  /** Each switch's state (RepoSwitch.switches); all off for repos that are not tracked. */
+  switches: Record<SwitchName, boolean>;
+  /** Whether the viewer may flip this repo's switches: an operator, or a maintainer with write access to the repo. */
   canSwitch: boolean;
   /** The caller may change the repo's optional checks and build features (the same rule as canSwitch). */
   canManage: boolean;
@@ -276,6 +319,33 @@ export interface AccessEntry {
   note: string | null;
   /** active sessions */
   sessions: number;
+  /** An operator's limit for the login's live agent workspaces; null: the instance setting. */
+  agentWorkspaces: number | null;
+  /** An operator's limit for the login's agent build pods at once; null: the instance setting. */
+  agentBuilds: number | null;
+  /** The tracked repos by the level that counts, and those the login is lowered on. */
+  repos: { write: number; read: number; none: number; unread: number; lowered: RepoName[] };
+}
+
+export type RepoLevelName = "none" | "read" | "write";
+/** One person on one repo: the level that counts (null: not read from GitHub yet), GitHub's, and what an operator lowered them to. */
+export interface RepoAccess {
+  repo: RepoName;
+  level: RepoLevelName | null;
+  source: RepoLevelName | null;
+  lowered: "none" | "read" | null;
+}
+export interface PersonLevels {
+  login: string;
+  role: Role | null;
+  repos: RepoAccess[];
+}
+
+/** A login an operator removed: GitHub write access does not add it again until an operator adds it. */
+export interface AccessBlock {
+  login: string;
+  by: string;
+  at: string;
 }
 
 export interface SessionInfo {
@@ -304,6 +374,14 @@ export interface DiscordChannel {
   guildName: string | null;
   name: string | null;
   watched: boolean;
+  /** A review channel: people without write access post their own pull requests and issues there to have them reviewed (threads count under it). */
+  review: boolean;
+  /** `/autocraft runner setup` and `connect` are allowed here: members with an allowed role connect their own restricted Task Runner (threads count under it). */
+  runner: boolean;
+  /** The operators' control panel is pinned here: repos needing attention, open decisions per maintainer, and per-repo break and AutoCraft controls. */
+  command: boolean;
+  /** The health-check status board is kept here: one message lists the checks that are not ok, and failures and recoveries are posted. Staff see it; nothing pings. */
+  alerts: boolean;
   /** Tracked repo whose new-issue page the bot's "File a new issue" button opens; null uses the top search result's repo. */
   defaultRepo: string | null;
   /** Name of the category the channel sits in; null when it has none. The list arrives in Discord's sidebar order. */
@@ -336,6 +414,11 @@ export interface DiscordSetup {
   links: { id: string; login: string; linkedAt: string }[];
   usage: DiscordUsage;
   rolePanel: DiscordRolePanel;
+  /**
+   * Restricted Task Runners: each guild's roles by name (highest first, as Discord orders them), and the roles that allow connecting one
+   * (`allowed`). With no runner channel or no allowed role, nobody can connect one.
+   */
+  runnerRoles: { guildId: string; roles: { id: string; name: string }[]; allowed: string[] }[];
 }
 
 /** The contributor role panel: the channel its Verify button is posted in and the role it gives (null when off). `posted` is what the runner last did there. */
@@ -410,8 +493,15 @@ export interface GithubSetupLink {
 
 export interface AccessOverview {
   entries: AccessEntry[];
+  blocks: AccessBlock[];
   sessions: SessionInfo[];
   tokens: AccessToken[];
+  /** Credentials that still take a bearer token and were used in the last 7 days: what is left to move to service tokens. */
+  bearerStillUsed: number;
+  /** The server issues Cloudflare Access service tokens (Task Runners then move over by themselves). */
+  serviceTokens?: boolean;
+  /** The instance settings a login without an operator's limit gets: agent_workspaces_per_login and agent_build_slots_per_login. */
+  agentDefaults: { workspaces: number; builds: number };
 }
 
 export interface AuditEntry {
@@ -559,6 +649,26 @@ export interface JobUsage {
   costUsd: number | null;
 }
 
+/** A job's statements at one call site (its loader's label, or the code that sent the statement), over all its runs. */
+export interface JobDbSite {
+  /** The site; "other" sums the sites past the top ones. */
+  site: string;
+  statements: number;
+  /** Postgres round trips, a write's BEGIN and COMMIT included; 0 on SQLite. */
+  roundTrips: number;
+  rows: number;
+  ms: number;
+}
+
+/** What a job cost the database over all its runs (staff only). */
+export interface JobDb {
+  statements: number;
+  roundTrips: number;
+  ms: number;
+  /** The top sites by round trips, then statements, and "other" last; they add up to `statements` and `roundTrips`. Empty for a job that recorded none. */
+  sites: JobDbSite[];
+}
+
 export interface Job {
   id: number;
   step: string;
@@ -578,6 +688,8 @@ export interface Job {
   models: string[];
   /** Why the queued job does not start, e.g. "No Task Runner takes photocraft"; null otherwise. */
   waiting: string | null;
+  /** What the job cost the database, by call site: in a staff reader's job list asked with `db=1` and in a job's detail (null there for viewers); absent otherwise. */
+  db?: JobDb | null;
 }
 
 /** An item a job handled and what happened to it. */
@@ -593,6 +705,8 @@ export interface JobDetail extends Job {
   /** The end of the job's log, with anything token-like replaced; null for viewers. */
   log: string | null;
   logTruncated: boolean;
+  /** What the job cost the database, by call site; null for viewers. */
+  db: JobDb | null;
 }
 
 export interface JobList {
@@ -894,7 +1008,7 @@ export type AgentRunTranscript = {
 export type TranscriptEntry = {
   at: string | null;         // arrival of the event on the Task Runner
   kind: "system" | "user" | "text" | "thinking" | "tool" | "result" | "final" | "event";
-  name?: string;             // tool: the tool's name
+  name?: string;             // tool: the tool's name; user: the sender of a message steered into the running call
   text: string;              // capped; `truncated` counts the characters left out
   truncated?: number;
   isError?: boolean;
@@ -1048,7 +1162,15 @@ export type Requires = Partial<Pick<Capabilities, "os" | "arch" | "display" | "g
   services?: string[];
 };
 export type EnvKind = "local-sandbox" | "remote" | "kubernetes";
-export type EnvTask = { id: number; step: string; repo: RepoName; number: number | null; current: string | null; startedAt: string };
+export type EnvTask = {
+  id: number; step: string; repo: RepoName; number: number | null;
+  /**
+   * The plan steps running now: the first step without a result, or the step the log is on when that comes later. When that step is in a
+   * parallel run of a kubernetes environment, every step of the run without a result. Empty when every step has a result.
+   */
+  runningSteps: string[];
+  startedAt: string;
+};
 export type BuildEnv = {
   id: string; label: string; kind: EnvKind;
   enabled: boolean; online: boolean; lastSeenAt: string | null;
@@ -1082,14 +1204,24 @@ export type KubeSettings = {
   capacity: "cluster" | "fixed";
   /** CPU and memory per node that capacity leaves free for others. */
   nodeReserveCpu: string; nodeReserveMemory: string;
-  /** The priority class of every build pod; null: the cluster's default. */
+  /** An operator's priority class for every build pod; null: each pod's own class (src/build/pods.ts buildPriorityClass). */
   priorityClassName: string | null;
+  /**
+   * Priority of workspaces and the pods their sessions start: `craft` gives workspace pods `craft-workspace-v2` and their fetch,
+   * build and moved build pods `craft-session-build`; `cluster-default` names no priority class on any of them, so the cluster's
+   * default priority applies and those classes need not exist (src/build/workspace-pods.ts).
+   */
+  workspacePriority: "craft" | "cluster-default";
   /** Size and storage class of the task's volume. */
   storage: string; storageClass: string;
   /** Longest a task may take from its first pod to its last. */
   deadlineSec: number;
   /** Longest one step may run, below its own limit. */
   maxStepSec: number;
+  /** The wall time a test step's CPU request is sized for, from its measured CPU-seconds (src/build/pods.ts testStepCpu); never enforced. */
+  testTargetSec: number;
+  /** The most cores a test step requests (at least cpuRequest still applies). */
+  testCpuMax: number;
   runtimeClassName: string | null;
   arch: "x86_64" | "aarch64";
   /** Workspace pods: how many run at once in the environment, and each one's resources and volume size. */
@@ -1128,10 +1260,14 @@ export type TaskStep = {
   artifacts?: string[];                 // globs under /out to return
   bare?: boolean;                       // run without the /target and /cache mounts
   postgres?: boolean;                   // a Postgres server runs beside the step at localhost (DATABASE_URL, PG*); build pods only
+  cpuFromRequest?: boolean;             // a test runner that sets its concurrency from the CPU request (Node test scripts): sized from its CPU-seconds (src/build/pods.ts stepCpuOf)
+  cpuBurst?: boolean;                   // build pods request the environment's cpuRequest for it and limit it at several times that (src/build/pods.ts stepCpuLimitM)
+  parallel?: string;                    // consecutive offline steps with one key run at the same time in build pods (the next step waits for all); other runtimes run them in order
 };
 export type TaskState = "queued" | "claimed" | "running" | "done" | "failed" | "cancelled" | "lost";
 /** `cpuMs`: the CPU time the step used (build pods only), which over `durationMs` gives its average cores. */
-export type TaskResult = { step: string; exitCode: number | null; durationMs: number; timedOut: boolean; peakMemBytes?: number; cpuMs?: number; oomKilled?: boolean };
+/** `jobs`: the cargo job count a build pod's step ran with when AutoCraft set it from the step's CPU request or limit. */
+export type TaskResult = { step: string; exitCode: number | null; durationMs: number; timedOut: boolean; peakMemBytes?: number; cpuMs?: number; jobs?: number; oomKilled?: boolean };
 export type TaskArtifact = { name: string; bytes: number; contentType: string };
 export type BuildTask = {
   id: number; jobId: number | null; step: string;   // pipeline step that created it
@@ -1165,7 +1301,7 @@ export type TaskBatch = { id: number; branch: string; fork: string | null; commi
 /** `checkouts`: the CI gate's extra checkouts, in the instance's configured order, with the commit each step got (null: none). */
 export type SandboxEnv = { image: string; baseImage: string; packages: string[]; checkouts: { repo: string; ref: string | null }[] };
 /** Worker-sent text: shown as plain text only, never as markup. */
-export type BuildTaskDetail = BuildTask & { /** null (with the patch) for viewers: staff only. */ logTail: string | null; logBytes: number; logTruncated: boolean; patch: string | null; /** The caller may cancel the task: an operator, or a maintainer with write access to its repo. The server sets it per request. */ canCancel: boolean };
+export type BuildTaskDetail = BuildTask & { /** null (with the patch) for viewers: staff only. */ logTail: string | null; logBytes: number; logTruncated: boolean; patch: string | null; /** The caller may cancel the task: an operator, or a maintainer with write access to its repo. The server sets it per request. */ canCancel: boolean; /** The plan steps running now, as in EnvTask; empty unless the task is claimed or running. */ runningSteps: string[] };
 export type TaskFilter = { state?: TaskState | "active"; env?: string; repo?: string; cursor?: string; limit?: number };
 export type TaskPage = { tasks: BuildTask[]; next: string | null };
 /** Queued and running tasks and the slots left over the online, enabled environments (the flowchart's Verify node). */
@@ -1187,7 +1323,7 @@ export type BuildSummary = { queued: number; running: number; slots: number; fre
 // ---- Health (GET /api/health) ---------------------------------------------------
 
 /** A thing that needs attention; `to` is the page where it is fixed. `info` problems do not break "all healthy". */
-export type HealthProblem = { id: string; area: "pipeline" | "runner" | "workers" | "breaker" | "limit" | "account" | "jev" | "main-ci" | "jobs" | "sync" | "deadline" | "liveness" | "database"; tone: "bad" | "warn"; text: string; to: string; since: string | null; /** Set on a job stopped for running past its step's limit: the step an operator acknowledges to clear the warning. */ ackStep?: string; /** Another warning an operator clears by acknowledging it. */ ack?: "app-foreign-install"; /** `to` is a server page (an authorization flow), opened with a full page load that returns here. */ fullPage?: true };
+export type HealthProblem = { id: string; area: "pipeline" | "runner" | "workers" | "breaker" | "limit" | "account" | "jev" | "main-ci" | "jobs" | "sync" | "deadline" | "liveness" | "database"; tone: "bad" | "warn"; text: string; to: string; since: string | null; /** Set on a job stopped for running past its step's limit or ended at the crash limit: the step an operator acknowledges to clear the warning. */ ackStep?: string; /** Another warning an operator clears by acknowledging it. */ ack?: "app-foreign-install"; /** `to` is a server page (an authorization flow), opened with a full page load that returns here. */ fullPage?: true };
 export type Health = {
   pipeline: { enabled: boolean; by: string | null; at: string | null };
   problems: HealthProblem[];
@@ -1283,11 +1419,17 @@ export type FindingSeverity = "critical" | "high" | "medium" | "low";
 export type FindingState = "new" | "dismissed" | "backlog" | "fixing" | "ready" | "landing" | "landed" | "advisory" | "awaiting-admin" | "published";
 
 /** One of the signed-in user's agent tokens for the MCP Connector; the token itself is shown only when made. `canAnswer`: the token's agent may send commands. */
-export type McpToken = { id: number; label: string | null; /** `connector`: the MCP Connector; `runner`: a Task Runner credential. */ kind: "connector" | "runner"; canAnswer: boolean; /** The token's helper may claim model calls in the user-local inference mode. */ canRun: boolean; createdAt: string; lastUsedAt: string | null; expiresAt: string };
+export type McpToken = { id: number; label: string | null; /** `connector`: the MCP Connector; `runner`: a Task Runner credential. */ kind: "connector" | "runner"; /** A restricted Task Runner a Discord member connected: it runs only their own review-channel reviews. */ restricted?: boolean; canAnswer: boolean; /** The token's helper may claim model calls in the user-local inference mode. */ canRun: boolean; createdAt: string; lastUsedAt: string | null; expiresAt: string; /** It still takes a bearer token (made before Cloudflare Access service tokens): replace it. */ bearer?: boolean };
 /** The user's live tokens, the most they may hold, and the server's MCP path (on the dashboard's own origin). */
-export type McpTokens = { tokens: McpToken[]; max: number; path: string; /** Whether a token that sends commands can be made. */ answering: boolean };
+export type McpTokens = { tokens: McpToken[]; max: number; path: string; /** Whether a token that sends commands can be made. */ answering: boolean; /** The server issues Cloudflare Access service tokens, so an old bearer token can be replaced. */ serviceTokens?: boolean };
 /** After making a token: the list, the new token's id, and its value, shown this once. */
-export type McpTokenCreated = McpTokens & { id: number; token: string };
+/**
+ * A token just made, shown once: `service` (a Cloudflare Access service token the agent sends as the CF-Access-Client-Id and
+ * CF-Access-Client-Secret headers) where the server is behind Access, else the older bearer `token`.
+ */
+export type McpTokenCreated = McpTokens & { id: number; token: string; service?: { clientId: string; clientSecret: string } };
+/** A Task Runner just added, shown once: `token` is what `autocraft login --stdin` reads (`service` as for a token). */
+export type RunnerAdded = RunnersReply & Pick<McpTokenCreated, "id" | "token" | "service">;
 
 /** The signed-in user's own settings, and their user-local helpers as the server last saw them (src/remote/protocol.ts). */
 export type { HelperInfo as RemoteHelper, Readiness as HelperReadiness, UsageWindow, Machine, RunnerInfo, RunnersReply, PendingRunnerLogin, LoginScopes } from "../../../src/remote/protocol.ts";
@@ -1356,17 +1498,17 @@ export interface ItemStatus {
   next: string | null;
   /** When the item entered this state. */
   since: string;
-  /** Held for model work because its author is outside the team: over the daily limit or in a surge. */
+  /** Held for model work because its author is outside the team and over the daily limit. */
   outside?: OutsideHold;
 }
 
 /** Why an outside author's item waits for model work. `limit` is the author's daily limit for the item's kind. */
-export type OutsideHold = { reason: "limit" | "surge"; author: string; kind: "pr" | "issue"; limit: number };
-/** The outside-author protections: the three numbers (0 turns one off) and how many items are held now. */
-export type OutsideState = { prsPerDay: number; issuesPerDay: number; surgePerHour: number; heldByLimit: number; heldBySurge: number; authors: number; /** The surge breaker while it is tripped. */ tripped: { reason: string; since: string } | null };
+export type OutsideHold = { reason: "limit"; author: string; kind: "pr" | "issue"; limit: number };
+/** The outside-author daily budgets (0 turns one off) and how many items are held now. */
+export type OutsideState = { prsPerDay: number; issuesPerDay: number; heldByLimit: number; authors: number };
 /** One item held for its author, in the group row of Needs you. */
-/** One outside author with held items (GET /api/pipeline/outside/held); `surge`: at least one is held by the surge breaker. */
-export type HeldAuthor = { author: string; prs: number; issues: number; /** When the oldest of them was opened. */ oldest: string | null; surge: boolean };
+/** One outside author with held items (GET /api/pipeline/outside/held). */
+export type HeldAuthor = { author: string; prs: number; issues: number; /** When the oldest of them was opened. */ oldest: string | null };
 
 /** An author's items in the repos the reader may see (GET /api/authors/<login>). Rejected: pull requests closed without a merge. */
 export interface AuthorStats {
@@ -1430,6 +1572,20 @@ export type WorkspaceSummary = {
 };
 export type WorkspacePage = { workspaces: WorkspaceSummary[]; next: string | null };
 
+/**
+ * The agent build share (GET /api/agent-builds, operators and maintainers): build pods of agent workspaces run within `total`
+ * slots over all users and `perLogin` per user; the rest wait in a line that takes users in turn. `workspace` and `call` (the
+ * command's number in its workspace) are null for other users' builds unless the reader is an operator.
+ */
+export type AgentBuildQueue = {
+  slots: { inUse: number; total: number; free: number; perLogin: number };
+  logins: { login: string; workspaces: { state: string; count: number }[]; running: number; waiting: number }[];
+  running: { login: string; workspace: number | null; call: number | null; since: string }[];
+  line: { place: number; login: string; workspace: number | null; call: number | null; since: string }[];
+  /** The reader's own caps: build pods at once and live agent workspaces, and whether each is an operator's limit for the reader. */
+  limits: { builds: number; workspaces: number; buildsOverride: boolean; workspacesOverride: boolean };
+};
+
 export type WorkspaceSession = {
   id: number;
   kind: string | null;
@@ -1487,15 +1643,15 @@ export type WorkspaceCallOutput = { output: string | null; chars: number };
  * repos with GitHub write; viewers: none). Viewers get `waiting` (every waiting item) and `running`; others get `mine` (items
  * they started, approved or stopped). `runner` is null for viewers and when model calls run on the server's own accounts.
  */
-/** One tracked repo on the Repos page: its counts, whether automatic work is on, and the breakers that paused a step. */
+/** One tracked repo on the Repos page: its counts and its switches. */
 export interface MaintainRepo {
   name: RepoName;
-  /** The repo's switch (RepoSwitch). */
+  /** The repo's Review switch (RepoSwitch). */
   on: boolean;
+  /** Each switch's state (RepoSwitch.switches). */
+  switches: Record<SwitchName, boolean>;
   /** The reader runs the repo: an operator, or a maintainer with write access. */
   canRun: boolean;
-  /** The repo's paused merge breaker, if any: its reason, and whether the reader may resume it (operators, maintainers with write access). */
-  trips: { key: string; text: string; canResume: boolean }[];
   open: number;
   started: number;
   waiting: number;

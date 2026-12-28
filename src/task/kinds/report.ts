@@ -4,7 +4,7 @@
 import type { Command } from "../../commands/contract.ts";
 import { parse } from "../../commands/parse.ts";
 import { commandsOf } from "../../commands/request.ts";
-import type { CannotBlock, FailedEnd, FollowUp, OutcomeEnd, SessionReport, TaskResult } from "../contract.ts";
+import { severityOf, type CannotBlock, type DescriptionChange, type DescriptionEdit, type FailedEnd, type FollowUp, type OutcomeEnd, type SessionReport, type TaskResult } from "../contract.ts";
 
 const str = (v: unknown): v is string => typeof v === "string" && v.trim() !== "";
 const ints = (v: unknown): v is number[] => Array.isArray(v) && v.every((n) => Number.isInteger(n) && n > 0);
@@ -134,22 +134,94 @@ export function unreadQuestionEnd(r: SessionReport, result: TaskResult): FailedE
   };
 }
 
+/**
+ * The report's follow-ups: each with a title, its body, and where given its file (cut to 300 characters, without a leading
+ * /work/src/), its line (a positive integer, only with a file) and its severity (high, medium or low, case aside).
+ */
+/** The report's "dropped": the part numbers the person's instructions leave out (TaskResult.droppedParts), each once; none when unreadable. */
+export function droppedOf(r: SessionReport): { droppedParts: number[] } | Record<string, never> {
+  return ints(r.dropped) && r.dropped.length ? { droppedParts: [...new Set(r.dropped)] } : {};
+}
+
 export function followUpsOf(r: SessionReport): FollowUp[] | undefined {
-  const list = (Array.isArray(r.followUps) ? r.followUps : []).filter((f) => f && str(f.title)).map((f) => ({ title: f.title.trim(), body: str(f.body) ? f.body : "" }));
+  const list = (Array.isArray(r.followUps) ? r.followUps : []).filter((f) => f && str(f.title)).map((f): FollowUp => {
+    const o = f as unknown as Record<string, unknown>;
+    const file = str(o.file) ? o.file.trim().slice(0, 300).replace(/^\/?work\/src\//, "").replace(/^\.?\//, "") : "";
+    const line = typeof o.line === "number" && Number.isInteger(o.line) && o.line > 0 ? o.line : undefined;
+    const severity = severityOf(o.severity);
+    return { title: f.title.trim(), body: str(f.body) ? f.body : "", ...(file && { file }), ...(file && line && { line }), ...(severity && { severity }) };
+  });
   return list.length ? list : undefined;
 }
 
-/** A failed try; `cannot` only for a protected file the change needs, the one person-only blocker a task finds. */
-export function failedOf(r: SessionReport): FailedEnd {
+/**
+ * The report's `cannot` a failed end keeps: only a protected file the change needs, with its path or reason, the one person-only
+ * blocker a task finds. Any other rule, or one with no detail, is a plain failed try.
+ */
+export function protectedCannot(r: SessionReport): CannotBlock | undefined {
   const c = r.cannot as CannotBlock | undefined;
-  const cannot = c && c.rule === "protected-file" && str(c.detail) ? { rule: c.rule, detail: c.detail.trim() } : undefined;
-  return { end: "outcome", outcome: "failed", why: r.summary.trim(), result: { summary: r.summary }, ...(cannot && { cannot }) };
+  return c && c.rule === "protected-file" && str(c.detail) ? { rule: c.rule, detail: c.detail.trim() } : undefined;
+}
+
+/** A failed try; `cannot` only for a protected file the change needs (protectedCannot). */
+export function failedOf(r: SessionReport): FailedEnd {
+  const cannot = protectedCannot(r);
+  return { end: "outcome", outcome: "failed", why: r.summary.trim(), result: { summary: r.summary, ...droppedOf(r) }, ...(cannot && { cannot }) };
+}
+
+const MENTION = /(?<![\w`])@(?=[A-Za-z0-9])[\w-]*/g;
+const REFERENCE = /(?<![A-Za-z0-9])(?:GH-(\d+)|(?:[\w.-]+\/[\w.-]+)?#(\d+))(?![A-Za-z0-9])/gi;
+
+/**
+ * Model text AutoCraft authors on GitHub: no mention pings anyone (its `@` is dropped) and no reference closes or links another
+ * item (it becomes "issue 12"). What `keep` already holds
+ * (the text an edit replaces) stays as it is, so rewording a line that links or closes an issue keeps its link.
+ */
+export function plainText(s: string, keep = ""): string {
+  const mentions = new Set(keep.match(MENTION)), refs = new Set([...keep.matchAll(REFERENCE)].map((m) => m[0]));
+  return s
+    .replace(MENTION, (m) => (mentions.has(m) ? m : m.slice(1)))
+    .replace(REFERENCE, (m, gh: string | undefined, n: string | undefined) => (refs.has(m) ? m : `issue ${gh ?? n}`));
+}
+
+/** A description change's limits: its title, the number of edits, and each edit's texts. */
+export const DESCRIPTION_LIMITS = { title: 256, edits: 10, text: 10_000 } as const;
+
+/**
+ * The report's change to the pull request's title or description (`description`), checked, for a fix whose trigger's parts are
+ * `parts`: the parts it names are among them; the title is trimmed and cut; each edit has the exact text it replaces (`old`, kept as
+ * written so it still matches the body) and its replacement, at most DESCRIPTION_LIMITS.edits, and an edit with a text longer than
+ * DESCRIPTION_LIMITS.text is dropped, not cut. The new title and texts are
+ * model text AutoCraft writes on GitHub, so they mention and link nobody (plainText), except what the edit's `old` already holds. Undefined when no named part is the task's, or
+ * when it changes nothing.
+ */
+export function descriptionOf(r: SessionReport, parts: readonly number[] | undefined): DescriptionChange | undefined {
+  const d = r.description;
+  if (!d || typeof d !== "object" || Array.isArray(d)) return undefined;
+  const o = d as Record<string, unknown>;
+  const named = ints(o.parts) ? o.parts : Number.isInteger(o.parts) && (o.parts as number) > 0 ? [o.parts as number] : [];
+  const own = [...new Set(named.filter((n) => (parts ?? []).includes(n)))];
+  if (!own.length) return undefined;
+  const title = str(o.title) ? plainText(o.title).replace(/\s+/g, " ").trim().slice(0, DESCRIPTION_LIMITS.title) : "";
+  const edits: DescriptionEdit[] = [];
+  for (const e of Array.isArray(o.edits) ? o.edits as unknown[] : []) {
+    if (edits.length >= DESCRIPTION_LIMITS.edits) break;
+    if (!e || typeof e !== "object") continue;
+    const x = e as Record<string, unknown>;
+    if (!str(x.old) || typeof x.new !== "string") continue;
+    // An edit with a text too long is dropped: a cut `old` would replace only its start and leave the rest in the body.
+    const now = plainText(x.new, x.old);
+    if (x.old.length > DESCRIPTION_LIMITS.text || now.length > DESCRIPTION_LIMITS.text) continue;
+    if (x.old !== now) edits.push({ old: x.old, new: now });
+  }
+  if (!title && !edits.length) return undefined;
+  return { parts: own.sort((a, b) => a - b), ...(title && { title }), edits };
 }
 
 /** The end of a pushing kind's report: `pushed`, `nothing-to-do`, a checked decision, or a failed try. */
 export function pushingEnd(r: SessionReport, repo: string, pushed: Omit<TaskResult, "summary">, quiet: Omit<TaskResult, "summary"> = {}): OutcomeEnd | FailedEnd {
   const followUps = followUpsOf(r);
-  const base = { summary: r.summary, ...(followUps && { followUps }) };
+  const base = { summary: r.summary, ...(followUps && { followUps }), ...droppedOf(r) };
   switch (r.outcome) {
     case "pushed": return { end: "outcome", outcome: "pushed", result: { ...base, ...pushed } };
     // A pushing kind that answered in words did not do its work: the reducer counts it as a try while the trigger holds,

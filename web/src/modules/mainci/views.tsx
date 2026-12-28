@@ -2,6 +2,7 @@
 import { ArrowSquareOutIcon } from "@phosphor-icons/react";
 import { Link } from "react-router-dom";
 import { useQuery } from "../../api/client";
+import { t } from "../../../../src/i18n/index.ts";
 import type { MainCiRepo, MainCiState } from "../../api/types";
 import type { ViewProps } from "../../registry/types";
 import { MainCiBadge, MAIN_CI_LABEL } from "../../ui/atoms/MainCiBadge";
@@ -10,14 +11,14 @@ import { TimeAgo } from "../../ui/atoms/TimeAgo";
 import { ItemRef } from "../../ui/molecules/ItemRef";
 import { Block, ErrorLine, Page, useUrlState } from "../admin/parts";
 import { FailingChecks } from "./parts";
-import { ownerOfRepo } from "../../lib/links";
+import { githubRepoUrl, repoLabel, repoPath } from "../../lib/links";
 import { safeHref } from "../../ui/safeHref";
 
-const STATES: MainCiState[] = ["red", "optional", "running", "none", "green"];
+const STATES: MainCiState[] = ["red", "optional", "running", "superseded", "none", "green"];
 const rank = (s: MainCiState) => STATES.indexOf(s);
 const sha7 = (s: string) => s.slice(0, 7);
 /** A page of the repo on GitHub, or null when its owner is not known. */
-const gh = (repo: string, tail: string): string | null => { const o = ownerOfRepo(repo); return o === null ? null : `https://github.com/${o}/${encodeURIComponent(repo)}/${tail}`; };
+const gh = (repo: string, tail: string): string | null => { const base = githubRepoUrl(repo); return base === null ? null : `${base}/${tail}`; };
 
 const Out = ({ url, label }: { url: string | null; label: string }) => url === null ? <span className="size-5 shrink-0" /> : (
   <a href={safeHref(url)} target="_blank" rel="noopener noreferrer" title={label} aria-label={label} className="relative z-10 inline-flex size-5 shrink-0 items-center justify-center text-ink/55 hover:text-accent-ink">
@@ -54,22 +55,21 @@ function Culprit({ r }: { r: MainCiRepo }) {
   return <Commit sha={c.sha} headline={c.headline} repo={r.repo} />;
 }
 
-/** The branch's state, and when it is red from an earlier head, that the newest head is still checking. */
+/** The branch's state, and when it is red from an earlier head, that the newest head is still checking or its run was superseded. */
 function StateCell({ r }: { r: MainCiRepo }) {
   return (
     <span className="inline-flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
       <MainCiBadge state={r.state} />
-      {r.headState !== r.state && <span className="text-xs text-ink/60">newest head checking</span>}
+      {r.headState !== r.state && <span className="text-xs text-ink/60">{r.headState === "superseded" ? t("newest head superseded") : "newest head checking"}</span>}
     </span>
   );
 }
 
-const repoPath = (repo: string) => `/repos/${encodeURIComponent(repo)}`;
 
 function RepoCell({ r }: { r: MainCiRepo }) {
   return (
     <Link to={repoPath(r.repo)} className="code font-medium hover:underline after:absolute after:inset-0">
-      {r.repo}
+      {repoLabel(r.repo)}
     </Link>
   );
 }
@@ -181,7 +181,7 @@ export function MainCiView(_: ViewProps) {
         </Chip>
         {STATES.filter((s) => count(s) > 0 || s === stateFilter).map((s) => (
           <Chip key={s} active={stateFilter === s} count={count(s)} onClick={() => update({ state: stateFilter === s ? null : s })}>
-            {MAIN_CI_LABEL[s]}
+            {t(MAIN_CI_LABEL[s])}
           </Chip>
         ))}
         {repoFilter && (

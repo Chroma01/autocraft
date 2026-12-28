@@ -21,15 +21,18 @@ import { planCommands, planFromReply, type PlanItem } from "../src/commands/plan
 import { readingRuns, routeMessage, routerJevBodies, type ReadContext, type ReadDeps, type ReadText, type Translation } from "../src/commands/read.ts";
 import { jevScore, type ReadAsk, type ReadItem } from "../src/commands/read-ask.ts";
 import { jevChoice, type Distribution } from "../src/commands/read-choice.ts";
-import { commandsOf } from "../src/commands/request.ts";
+import { commandsOf, planChange } from "../src/commands/request.ts";
 import { claudeArgs, CLAUDE_PROMPTS, JEV_ARGS, JEV_PROMPTS, renderClaude } from "../src/prompts/index.ts";
 
 export type EvalSkill = { skill: string; instructions: string | null; parts: number[] | null };
 export type EvalPlan = { kind: "skills" | "question" | "request" | "answer-yes" | "unclear"; skills?: EvalSkill[]; weight?: number | null };
 export type EvalCase = {
   id: string;
-  /** `planned`: an issue with a current plan and no implementation yet (state "planned", or a question about its plan). */
-  item: { kind: "pr" | "issue"; state: string; parts: number; question: string | null; planned?: boolean };
+  /**
+   * `planned`: an issue with a current plan and no implementation yet (state "planned", or a question about its plan).
+   * `planQuestion`: its open question is its plan's, so text the exact match cannot read changes the plan (request.ts planAsked).
+   */
+  item: { kind: "pr" | "issue"; state: string; parts: number; question: string | null; planned?: boolean; planQuestion?: true };
   message: string;
   expect: EvalPlan;
   risk: "low" | "medium" | "high";
@@ -136,6 +139,8 @@ export async function runCase(c: EvalCase, deps: ReadDeps): Promise<{ got: EvalP
   if (plain.kind === "do") return { got: evalPlanOf([{ word: "do", instructions: plain.instructions, form: plain.form }], c), reader: "exact" };
   if (plain.kind === "parsed") return { got: evalPlanOf(commandsOf(plain.parsed, { repo: REPO, parts: null }), c), reader: "exact" };
   if (plain.kind === "note") return { got: { kind: "unclear" }, reader: "note" };
+  // After a plan, free text is feedback on it: no reader is asked (request.ts planAsked).
+  if (c.item.planQuestion) return { got: evalPlanOf(planChange(c.message, "autocraftbot"), c), reader: "exact" };
   const own = [{ repo: REPO, number: NUMBER }];
   const read: ReadText = { text: c.message, own, named: false, approved: false, repo: REPO, deps };
   const ctx: ReadContext = { ask: { ref: `${REPO}#${NUMBER}`, message: c.message, items: [it.read] }, quiet: false, choice: [it.choice], asks: true };

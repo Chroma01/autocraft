@@ -1,7 +1,8 @@
 // Which queued jobs the runner starts in a pass (src/runner/runner.ts startJobs), by the setting task_admission.
 //
 // `jobs`: job processes up to the job capacity (src/runner/capacity.ts); task jobs leave JOBS_OTHER of them to other work, and a
-// task job whose calls a Task Runner would take starts only while one has room for them.
+// new task job whose calls a Task Runner would take starts only while one has room for them. A resumed task job (woken after a
+// park or a restart) starts without room: its run is bound already and it adopts its call or queues the one it was claimed for.
 // `inflight`: a task job holds a process only while it runs code, since a parked one (src/runner/park.ts) has none, so the number
 // that bounds task work is the task runs in flight: running, parked, or woken and queued to resume. A new task job starts while
 // fewer than task_admission_limit are in flight, with no room check: it queues its call on remote_calls, whose claim order
@@ -17,7 +18,7 @@ import type { LiveJob, QueuedJob } from "../data/jobs/index.ts";
 import type { QueuedCall } from "../data/runners/index.ts";
 import { jobRoom, type JobRoom, type RoomState } from "../remote/room.ts";
 import { scaled } from "../remote/time-scale.ts";
-import { JOBS_OTHER } from "./capacity.ts";
+import { JOBS_NOT_MERGE, JOBS_OTHER } from "./capacity.ts";
 
 export type AdmissionMode = "jobs" | "inflight";
 
@@ -70,19 +71,24 @@ export function admission(mode: AdmissionMode, limit: number, capacity: number, 
 /**
  * One queued job's verdict, `running` being the runner's job processes now: `full` ends the pass (no process left), `wait` leaves
  * this job queued, `start` lets it start. `serving`: a resumed task job that serves its leased call's workspace tools, which starts
- * past every cap. `resumed`: a task job queued again after a park or a restart, already in flight.
+ * past every cap. `mergeBeside`: for a merge job, the merge and task jobs that
+ * run now: together they leave JOBS_NOT_MERGE processes to the other steps, whose own jobs hold no merge job back. `resumed`: a task job queued again after a park or a restart, already in flight.
  */
-export function admit(a: Admission, running: number, job: { task: boolean; resumed: boolean; serving: boolean }): "start" | "full" | "wait" {
+export function admit(a: Admission, running: number, job: { task: boolean; resumed: boolean; serving: boolean; mergeBeside?: number }): "start" | "full" | "wait" {
   if (job.serving) return "start";
   if (running >= a.processes) return "full";
+  if (job.mergeBeside !== undefined && job.mergeBeside >= Math.max(1, a.processes - JOBS_NOT_MERGE)) return "wait";
   if (!job.task) return "start";
   if (running >= a.activeCap) return "wait";
   if (a.limit !== null && !job.resumed && (a.inFlight >= a.limit || a.all >= a.limit * CEILING_FACTOR)) return "wait";
   return "start";
 }
 
-/** Whether a job must find a Task Runner with room for its calls before it starts: every Claude job, but task jobs under `inflight`. */
-export const roomGated = (a: Pick<Admission, "mode">, task: boolean): boolean => a.mode === "jobs" || !task;
+/**
+ * Whether a job must find a Task Runner with room for its calls before it starts: every Claude job, but task jobs under `inflight`
+ * and resumed task jobs (`resumed`: woken after a park or a restart) under `jobs`, whose run is in flight and bound already.
+ */
+export const roomGated = (a: Pick<Admission, "mode">, task: boolean, resumed: boolean): boolean => !task || (a.mode === "jobs" && !resumed);
 
 /** The pass's room: under `inflight` the queued task calls hold none of it, so the other steps' jobs see only each other's calls. */
 export const startRooms = (st: RoomState, a: Pick<Admission, "mode">): JobRoom => jobRoom(st, a.mode === "inflight" ? { skipStep: TASK } : {});

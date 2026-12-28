@@ -6,16 +6,18 @@
 // for it only briefly: it mounts the previous checkout when the new one is
 // not ready.
 import { outsideJob } from "../runner/job-scope.ts";
-import { existsSync, rmSync, statSync } from "node:fs";
+import { rename, rm, stat } from "node:fs/promises";
 import { loadTrackedRepos, readConfig, saveSettings } from "../data/control/index.ts";
 import { loadRepos } from "../data/mirror/index.ts";
-import { SHARED_NAME } from "./command.ts";
-import { checkoutHeld, touchCheckout } from "./checkout.ts";
+import { sharedName } from "./command.ts";
+import { checkoutHeld, exists, touchCheckout } from "./checkout.ts";
 import { checkoutForCommit } from "./index.ts";
 import { envVar } from "../env.ts";
 import { limiter } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
+import { shownRepo } from "../owners.ts";
+import { repoArg } from "../cli-repo.ts";
 
 export const EXCLUDE_KEY = "workspace_exclude";
 export const EXCLUDE_MAX = 100;
@@ -25,11 +27,11 @@ const clean = (names: unknown[]): string[] => [...new Set(names.map((n) => Strin
 /** Repositories left out of the workspace (sorted); none until the setting is saved. */
 export async function workspaceExcluded(db: Db): Promise<string[]> {
   const v = (await readConfig(db, [EXCLUDE_KEY])).workspaceExclude;
-  return v.every((x) => SHARED_NAME.test(x)) ? clean(v) : [];
+  return v.every((x) => sharedName(x)) ? clean(v) : [];
 }
 
 export async function setWorkspaceExcluded(db: Db, names: unknown, by: string): Promise<string[]> {
-  if (!Array.isArray(names) || names.length > EXCLUDE_MAX || !names.every((x) => typeof x === "string" && SHARED_NAME.test(x.trim()))) {
+  if (!Array.isArray(names) || names.length > EXCLUDE_MAX || !names.every((x) => typeof x === "string" && sharedName(x.trim()))) {
     throw new Error(`the excluded repositories must be a list of at most ${EXCLUDE_MAX} repository names (letters, digits, . _ -)`);
   }
   const list = clean(names);
@@ -65,12 +67,13 @@ export function defaultWorkspaceDeps(): WorkspaceDeps {
 
 type State = { sha?: string; dir?: string; checkedAt?: number; job?: Promise<void> };
 
-const mtimeOf = (dir: string): number => { try { return statSync(dir).mtimeMs; } catch { return 0; } };
+const mtimeOf = (dir: string): Promise<number> => stat(dir).then((s) => s.mtimeMs, () => 0);
 
 /** What is known per repository: the newest ready checkout and its head. */
 export class WorkspaceCache {
   private repos = new Map<string, State>();
   private superseded: { dir: string; at: number; mtime: number }[] = [];
+  private sweeping = false;
   /** Head lookups, fetches and builds of two repositories at a time, so a first call does not start one per repository. */
   private readonly lane = limiter(2);
 
@@ -78,41 +81,53 @@ export class WorkspaceCache {
     try {
       const head = await d.headOf(repo, branch);
       if (!head) return;
-      if (head === s.sha && s.dir && existsSync(s.dir)) { touchCheckout(s.dir); s.checkedAt = d.now(); return; }
+      if (head === s.sha && s.dir && await exists(s.dir)) { await touchCheckout(s.dir); s.checkedAt = d.now(); return; }
       const dir = await d.checkout(repo, branch, head);
       if (!dir) return;
-      if (s.dir && s.dir !== dir) this.superseded.push({ dir: s.dir, at: d.now(), mtime: mtimeOf(s.dir) });
+      if (s.dir && s.dir !== dir) this.superseded.push({ dir: s.dir, at: d.now(), mtime: await mtimeOf(s.dir) });
       Object.assign(s, { sha: head, dir, checkedAt: d.now() });
     } catch (e) {
       log(`  workspace ${repo}: ${String((e as Error).message).slice(0, 150)}`);
     } finally {
       s.job = undefined;
     }
-    this.sweep(d);
+    // Not waited for: removing a checkout from a network volume takes long.
+    void this.sweep(d).catch((e: Error) => log(`  workspace sweep: ${String(e.message).slice(0, 150)}`));
   }
 
-  private sweep(d: WorkspaceDeps): void {
-    this.superseded = this.superseded.filter((x) => {
-      if (d.now() - x.at < d.keepMs) return true;
-      // Another stage that asked for the same commit after the swap touched it (checkoutForCommit), and a running call holds it: both keep it for another period.
-      const m = mtimeOf(x.dir);
-      if (checkoutHeld(x.dir) || m > x.mtime) { x.at = d.now(); x.mtime = m; return true; }
-      rmSync(x.dir, { recursive: true, force: true });
-      return false;
-    });
+  private async sweep(d: WorkspaceDeps): Promise<void> {
+    if (this.sweeping) return;
+    this.sweeping = true;
+    try {
+      // A copy: a refresh may add to the list while this one waits for the volume.
+      for (const x of [...this.superseded]) {
+        if (d.now() - x.at < d.keepMs) continue;
+        // Another stage that asked for the same commit after the swap touched it (checkoutForCommit), and a running call holds it: both keep it for another period.
+        const m = await mtimeOf(x.dir);
+        if (checkoutHeld(x.dir) || m > x.mtime) { x.at = d.now(); x.mtime = m; continue; }
+        // Renamed first, so no one takes a half-removed directory for a finished checkout; pruning removes a leftover `.tmp-` one.
+        const gone = `${x.dir}.tmp-swept-${process.pid}`;
+        if (await rename(x.dir, gone).then(() => true, () => false)) await rm(gone, { recursive: true, force: true });
+        this.superseded.splice(this.superseded.indexOf(x), 1);
+      }
+    } finally {
+      this.sweeping = false;
+    }
   }
 
   /** The checkout to mount for `repo`: current when it is ready within the bound, else the previous one, else null. */
   async dirOf(repo: string, branch: string, d: WorkspaceDeps, log: (l: string) => void): Promise<string | null> {
     const s = this.repos.get(repo) ?? {};
     this.repos.set(repo, s);
-    if (s.dir && s.checkedAt !== undefined && d.now() - s.checkedAt < d.headTtlMs && existsSync(s.dir)) { touchCheckout(s.dir); return s.dir; }
+    const had = s.dir;
+    if (had && s.checkedAt !== undefined && d.now() - s.checkedAt < d.headTtlMs && await exists(had)) { await touchCheckout(had); return had; }
     // Shared by every caller of the process: as no job's (src/runner/job-scope.ts), so a job's end neither refuses nor stops it.
     const job = (s.job ??= outsideJob(() => this.lane(() => this.refresh(repo, branch, s, d, log))));
     let timer: NodeJS.Timeout | undefined;
     await Promise.race([job, new Promise<void>((r) => { timer = setTimeout(r, d.boundMs); })]);
     clearTimeout(timer);
-    return s.dir && existsSync(s.dir) ? s.dir : null;
+    const dir = s.dir;
+    return dir && await exists(dir) ? dir : null;
   }
 }
 
@@ -124,7 +139,7 @@ export async function workspaceCheckouts(db: Db, log: (line: string) => void = c
   // Opus replies reach everyone who may view the dashboard, so only public repositories are mounted.
   const tracked = [...(await loadTrackedRepos(db)).keys()];
   const repos = await loadRepos(db, { names: tracked, all: true });
-  const names = tracked.filter((n) => repos.get(n)?.visibility === "public" && !skip.has(n) && SHARED_NAME.test(n));
+  const names = tracked.filter((n) => repos.get(n)?.visibility === "public" && !skip.has(n) && sharedName(n));
   const dirs = await Promise.all(names.map(async (n) => c.dirOf(n, repos.get(n)?.default_branch ?? "main", deps, log).catch(() => null)));
   const out: { name: string; dir: string }[] = [];
   names.forEach((name, i) => { if (dirs[i]) out.push({ name, dir: dirs[i]! }); else log(`  workspace ${name}: no checkout yet; left out`); });
@@ -139,11 +154,11 @@ export async function defaultWorkspace(db: Db): Promise<{ name: string; dir: str
 
 export const commands = {
   "workspace-exclude": {
-    summary: "workspace-exclude [NAME...|none]: show or set the tracked repositories left out of the read-only workspace of Opus calls (default none)",
+    summary: "workspace-exclude [[OWNER/]NAME...|none]: show or set the tracked repositories left out of the read-only workspace of Opus calls (default none)",
     async run(args: string[]): Promise<void> {
       const db = await openDb();
-      if (args.length) await setWorkspaceExcluded(db, args[0] === "none" && args.length === 1 ? [] : args, "cli");
-      console.log(`left out of the workspace: ${(await workspaceExcluded(db)).join(" ") || "none"}`);
+      if (args.length) await setWorkspaceExcluded(db, args[0] === "none" && args.length === 1 ? [] : args.map(repoArg), "cli");
+      console.log(`left out of the workspace: ${(await workspaceExcluded(db)).map(shownRepo).join(" ") || "none"}`);
     },
   },
 };

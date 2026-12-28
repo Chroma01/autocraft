@@ -1,4 +1,4 @@
-// autocraft-server runner serve | exec | worker | pool | enqueue | jobs | cancel | steps; autocraft-server pipeline on | off | status | limit
+// autocraft-server runner serve | exec | worker | pool | enqueue | jobs | job | cancel | steps; autocraft-server pipeline on | off | status | limit
 import { readSecrets } from "../dash/server/config.ts";
 import { resumeStage, TripError } from "../data/control/index.ts";
 import { DEFAULT_WORKER_LISTEN, startWorkerServer } from "../build/worker-api.ts";
@@ -10,35 +10,46 @@ import { scopeToTracked } from "../repos.ts";
 import { execJob } from "./exec.ts";
 import { exitCodeOf } from "./lifecycle.ts";
 import { isDraining, isEnabled, LimitError, pipelineState, resetLimitCount, setEnabled, setLimit } from "./autopilot.ts";
-import { enqueue, JobError, listJobs, requestCancel } from "./jobs.ts";
+import { enqueue, JobError, jobDb, listJobs, requestCancel, toJobs } from "./jobs.ts";
+import type { Job } from "../../web/src/api/types.ts";
 import { PICK_MINUTES_KEY, pickMinutes, setPickMinutes } from "../remote/picks.ts";
 import { ParallelError, setStepParallel, stepParallelSetting } from "./concurrency.ts";
 import { DEFAULT_MAX_JOBS, JOB_CAPACITY_MARK, Runner, runnerLockPath } from "./runner.ts";
 import { capacityOf, capacityText } from "./capacity.ts";
 import { scaleOf, scaleText, SCALE_MARK } from "./scale.ts";
 import { idleText } from "../sched/idle.ts";
-import { loadLaneState } from "../data/jobs/index.ts";
+import { loadJobs, loadLaneState } from "../data/jobs/index.ts";
 import { loadSteps } from "./steps.ts";
+import { startCompaction } from "../github/compact.ts";
 import { dbReady, startHealthServer } from "../health.ts";
 import { envVar } from "../env.ts";
 import { startDiscord } from "../discord/index.ts";
-import { closeDb, openDb, setDbRole } from "../db/open.ts";
+import { closeDb, dbTarget, openDb, setDbRole } from "../db/open.ts";
 import { elect, LOST_LEADER_EXIT } from "../db/leader.ts";
+import { startPathFlush } from "../db/path-meter.ts";
 import { assertFence, FencedError, isFenced, setFence } from "../db/fence.ts";
 import { inClusterApi } from "../build/kube-api.ts";
 import { workerEndpointFromEnv, WorkerEndpointPublisher } from "../build/worker-endpoint.ts";
 import { keepSnapshot } from "../itemtools/keeper.ts";
 import { writeSync } from "node:fs";
 import { watchStalls } from "./stalls.ts";
+import { watchJobStalls } from "./job-run.ts";
+import { mergeBreakerKey } from "../item/merge-breaker.ts";
+import { repoArg } from "../cli-repo.ts";
+import { shownRepo } from "../owners.ts";
+import { TRAIN_NAME } from "../core/scope.ts";
 
 const USAGE = `usage: autocraft-server runner serve
        autocraft-server runner pool [none|core|task|all|<step>,...]
        autocraft-server runner tool-host [job|pool]
        autocraft-server runner park [on|off]
+       autocraft-server runner job-host [runner|workers]
        autocraft-server runner admission [jobs|inflight] [--limit N]
+       autocraft-server runner sched [--tau-min N] [--strict on|off]
        autocraft-server runner steps
        autocraft-server runner enqueue <step> [--<param> <value> ...]
        autocraft-server runner jobs [--state queued|running|waiting|done|failed|cancelled] [--limit N]
+       autocraft-server runner job <job id>
        autocraft-server runner cancel <job id>
        autocraft-server runner unpark`;
 
@@ -101,17 +112,28 @@ async function serve(): Promise<void> {
   }
   if (lease.epoch) setFence({ role: "runner", epoch: lease.epoch });
   leading = true;
-  const stalls = watchStalls((l) => console.error(`runner: ${l}`));
+  // The watchdog sends the diagnostic report's signal once per block only when Node was started to take it (--report-on-signal,
+  // as the container's entrypoint does): without that, SIGUSR2 would end the process.
+  const reportSignal = process.report.reportOnSignal ? process.report.signal as NodeJS.Signals : null;
+  const stalls = watchStalls((l) => console.error(`runner: ${l}`), { watchdog: { prefix: "runner: ", reportSignal } });
+  console.log(`runner: event loop watchdog on; ${reportSignal ? `a block over 5 s also writes a diagnostic report (${reportSignal})` : "no diagnostic report on a block (start Node with --report-on-signal for one)"}`);
 
   // The switch may take a while: the probes answer meanwhile. What fails here stops the runner, and the next start completes it.
   standbyProbes ??= startHealthServer(workerListen, async () => false, state).catch((e: Error) => (console.error(`runner: startup probes not started: ${e.message}`), null));
   stalls.step("the worker API start");
-  const runner = new Runner({ db, lockFile: lock, maxJobs: Number(envVar("RUNNER_JOBS")) || DEFAULT_MAX_JOBS });
+  // A single-process install (SQLite, or AUTOCRAFT_JOB_WORKER=inline) runs the job worker in this process, on the runner's database
+  // handle, so job_host `workers` runs the same code as the worker pods; it claims only while job_host is `workers`.
+  // The two share a holder id, so each leaves the other's jobs alone when it takes back expired leases, and the worker claims no
+  // job the runner runs or has not yet recorded the end of.
+  const worker = db.dialect === "sqlite" || envVar("JOB_WORKER") === "inline" ? await inlineJobWorker(db, (id) => runner.runs(id)) : null;
+  const runner = new Runner({ db, lockFile: lock, maxJobs: Number(envVar("RUNNER_JOBS")) || DEFAULT_MAX_JOBS, ...(worker && { alsoMine: (id: number) => worker.host.mine(id) }) });
   // Fencing: a leader that lost its lease starts nothing more, kills its jobs and exits at once, so its container restarts
   // as a standby. Its writes already fail (src/db/fence.ts); the new leader resumes the jobs as after a crash. GitHub and
   // Kubernetes calls already in flight finish; the pod launcher checks the fence before each Kubernetes change.
   const fenced = () => {
     runner.abandon();
+    // The in-process worker's jobs too: its isolated ones have process groups of their own, which this process's exit would leave running.
+    void worker?.host.abandon();
     stalls.check();
     writeSync(2, `runner: lost the leader lease (${String((lease.lost.reason as Error | undefined)?.message ?? "")}); jobs killed, exiting\n`);
     process.exit(LOST_LEADER_EXIT);
@@ -169,11 +191,25 @@ async function serve(): Promise<void> {
     console.error(`runner: Discord not started: ${(e as Error).message}`);
   }
   stalls.step("the pipeline");
+  // The per-path minutes of this process (src/db/path-meter.ts), with those its jobs and the planner's thread hand over.
+  const paths = startPathFlush(db, "runner");
+  // The launcher and the worker API fetch into the clones on this pod's disk; the leading periodic process may be in another pod.
+  startCompaction(db, ac.signal, (l) => console.log(l));
+  // The in-process worker starts once the runner's recover has run, so it claims nothing that recover still reads; its stop gives
+  // its jobs back (park, or resume as after a stop) before the database closes.
+  // Widened by hand: it is assigned in the serve callback, which TypeScript does not see, so it would narrow it to null.
+  let workerDone = null as Promise<void> | null;
+  const stopJobStalls = worker ? watchJobStalls(() => [...worker.host.running.keys()].map(String)) : null;
   try {
-    await runner.serve(ac.signal, Number(envVar("RUNNER_POLL_MS")) || 2000);
+    await runner.serve(ac.signal, Number(envVar("RUNNER_POLL_MS")) || 2000, () => {
+      if (worker) workerDone = worker.serve(ac.signal).catch((e: unknown) => console.error(`runner: job worker: ${(e as Error)?.stack ?? String(e)}`));
+    });
   } finally {
+    await workerDone;
+    stopJobStalls?.();
     lease.lost.removeEventListener("abort", fenced);
     stalls.stop();
+    await paths.stop();
     await health?.close();
     await workers?.close();
     await lease.release();
@@ -181,6 +217,15 @@ async function serve(): Promise<void> {
     await db.close();
   }
   console.log("runner: stopped");
+}
+
+/** The job worker of a single-process install (src/jobworker/main.ts), with each in-process job's output in its own log. */
+async function inlineJobWorker(db: Awaited<ReturnType<typeof openDb>>, alsoMine: (id: number) => boolean): Promise<import("../jobworker/main.ts").JobWorker> {
+  const [{ JobWorker }, { routeConsoleToJobs }, { logsDir }] = await Promise.all([import("../jobworker/main.ts"), import("./job-scope.ts"), import("./job-log.ts")]);
+  routeConsoleToJobs();
+  const worker = new JobWorker({ db, dbTarget: dbTarget(), logs: logsDir(), alsoMine });
+  console.log(`runner: job worker in this process as ${worker.holder}, ${worker.room} jobs at once`);
+  return worker;
 }
 
 async function exec(args: string[]): Promise<void> {
@@ -224,6 +269,7 @@ async function toolHost(args: string[]): Promise<void> {
   const { SETTINGS, readConfig, saveSettings } = await import("../data/control/index.ts");
   const db = await openDb();
   const key = SETTINGS.workspaceToolHost.name;
+  if (to === "job" && (await readConfig(db, [SETTINGS.jobHost.name])).jobHost === "workers") die("job_host is workers: job workers serve workspace tool calls only while the pool does; run `runner job-host runner` first");
   if (to === "job" && (await readConfig(db, [SETTINGS.runnerPark.name])).runnerPark) die("runner_park is on: jobs park only while the pool serves workspace tool calls; run `runner park off` and `runner unpark` first");
   if (to === "job") {
     const { loadScaleCounts } = await import("../data/jobs/index.ts");
@@ -234,6 +280,26 @@ async function toolHost(args: string[]): Promise<void> {
   console.log(`workspace_tool_host is ${(await readConfig(db, [key])).workspaceToolHost}`);
 }
 
+/**
+ * `runner job-host [runner|workers]`: the setting job_host, where jobs run: in the runner, or on the job workers it dispatches them to
+ * (src/jobworker/main.ts). `workers` only while the pool's hosts serve workspace tool calls and jobs park (runner_park), since a
+ * worker hosts tool calls as a pool worker does and a job waiting on a worker must not hold its room.
+ */
+async function jobHost(args: string[]): Promise<void> {
+  const [to, ...more] = args;
+  if (more.length || (to !== undefined && to !== "runner" && to !== "workers")) die(USAGE);
+  const { SETTINGS, readConfig, saveSettings } = await import("../data/control/index.ts");
+  const db = await openDb();
+  const key = SETTINGS.jobHost.name;
+  if (to === "workers") {
+    const cfg = await readConfig(db, [SETTINGS.workspaceToolHost.name, SETTINGS.runnerPark.name]);
+    if (cfg.workspaceToolHost !== "pool") die("workspace_tool_host is not pool: job workers serve workspace tool calls as the pool does; run `runner tool-host pool` first");
+    if (!cfg.runnerPark) die("runner_park is off: a waiting job would hold a job worker's room; run `runner park on` first");
+  }
+  if (to !== undefined) await saveSettings(db, [{ key, value: to === "runner" ? null : to }], "cli", { action: "runner-job-host", target: key, details: { host: to } });
+  console.log(`job_host is ${(await readConfig(db, [key])).jobHost}`);
+}
+
 /** `runner park [on|off]`: the setting runner_park (src/runner/park.ts), on only while workspace_tool_host is `pool`. */
 async function park(args: string[]): Promise<void> {
   const [to, ...more] = args;
@@ -241,6 +307,7 @@ async function park(args: string[]): Promise<void> {
   const { SETTINGS, readConfig, saveSettings } = await import("../data/control/index.ts");
   const db = await openDb();
   const key = SETTINGS.runnerPark.name;
+  if (to === "off" && (await readConfig(db, [SETTINGS.jobHost.name])).jobHost === "workers") die("job_host is workers: a waiting job would hold a job worker's room; run `runner job-host runner` first");
   if (to === "on" && (await readConfig(db, [SETTINGS.workspaceToolHost.name])).workspaceToolHost !== "pool") die("workspace_tool_host is not pool: a job serving its own calls' tools cannot park; run `runner tool-host pool` first");
   if (to !== undefined) await saveSettings(db, [{ key, value: to === "on" ? "1" : null }], "cli", { action: "runner-park", target: key, details: { park: to } });
   console.log(`runner_park is ${(await readConfig(db, [key])).runnerPark ? "on" : "off"}${to === "off" ? "; `runner unpark` wakes the jobs parked now" : ""}`);
@@ -266,6 +333,24 @@ async function admissionCmd(args: string[]): Promise<void> {
   if (cfg.taskAdmission === "inflight" && !cfg.runnerPark) console.log("runner_park is off: a waiting task run keeps its process, so the job ceiling, not the in-flight limit, bounds task runs");
 }
 
+/**
+ * `runner sched [--tau-min N] [--strict on|off]`: the scheduler score's settings sched_tau_minutes and sched_strict_people_first
+ * (src/sched/score.ts). Both take effect at the next scheduler pass and routing pass.
+ */
+async function schedCmd(args: string[]): Promise<void> {
+  const opt = (name: string): string | undefined => { const i = args.indexOf(name); return i < 0 ? undefined : args[i + 1] ?? ""; };
+  const tau = opt("--tau-min"), strict = opt("--strict");
+  const known = args.every((a, i) => ["--tau-min", "--strict"].includes(a) || ["--tau-min", "--strict"].includes(args[i - 1] ?? ""));
+  if (!known || (tau !== undefined && !(/^\d+$/.test(tau) && Number(tau) >= 1 && Number(tau) <= 1440)) || (strict !== undefined && strict !== "on" && strict !== "off")) die(USAGE);
+  const { SETTINGS, readConfig, saveSettings } = await import("../data/control/index.ts");
+  const db = await openDb();
+  const tauKey = SETTINGS.schedTauMinutes.name, strictKey = SETTINGS.schedStrictPeopleFirst.name;
+  const rows = [...(tau !== undefined ? [{ key: tauKey, value: tau }] : []), ...(strict !== undefined ? [{ key: strictKey, value: strict === "on" ? null : "off" }] : [])];
+  if (rows.length) await saveSettings(db, rows, "cli", { action: "runner-sched", target: tauKey, details: { tauMinutes: tau === undefined ? null : Number(tau), strict: strict ?? null } });
+  const cfg = await readConfig(db, [tauKey, strictKey]);
+  console.log(`sched_tau_minutes is ${cfg.schedTauMinutes}, sched_strict_people_first ${cfg.schedStrictPeopleFirst ? "on (people's work first in each band)" : "off (weight and waiting time order people's and automatic work together)"}`);
+}
+
 async function steps(): Promise<void> {
   for (const s of (await loadSteps()).values()) {
     const why = s.available?.();
@@ -287,23 +372,50 @@ async function enqueueCmd(args: string[]): Promise<void> {
     params[k] = p.kind === "int" ? Number(rest[i + 1]) : rest[i + 1]!;
   }
   const db = await openDb();
+  // A repo parameter is written owner/name, or as a bare name of the home owner's repo; the job holds its key.
+  for (const p of step.params) if (p.kind === "repo" && typeof params[p.name] === "string" && params[p.name] !== "") params[p.name] = repoArg(params[p.name] as string);
   await scopeToTracked(db);
   try {
     const job = await enqueue(db, name, params, "cli");
-    console.log(`job ${job.id} queued: ${job.step} ${JSON.stringify(job.params)}`);
+    console.log(`job ${job.id} queued: ${job.step} ${JSON.stringify(typeof job.params.repo === "string" && job.params.repo ? { ...job.params, repo: shownRepo(job.params.repo) } : job.params)}`);
   } catch (e) {
     if (e instanceof JobError) die(e.message);
     throw e;
   }
 }
 
+/** `runner jobs`: the latest jobs, each running one with the process that holds it (the runner, or a job worker). */
 async function jobs(args: string[]): Promise<void> {
   const state = args[args.indexOf("--state") + 1];
   const limit = Number(args[args.indexOf("--limit") + 1]) || 20;
-  const list = await listJobs(await openDb(), { state: args.includes("--state") ? (state as never) : undefined, limit });
-  for (const j of list.jobs) {
-    console.log(`${String(j.id).padStart(5)} ${j.state.padEnd(9)} ${j.step.padEnd(16)} ${j.requestedAt.slice(0, 16)} ${j.requestedBy.padEnd(12)} ${j.summary ?? j.error ?? j.progress ?? ""}`);
+  const db = await openDb();
+  const list = await listJobs(db, { state: args.includes("--state") ? (state as never) : undefined, limit });
+  const held = await loadJobs(db, list.jobs.filter((j) => j.state === "running").map((j) => j.id));
+  for (const j of list.jobs) console.log(jobLine(j, held.get(j.id)?.held_by));
+}
+
+/** A job's line in `runner jobs`; a running one with the process that holds it. */
+const jobLine = (j: Job, holder: string | null | undefined): string => {
+  const by = j.state === "running" ? ` [${holder ?? "no holder"}]` : "";
+  return `${String(j.id).padStart(5)} ${j.state.padEnd(9)} ${j.step.padEnd(16)} ${j.requestedAt.slice(0, 16)} ${j.requestedBy.padEnd(12)}${by} ${j.summary ?? j.error ?? j.progress ?? ""}`;
+};
+
+/** `runner job <id>`: the job's line as `runner jobs` shows it, then what it cost the database, by call site. */
+async function jobCmd(args: string[]): Promise<void> {
+  const id = Number(args[0]);
+  if (!Number.isInteger(id) || id < 1 || args.length !== 1) die(USAGE);
+  const db = await openDb();
+  const row = (await loadJobs(db, [id])).get(id) ?? die(`no job ${id}`);
+  const [j] = await toJobs(db, [row]);
+  console.log(jobLine(j!, row.held_by));
+  const d = jobDb(row);
+  console.log(`database: ${d.statements} statements, ${d.roundTrips} round trips, ${d.ms} ms`);
+  if (!d.sites.length) {
+    console.log("no statements by call site recorded");
+    return;
   }
+  console.log(`${"statements".padStart(10)} ${"trips".padStart(7)} ${"rows".padStart(8)} ${"ms".padStart(8)}  site`);
+  for (const s of d.sites) console.log(`${String(s.statements).padStart(10)} ${String(s.roundTrips).padStart(7)} ${String(s.rows).padStart(8)} ${String(s.ms).padStart(8)}  ${s.site}`);
 }
 
 async function cancel(args: string[]): Promise<void> {
@@ -326,12 +438,12 @@ async function unpark(args: string[]): Promise<void> {
   console.log(ids.length ? `woke ${ids.length} parked job${ids.length === 1 ? "" : "s"}: ${ids.join(", ")}` : "no parked jobs");
 }
 
-const SUB: Record<string, (args: string[]) => Promise<void> | void> = { serve, exec, worker, pool, "tool-host": toolHost, park, admission: admissionCmd, steps, enqueue: enqueueCmd, jobs, cancel, unpark };
+const SUB: Record<string, (args: string[]) => Promise<void> | void> = { serve, exec, worker, pool, "tool-host": toolHost, park, "job-host": jobHost, admission: admissionCmd, sched: schedCmd, steps, enqueue: enqueueCmd, jobs, job: jobCmd, cancel, unpark };
 
 export const commands = {
-  pipeline: { summary: "pipeline switch and limits: on | off | drain | status | limit <step> --per-day N | resume <stage>[:<repo>]", run: (args: string[]) => pipeline(args) },
+  pipeline: { summary: "pipeline switch and limits: on | off | drain | status | limit <step> --per-day N | resume merge:<[owner/]repo>", run: (args: string[]) => pipeline(args) },
   runner: {
-    summary: "pipeline runner: serve | pool | tool-host | park | admission | steps | enqueue | jobs | cancel | unpark",
+    summary: "pipeline runner: serve | pool | tool-host | park | job-host | admission | sched | steps | enqueue | jobs | job | cancel | unpark",
     run: async (args: string[]) => {
       const f = args[0] ? SUB[args[0]] : undefined;
       if (!f) die(USAGE);
@@ -345,7 +457,7 @@ const PIPELINE_USAGE = `usage: autocraft-server pipeline on [--if-draining] | of
        autocraft-server pipeline limit reset <step>|--all
        autocraft-server pipeline parallel [<N|none>]
        autocraft-server pipeline pick-minutes [<minutes>]
-       autocraft-server pipeline resume <stage>[:<repo>] | outside-surge`;
+       autocraft-server pipeline resume merge:<[owner/]repo>`;
 
 // Recorded as `cli`: only someone with a shell on the host can run this.
 async function pipeline(args: string[]): Promise<void> {
@@ -383,9 +495,11 @@ async function pipeline(args: string[]): Promise<void> {
     return;
   } else if (sub === "resume") {
     if (rest.length !== 1) die(PIPELINE_USAGE);
+    // `merge:<repo>`, the repo written owner/name or as a bare name of the home owner's.
+    const breaker = rest[0]!.startsWith("merge:") ? mergeBreakerKey(repoArg(rest[0]!.slice("merge:".length))) : rest[0]!;
     try {
-      await resumeStage(db, rest[0]!, "cli");
-      console.log(`${rest[0]} resumed`);
+      await resumeStage(db, breaker, "cli");
+      console.log(breaker.startsWith("merge:") ? `${TRAIN_NAME} on for ${rest[0]!.slice("merge:".length)}` : `${rest[0]} resumed`);
     } catch (e) {
       if (e instanceof TripError) die(e.message);
       throw e;

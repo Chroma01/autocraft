@@ -32,8 +32,8 @@ function collect(cmd: string, args: string[], input?: NodeJS.ReadableStream): Pr
   return new Promise((resolve, reject) => {
     const p = spawn(cmd, args, { stdio: [input ? "pipe" : "ignore", "pipe", "pipe"] });
     let out = "", err = "";
-    p.stdout!.on("data", (d) => (out += d));
-    p.stderr!.on("data", (d) => (err += d));
+    p.stdout!.setEncoding("utf8").on("data", (d) => (out += d));
+    p.stderr!.setEncoding("utf8").on("data", (d) => (err += d));
     p.on("error", reject);
     p.on("close", (code) => resolve({ code, out, err }));
     if (input) input.pipe(p.stdin!);

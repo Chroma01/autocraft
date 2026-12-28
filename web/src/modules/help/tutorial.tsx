@@ -76,9 +76,11 @@ function RunnerStep({ done }: { done?: boolean }) {
       </Bullets>
       <Steps>
         <li>
-          {t("Run the first command of the")} <A to="/connect/setup">{t("Setup guide")}</A>. {t("It installs the runner and logs it in.")}
+          {t("Run the first command of the")} <A to="/connect/setup">{t("Setup guide")}</A>. {t("It installs the runner.")}
         </li>
-        <li>{t("Open the link it prints and approve the code.")}</li>
+        <li>
+          {t("Press Add Task Runner under Task Runners on the")} <A to="/connect">{t("Connect page")}</A> {t("and run the login command it shows on that machine. It is shown only once.")}
+        </li>
         <li>
           <div className="flex flex-col gap-1.5">
             <span>{t("If setup did not pick a model login, pick one:")}</span>
@@ -95,7 +97,7 @@ function RunnerStep({ done }: { done?: boolean }) {
         <li>
           <div className="flex flex-col gap-1.5">
             <span>
-              {t("Choose what it takes, under My settings on the")} <A to="/runner">{t("Runner page")}</A>:
+              {t("Choose what it takes, under My settings on the")} <A to="/connect">{t("Connect page")}</A>:
             </span>
             <Bullets>
               <Term term={t("Manual only")}>{t("only what you start or pick")}</Term>
@@ -105,7 +107,7 @@ function RunnerStep({ done }: { done?: boolean }) {
           </div>
         </li>
         <li>
-          {t("Rename it and set its Max calls at once on its row on the")} <A to="/connect">{t("Connect page")}</A>.
+          {t("Rename it and set its Max calls at once in its row under Task Runners on the")} <A to="/connect">{t("Connect page")}</A>.
         </li>
       </Steps>
       <Bullets>
@@ -126,7 +128,7 @@ function DiscordStep({ check }: { check?: SetupCheck }) {
         <li>
           <div className="flex flex-col gap-1.5">
             <span>
-              {t("Press Link Discord, here or on the")} <A to="/runner">{t("Runner page")}</A>.
+              {t("Press Link Discord, here or on the")} <A to="/connect">{t("Connect page")}</A>.
             </span>
             {check && !check.done && (
               <>
@@ -348,7 +350,8 @@ function FollowStep() {
         <Term term={<A to="/items">{t("Items")}</A>}>
           {view("Needs answer")}, {view("Working")}, {view("Waiting")}, {view("Waiting for author")}, {view("On hold")}
         </Term>
-        <Term term={<A to="/queue">{t("Work queue")}</A>}>{t("the tasks running and waiting, and each repo's merge queue")}</Term>
+        <Term term={<A to="/queue">{t("Work queue")}</A>}>{t("the tasks running and waiting")}</Term>
+        <Term term={<A to="/merge-train">{t("Merge train")}</A>}>{t("when the queued pull requests land: each repo's merge train, car by car, with who queued each one")}</Term>
         <Term term={<A to="/agents">{t("Agents")}</A>}>{t("tasks running, waiting and finished, and on which Task Runner")}</Term>
         <Term term={t("An item's page")}>{t("its state line and the chat with AutoCraft, with the open question last; GitHub and Events beside them")}</Term>
       </Bullets>
@@ -361,13 +364,20 @@ function AgentStep() {
     <TutorialStep id="agent" n={9} title={t("Connect your own agent")} refs={[{ to: "/connect", label: t("Connect") }]}>
       <Steps>
         <li>
-          {t("Make a token in the MCP Connector block of the")} <A to="/connect">{t("Connect page")}</A>.
+          {t("Make a token under Agent and CLI access on the")} <A to="/connect">{t("Connect page")}</A>.
         </li>
         <li>{t("Run the command it shows to add AutoCraft to Claude Code, or use its config in another client.")}</li>
       </Steps>
+      <Steps>
+        <li>
+          {t("Or log in the CLI: press Add Task Runner on the Connect page with Agent access on, and run the login command it shows once.")}
+        </li>
+        <li>{t("To let it send commands, turn on Can send commands in its row under Task Runners.")}</li>
+      </Steps>
       <Bullets>
         <li>{t("Your agent reads your items and questions.")}</li>
-        <li>{t("With a token that may send commands, it sends them as you.")}</li>
+        <li>{t("With Can send commands on, it sends them as you.")}</li>
+        <li>{t("A CLI login runs no model calls; it needs no Task Runner.")}</li>
       </Bullets>
     </TutorialStep>
   );

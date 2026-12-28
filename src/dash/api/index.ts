@@ -3,7 +3,7 @@
 // header and the per-session limits; these handlers check roles and GitHub
 // permissions themselves. Item and comment text is returned as data only.
 import * as items from "./items.ts";
-import { mayRunRepo } from "../repo-access.ts";
+import { holdsCredentials, mayRunRepo } from "../repo-access.ts";
 import { isHiddenRepo, type HiddenRepos } from "../../hidden-sql.ts";
 import { loadRepos, loadSyncState } from "../../data/mirror/index.ts";
 import { loadTrackedRepos } from "../../data/control/index.ts";
@@ -14,7 +14,7 @@ import { closedSince, doneByRepo, funnelByRepo, itemStateVersion, trackingStart,
 import { HttpError } from "../server/util.ts";
 import type { Req, Res, Route } from "../types.ts";
 import * as adm from "./admin.ts";
-import { githubUserId } from "../../github/users.ts";
+import { githubUser, githubUserId } from "../../github/users.ts";
 import * as discord from "./discord.ts";
 import * as agents from "./agents.ts";
 import * as build from "./build.ts";
@@ -43,6 +43,7 @@ import * as v2Home from "./v2/home.ts";
 import * as v2Queue from "./v2/queue.ts";
 import * as v2Agents from "./v2/agents.ts";
 import * as v2Stats from "./v2/stats.ts";
+import * as v2Overview from "./v2/overview.ts";
 import * as v2Github from "./v2/github.ts";
 import * as v2Events from "./v2/events.ts";
 import * as v2Request from "./v2/request.ts";
@@ -51,8 +52,12 @@ import type { Db } from "../../db/index.ts";
 export type ApiOptions = {
   // Embeds search queries and items without a stored vector; default: the local model, loaded on first use.
   embedder?: Embedder;
+  // The in-memory item vectors semantic search ranks; the MCP connector shares it. Default: a new index over `embedder`.
+  vectors?: VectorIndex;
   // Looks up a login's numeric GitHub id when an access entry is added; default: GitHub's API. Tests fake it.
   githubUserId?: adm.GithubUserLookup;
+  /** The GitHub account of a login, for a repo's trusted users; default: GitHub's API. */
+  githubUser?: adm.GithubAccountLookup;
 };
 
 const ok = (fn: (db: Db, req: Req) => Promise<unknown>) => async (db: Db, req: Req): Promise<Res> => {
@@ -79,11 +84,14 @@ async function runRepos(db: Db, req: Req): Promise<string[]> {
 }
 
 async function me(db: Db, req: Req): Promise<User> {
+  const [runs, held] = [await runRepos(db, req), await holdsCredentials(db, req.user)];
   return {
     login: req.user.login,
     role: req.user.role,
     writeRepos: await writeRepos(db, req),
-    runRepos: await runRepos(db, req),
+    runRepos: runs,
+    levels: Object.fromEntries((await allVisibleRepos(db, req)).map((r) => [r, runs.includes(r) ? "write" as const : "read" as const])),
+    credentials: { held, reason: held ? null : req.user.role === "viewer" ? "Viewers have no agent tokens or Task Runners." : "Agent tokens and Task Runners need write access to a tracked repo." },
   };
 }
 
@@ -160,7 +168,7 @@ async function progress(db: Db, hidden: HiddenRepos): Promise<Progress> {
 // ---- routes --------------------------------------------------------------
 
 export function apiRoutes(opts: ApiOptions = {}): Route[] {
-  const vectors = new VectorIndex(opts.embedder ?? localEmbedder({ threads: 2 }));
+  const vectors = opts.vectors ?? new VectorIndex(opts.embedder ?? localEmbedder({ threads: 2 }));
   const get = (pattern: string, fn: (db: Db, req: Req) => Promise<unknown>): Route => ({ method: "GET", pattern, handler: ok(fn) });
   const post = (pattern: string, fn: (db: Db, req: Req) => Promise<unknown>): Route => ({ method: "POST", pattern, handler: ok(fn) });
   const heavy = (r: Route, when?: (q: URLSearchParams) => boolean): Route => ({ ...r, expensive: when ?? true });
@@ -187,17 +195,22 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     scoped(get("/api/v2/stats/headline", v2Stats.headline)),
     scoped(get("/api/v2/stats/cost", v2Stats.cost)),
     scoped(get("/api/v2/stats/rates", v2Stats.rates)),
-    post("/api/v2/request", v2Request.send),
+    scoped(get("/api/v2/overview", v2Overview.get)),
+    // Each selected item counts against the login's command-item budget, shared with the MCP command tools.
+    { ...post("/api/v2/request", v2Request.send), items: v2Request.itemCount },
     post("/api/v2/items/:repo/:n/withdraw", v2Request.withdraw),
+    post("/api/v2/items/:repo/:n/reassign", v2Request.reassign),
     get("/api/mcp/tokens", mcp.tokens),
     post("/api/mcp/tokens", mcp.create),
     post("/api/mcp/tokens/revoke", mcp.revoke),
+    post("/api/mcp/tokens/replace", mcp.replace),
     // An author's item counts, for their page and the hover card on their name.
     get("/api/authors/:login", authors.stats),
     get("/api/me/settings", userSettings.settings),
     { method: "PUT", pattern: "/api/me/settings", handler: ok(userSettings.setSettings) },
     get("/api/runners", runners.list),
     get("/api/runners/pending", runners.pending),
+    post("/api/runners/add", runners.add),
     post("/api/runners/approve", runners.approve),
     post("/api/runners/deny", runners.deny),
     post("/api/runners/revoke", runners.revoke),
@@ -219,11 +232,13 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     post("/api/contributors/rule", adm.saveRule),
     post("/api/contributors/:login/override", async (db, req) => adm.override(db, req, opts.githubUserId ?? githubUserId)),
     get("/api/repos/all", adm.allRepos),
+    get("/api/repos/settings", adm.repoSettings),
     post("/api/repos/track", async (db, req) => adm.track(db, req, true)),
     post("/api/repos/untrack", async (db, req) => adm.track(db, req, false)),
     get("/api/sandbox/workspace", adm.workspaceInfo),
     { method: "GET", pattern: "/api/admin/discord", operator: true, handler: ok(discord.setup) },
     { method: "PUT", pattern: "/api/admin/discord/channel", operator: true, handler: ok(discord.putChannel) },
+    { method: "PUT", pattern: "/api/admin/discord/runner-roles", operator: true, handler: ok(discord.putRunnerRoles) },
     { method: "PUT", pattern: "/api/admin/discord/channel-repo", operator: true, handler: ok(discord.putChannelRepo) },
     { method: "POST", pattern: "/api/admin/discord/unlink", operator: true, handler: ok(discord.removeLink) },
     { method: "POST", pattern: "/api/admin/discord/filing-repos/add", operator: true, handler: ok(discord.addFiling) },
@@ -251,12 +266,20 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     post("/api/repos/build-feature", adm.buildFeatureSwitch),
     post("/api/repos/merge-settings", adm.setMergeSettings),
     post("/api/repos/merge-dry-run", adm.setMergeDryRunRoute),
+    { method: "POST", pattern: "/api/repos/merge-engine", operator: true, handler: ok(adm.setMergeEngineRoute) },
     post("/api/repos/merge-check", adm.setMergeCheckRoute),
+    get("/api/repos/:repo/trusted", async (db, req) => await adm.trustedUsers(db, req, req.params.repo!)),
+    post("/api/repos/:repo/trusted/add", async (db, req) => await adm.trustedAdd(db, req, req.params.repo!, opts.githubUser ?? githubUser)),
+    post("/api/repos/:repo/trusted/remove", async (db, req) => await adm.trustedRemove(db, req, req.params.repo!)),
     get("/api/repos/:repo/merge-report", async (db, req) => await adm.mergeReportRoute(db, req, req.params.repo!)),
     { method: "GET", pattern: "/api/access", operator: true, handler: ok(adm.accessOverview) },
     { method: "POST", pattern: "/api/access/add", operator: true, handler: ok(async (db, req) => adm.accessAdd(db, req, opts.githubUserId ?? githubUserId)) },
     { method: "POST", pattern: "/api/access/remove", operator: true, handler: ok(adm.accessRemove) },
     { method: "POST", pattern: "/api/access/role", operator: true, handler: ok(adm.accessRole) },
+    { method: "POST", pattern: "/api/access/limits", operator: true, handler: ok(adm.accessLimits) },
+    { method: "GET", pattern: "/api/access/levels", operator: true, handler: ok(adm.accessLevels) },
+    { method: "POST", pattern: "/api/access/lower", operator: true, handler: ok(adm.accessLower) },
+    { method: "POST", pattern: "/api/access/restore", operator: true, handler: ok(adm.accessRestore) },
     { method: "POST", pattern: "/api/access/sessions/revoke", operator: true, handler: ok(adm.revokeSession) },
     { method: "POST", pattern: "/api/access/tokens/revoke", operator: true, handler: ok(adm.revokeAgentToken) },
     get("/api/audit", adm.auditLog),
@@ -287,6 +310,10 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     post("/api/repos/:repo/guidance", prompts.saveGuidance),
     post("/api/repos/:repo/guidance/check", prompts.checkGuidance),
     post("/api/repos/:repo/guidance/rollback", prompts.rollbackGuidance),
+    get("/api/repos/:repo/review-instructions", prompts.reviewInstructions),
+    post("/api/repos/:repo/review-instructions", prompts.saveReviewInstructions),
+    post("/api/repos/:repo/review-instructions/check", prompts.checkReviewInstructions),
+    post("/api/repos/:repo/review-instructions/rollback", prompts.rollbackReviewInstructions),
     // A run's whole live transcript (up to LIVE_RUN_MAX) spends the expensive-GET budget; a read on from a cursor does not.
     heavy(get("/api/agents/:id/transcript", agents.runTranscript), (q) => !Number(q.get("after"))),
     // A transcript is read from the store and inflated (up to RAW_MAX): each read spends the expensive-GET budget.
@@ -302,6 +329,7 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     { method: "PUT", pattern: "/api/envs/:id", operator: true, handler: ok(build.putEnv) },
     { method: "POST", pattern: "/api/envs/:id/rotate-key", operator: true, handler: ok(build.postRotate) },
     get("/api/workspaces", workspaces.list),
+    get("/api/agent-builds", workspaces.agentBuilds),
     get("/api/workspaces/:id", workspaces.detail),
     get("/api/workspaces/:id/calls", workspaces.calls),
     get("/api/workspaces/:id/calls/:call", workspaces.output),

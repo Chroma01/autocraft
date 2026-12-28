@@ -1,15 +1,15 @@
-// `repos` rows for tests. Every row names its owner (the column has no default); a row the tracked-repo seed of an app
-// database already made (src/db/owners-explicit.ts) is updated rather than refused.
+// `repos` rows for tests. Every row names its owner (the column has no default); a row that already exists is updated
+// rather than refused.
 import { loadOwners } from "../../src/owners.ts";
 import { reloadRepoOwners } from "../../src/repos.ts";
 import type { Db } from "./raw-db.ts";
 
-/** The owner of the repos tests insert without naming one: the seed's owner. */
-export const TEST_OWNER = "storytold";
+import { TEST_OWNER } from "./test-owner.ts";
+export { TEST_OWNER };
 
 type RepoInsert = {
   name: string; owner?: string; visibility?: string | null; default_branch?: string | null; open_prs?: number | null; open_issues?: number | null;
-  synced_at?: string | null; high_water?: string | null; reconciled_at?: string | null;
+  synced_at?: string | null; high_water?: string | null; reconciled_at?: string | null; github_id?: number | null; gh_name?: string | null;
 };
 
 /** Inserts or updates `rows`, under TEST_OWNER unless a row names its owner, and reloads the process's owner cache. */
@@ -22,7 +22,12 @@ export async function putRepos(db: Db, rows: RepoInsert | readonly RepoInsert[])
   await reloadRepoOwners(db);
 }
 
-/** Loads the process's owner cache from `owners` (repo name to owner) alone, for a test that reads GitHub without a database. */
-export function ownersOnly(owners: Record<string, string>): void {
-  loadOwners(() => ({ rows: Object.entries(owners).map(([name, owner]) => ({ name, owner })), home: null }));
+/** Loads the process's owner cache from `owners` (repo name to owner) and `home` alone, for a test without a database. */
+export function ownersOnly(owners: Record<string, string>, home: string | null = TEST_OWNER): void {
+  loadOwners(() => ({ rows: Object.entries(owners).map(([name, owner]) => ({ name, owner })), home }));
+}
+
+/** Tracks repo `name` with its automatic work on or off (`pipeline`): build environments take a repo's queued builds only by it. */
+export async function trackRepo(db: Db, name: string, pipeline: 0 | 1 = 1): Promise<void> {
+  await db.run(db.k.insertInto("tracked_repos").values({ name, pipeline }).onConflict((oc) => oc.column("name").doUpdateSet({ pipeline })));
 }

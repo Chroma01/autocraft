@@ -1,5 +1,6 @@
 // A workspace pod's CPU request follows what it does. The pod starts at the environment's workspaceCpuRequest (the idle
-// size) under a high workspaceCpuLimit. Before a shell command that builds or tests (isHeavyCommand), the request is raised
+// size) under a high workspaceCpuLimit. Heavy commands run in build pods of their own (workspace-build.ts); for those that
+// stay in the workspace pod (`cargo run`, and every one while workspace_build_pods is off), the request is raised
 // in place through the pod's `resize` subresource to the repository's build size (heavyCpuM); RESIZE_HOLD_MS after the
 // workspace's last such command ends, it goes back to the idle size, so a sequence of commands keeps one raise. Quota and
 // the scheduler count the current request, so idle workspaces barely count and building ones count what they use.

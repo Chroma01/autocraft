@@ -170,7 +170,7 @@ export function ShortcutSheet({ open, onOpenChange }: { open: boolean; onOpenCha
 export function NoRoute({ hidden }: { hidden: { path: string; permission: Permission }[] }) {
   const { pathname } = useLocation();
   const found = hidden.find((h) => matchPath({ path: `/${h.path}`, end: false }, pathname));
-  const text = !found ? "Nothing here." : found.permission === "staff" ? "Operators and maintainers only." : "Operators only.";
+  const text = !found ? "Nothing here." : found.permission === "staff" ? "Needs write access to a tracked repo." : "Operators only.";
   return <div className="p-8 text-ink/60">{text}</div>;
 }
 
@@ -186,7 +186,7 @@ export function LiveDot() {
   return <Icon role="img" aria-label={label} className={cn("mx-1 shrink-0 text-[17px]", color)}><title>{label}</title></Icon>;
 }
 
-const CI_ORDER: MainCiState[] = ["green", "red", "running", "optional"];
+const CI_ORDER: MainCiState[] = ["green", "red", "running", "superseded", "optional"];
 
 /** Main CI of every repo at a glance: one dot and count per state, linking to the Main CI page. */
 export function MainCiDots() {
@@ -198,7 +198,7 @@ export function MainCiDots() {
     <Link to="/main-ci" className="flex shrink-0 items-center gap-1.5 px-1 text-xs text-ink/60 hover:text-ink" aria-label="Main CI" title="Main CI">
       <HeartbeatIcon className="text-sm" />
       {shown.map((s) => (
-        <span key={s} className="flex items-center gap-0.5" title={`${MAIN_CI_LABEL[s]}: ${summary[s]}`}>
+        <span key={s} className="flex items-center gap-0.5" title={`${t(MAIN_CI_LABEL[s])}: ${summary[s]}`}>
           <span className={cn("size-1.5 rounded-full", MAIN_CI_DOT[s])} />
           <span className="num font-medium text-ink">{summary[s]}</span>
         </span>

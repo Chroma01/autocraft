@@ -2,20 +2,23 @@
 // before its write: the item core's grants read the item row (src/data/item), repo grants read the repo's switch and the global
 // switch, and merges read GitHub live so the head has not moved.
 import type { Querier } from "../mirror.ts";
-import { refreshChecks } from "./pr-checks.ts";
-import { loadRepoGuards, loadTrackedRepos, setting, SETTINGS } from "../data/control/index.ts";
+import { readHeads, refreshChecks } from "./pr-checks.ts";
+import { isRateLimited } from "./unsent.ts";
+import { loadCoreOn, loadRepoGuards, loadTrackedRepos, setting, SETTINGS, trainBreak, trainOffText } from "../data/control/index.ts";
+import type { RepoGuard, TripRow } from "../data/control/index.ts";
 import type { Identity } from "./identity.ts";
-import { botRepo } from "../discord/filing-repos.ts";
+import { botGhName, botRepo } from "../discord/filing-repos.ts";
 import type { Db } from "../db/index.ts";
-import { loadItemRow } from "../data/item/index.ts";
-import { loadEjectionsAt, loadReleasedHeads } from "../data/merge/index.ts";
+import { itemsWithPending, loadItemRow, loadItemRows, loadSensitive } from "../data/item/index.ts";
+import { ejectionReleased, loadEjectionsAt, loadReleasedHeads } from "../data/merge/index.ts";
 import { listQuietPrs, loadQuiet } from "../data/security/index.ts";
 import { loadTask } from "../data/task/index.ts";
-import { AUTO_RULE, runsAs, TERMINAL_STATES } from "../item/contract.ts";
+import { AUTO_RULE, automatic, itemId, laterApproval, mergeRowAt, runsAs, TERMINAL_STATES, type ItemRow } from "../item/contract.ts";
 import type { TaskKind } from "../task/contract.ts";
 import type { AskKind } from "./write.ts";
-import { repoOffText } from "../core/scope.ts";
-import { loadTriage, triageRefusal } from "../triage/select.ts";
+import { repoDisabledText, switchOffText, type AutoSwitch } from "../core/scope.ts";
+import { loadTriage, triageRefusal, type Triaged } from "../triage/select.ts";
+import { shownRef, shownRepo } from "../owners.ts";
 
 /** Who asks for a write: the pipeline itself, or an operator (a job they requested, or a command they ran). */
 export type By = "pipeline" | { operator: string };
@@ -27,19 +30,24 @@ export const CLI_BY: By = { operator: "cli" };
 export const byOfJob = (requestedBy: string): By => (requestedBy === "pipeline" ? "pipeline" : { operator: requestedBy });
 
 /** The kinds of write a PR grant is made for; src/github/write.ts lets each grant make only its own kind's writes. */
-export type ActionKind = "approve-ci" | "merge" | "fixup" | "conflict" | "cifix" | "label" | "act" | "implement";
+export type ActionKind = "approve-ci" | "merge" | "fixup" | "conflict" | "cifix" | "label" | "act" | "implement" | "dismiss-review" | "resolve-thread";
 
 /** An action as a grant names it: its kind, and the bucket where the kind has several. */
 export type Want<K extends ActionKind = ActionKind> = { kind: K; bucket?: string; source?: string };
 
 /**
- * The kinds of GitHub write of a repo grant. `close-own`: closing one of AutoCraft's own pull requests (a batch's that ended)
- * and cancelling that batch's open CI runs, which is cleanup, so no switch holds it; src/github/write.ts lets such a grant make only those.
+ * The kinds of GitHub write of a repo grant. `close-own`: closing one of AutoCraft's own pull requests (a batch's that ended),
+ * cancelling that batch's open CI runs, and putting a merge check success of AutoCraft's own back in progress, which is cleanup,
+ * so no switch holds it; src/github/write.ts lets such a grant make only those.
  */
 export type RepoWrite = "merge" | "push" | "comment" | "ci" | "labels" | "fix-issue" | "main-fix" | "status" | "close-own";
 
-/** A repo's switch, the global switch and the repo's Fix red main approval. */
-export type RepoGate = { on: boolean; pipelineOn: boolean; mainFix: boolean };
+/** A repo's switches as gates (`on`: Review; `fix`, `merge`: src/core/scope.ts gatesOf), the global switch and the repo's Fix red main approval. */
+export type RepoGate = { on: boolean; fix: boolean; merge: boolean; pipelineOn: boolean; mainFix: boolean };
+const GATE_OFF: RepoGate = { on: false, fix: false, merge: false, pipelineOn: false, mainFix: false };
+
+/** The switch a repo-level write of automatic work needs: Merge for a merge's, Fix for AutoCraft's own pushes and implementations, else Review. */
+const needSwitch = (need: RepoWrite): AutoSwitch => (need === "merge" ? "merge" : need === "push" || need === "fix-issue" ? "fix" : "review");
 
 /** What a repo-level write is: a kind of write, or null for none of them. */
 export type RepoNeed = RepoWrite | null;
@@ -52,22 +60,34 @@ export type Guarded<K extends ActionKind = ActionKind> = { readonly [guarded]: t
 export type GuardedItem = { readonly [guarded]: true; readonly scope: "item"; readonly action: Want; readonly repo: string; readonly number: number; readonly as: Identity };
 /** A repo-level write (a label set, a fork, an issue, a batch branch): the repo's switch and the global switch held. Only `guardRepo` makes one. */
 export type GuardedRepo = { readonly [guarded]: true; readonly scope: "repo"; readonly need: RepoNeed; readonly repo: string; readonly as: Identity };
-/** "Submit for me" on Discord: one new issue, and its label, in `owner/repo` as the GitHub App. Only guardBotFiling makes one. */
-export type GuardedFiling = { readonly [guarded]: true; readonly scope: "filing"; readonly owner: string; readonly repo: string; readonly as: "app" };
+/**
+ * "Submit for me" on Discord: one new issue, and its label, in `owner/ghName` on GitHub as the GitHub App. `repo` is the name the bot
+ * offers it by (a tracked repo's key, a filing-only repo's name). Only guardBotFiling makes one.
+ */
+export type GuardedFiling = { readonly [guarded]: true; readonly scope: "filing"; readonly owner: string; readonly repo: string; readonly ghName: string; readonly as: "app" };
 /** What an item or repo write accepts. A PR grant is left out, so a merge or CI grant must not type-check there. */
 export type Grant = GuardedItem | GuardedRepo;
-export type Refused = { refused: string; code?: string };
+/** `mergedHead`: a live read found the PR merged on GitHub, at this head. */
+export type Refused = { refused: string; code?: string; mergedHead?: string };
 export type Ref = { repo: string; number: number };
 
 export type LiveRead = { state: "OPEN" | "MERGED" | "CLOSED"; head: string; draft: boolean; mergeable: string };
-export type Live = (repo: string, number: number) => Promise<LiveRead | null>;
+/**
+ * A live read of one PR, which stores its checks. `heads`: the state, head and draft flag of many PRs in one read that stores nothing
+ * (mergeable UNKNOWN); a PR GitHub does not return is absent.
+ */
+export type Live = ((repo: string, number: number) => Promise<LiveRead | null>) & { heads?: (repo: string, numbers: readonly number[]) => Promise<Map<number, LiveRead>> };
 
 /** The live read of the merge step: fetches the PR's checks (and stores them), which carry head, state, draft and mergeable. */
 export function liveOf(db: Db, q: Querier): Live {
-  return async (repo, number) => {
+  const one = async (repo: string, number: number): Promise<LiveRead | null> => {
     const [c] = await refreshChecks(db, q, repo, [number]);
     return c ? { state: c.state as LiveRead["state"], head: c.head_oid, draft: c.is_draft, mergeable: c.mergeable ?? "UNKNOWN" } : null;
   };
+  return Object.assign(one, {
+    heads: async (repo: string, numbers: readonly number[]) => new Map((await readHeads(q, repo, numbers)).map((h): [number, LiveRead] =>
+      [h.number, { state: h.state as LiveRead["state"], head: h.head_oid, draft: h.is_draft, mergeable: "UNKNOWN" }])),
+  });
 }
 
 const short = (s: string | null): string => (s ?? "none").slice(0, 7);
@@ -76,19 +96,22 @@ const make = <K extends ActionKind>(ref: Ref, a: Want<K>, head: string, as: Iden
 
 /**
  * Why a repo-level write of kind `need` is refused, or null: the pipeline's own writes need the global switch, and those of a kind
- * (automatic work) the repo's switch. A write a person asked for, one with no kind, a security fix's and Fix red main's in a repo that
- * has its approval need no repo switch. Closing AutoCraft's own pull request (`close-own`) needs neither.
+ * (automatic work) the repo's switch of that kind (needSwitch): Merge for a merge, Fix for a push or an implementation, Review for the
+ * rest. A write a person asked for, one with no kind, and a security fix's need no repo switch; Fix red main's needs the repo's Fix
+ * red main approval alone, whatever its other switches say. Cleaning up AutoCraft's own work (`close-own`) needs neither.
  */
 export function gateRepo(a: RepoGate, need: RepoNeed, by: By, repo: string): string | null {
   if (need === "close-own") return null;
   if (by === "pipeline" && !a.pipelineOn) return "The pipeline is off";
-  if (by !== "pipeline" || need === null || (need === "main-fix" && a.mainFix) || a.on) return null;
-  return need === "main-fix" ? `Fix red main is not approved for ${repo}` : repoOffText(repo);
+  if (by !== "pipeline" || need === null || (need === "main-fix" && a.mainFix)) return null;
+  if (need === "main-fix") return `Fix red main is not approved for ${repo}`;
+  const s = needSwitch(need);
+  return (s === "review" ? a.on : a[s]) ? null : switchOffText(repo, s);
 }
 
-/** The repo's switch, the global switch and the repo's Fix red main approval, read now (never from a settings snapshot). */
+/** The repo's switches as gates, the global switch and the repo's Fix red main approval, read now (never from a settings snapshot). */
 export async function repoGate(db: Db, repo: string): Promise<RepoGate> {
-  return (await loadRepoGuards(db, [repo])).get(repo) ?? { on: false, pipelineOn: false, mainFix: false };
+  return (await loadRepoGuards(db, [repo])).get(repo) ?? GATE_OFF;
 }
 
 /**
@@ -97,12 +120,19 @@ export async function repoGate(db: Db, repo: string): Promise<RepoGate> {
  * passes without the repo's switch and the global switch when every one of them passes, so what people started or approved one by one
  * runs in a repo that is off or while the pipeline is off. `login`: the person pressing a button right now, who acts as themselves.
  */
-export async function guardRepo(db: Db, repo: string, need: RepoNeed, by: By, login?: string, o: { members?: readonly { ok: boolean }[] } = {}): Promise<GuardedRepo | Refused> {
+export async function guardRepo(db: Db, repo: string, need: RepoNeed, by: By, login?: string, o: { members?: readonly { ok: boolean }[]; reads?: Pick<GuardReads, "repoGate"> & { trainBreak?(repo: string): Promise<TripRow | undefined> } } = {}): Promise<GuardedRepo | Refused> {
+  // A merge's writes (a car's branch and PR) wait while the repo's Merge train is off, whoever approved its members.
+  if (need === "merge") {
+    const off = await (o.reads?.trainBreak ?? ((r: string) => trainBreak(db, r)))(repo);
+    if (off) return { refused: `${repo}: ${trainOffText(repo, off)}`, code: "train-off" };
+  }
+  // Cleaning up AutoCraft's own work passes whatever the switches say (gateRepo): nothing to read.
+  if (need === "close-own") return { scope: "repo", need, repo, as: login ? `user:${login}` : "app" } as unknown as GuardedRepo;
   const members = o.members ?? [];
   const started = (need === "merge" || need === "fix-issue" || need === "status" || need === "comment" || need === "labels") && members.length > 0 && members.every((m) => m.ok);
   // What people started or approved is not automatic work: neither the global switch nor the repo's refuses it.
   if (started) return { scope: "repo", need, repo, as: login ? `user:${login}` : "app" } as unknown as GuardedRepo;
-  const a = await repoGate(db, repo);
+  const a = o.reads ? await o.reads.repoGate(repo) : await repoGate(db, repo);
   const why = gateRepo(a, need, by, repo);
   if (why === null) return { scope: "repo", need, repo, as: login ? `user:${login}` : "app" } as unknown as GuardedRepo;
   return { refused: `${repo}: ${why}`, code: by === "pipeline" && !a.pipelineOn ? "pipeline-off" : "repo-off" };
@@ -114,90 +144,226 @@ export async function guardRepo(db: Db, repo: string, need: RepoNeed, by: By, lo
  */
 export async function guardBotFiling(db: Db, repo: string): Promise<GuardedFiling | Refused> {
   const r = await botRepo(db, repo);
-  return r ? ({ scope: "filing", owner: r.owner, repo: r.name, as: "app" } as unknown as GuardedFiling) : { refused: `${repo}: not open for filing from Discord` };
+  return r ? ({ scope: "filing", owner: r.owner, repo: r.name, ghName: botGhName(r), as: "app" } as unknown as GuardedFiling) : { refused: `${repo}: not open for filing from Discord` };
 }
 
-/** The item core's merge queue row of a PR: the head next() queued it at and who approved it (src/item/contract.ts runsAs). */
-async function queuedAt(db: Db, ref: Ref): Promise<{ head: string; as: Identity } | null> {
-  const row = await loadItemRow(db, ref);
-  if (!row?.mergeQueued) return null;
-  const login = runsAs(row);
-  return { head: row.mergeQueued.head, as: login ? `user:${login}` : "app" };
-}
-
-/** A live read that the PR is open at `head`, or why not. */
-async function liveAt(ref: Ref, head: string, live: Live, what = "head"): Promise<Refused | null> {
+/**
+ * A live read that the PR is open at `head`, or why not. With `limits`, a read GitHub's rate limit held back throws instead of
+ * becoming a refusal: for a caller that keeps its write pending or ends its pass at the limit. With `onMove`, a PR open at another head
+ * passes, unless it is a draft now, and `onMove` is told that head.
+ */
+async function liveAt(ref: Ref, head: string, live: Live, what = "head", limits = false, onMove?: (now: string) => void): Promise<Refused | null> {
   const name = `${ref.repo}#${ref.number}`;
   let read: LiveRead | null;
   try {
     read = await live(ref.repo, ref.number);
   } catch (e) {
+    // A read GitHub's rate limit held back says nothing about the PR: for these callers it is not a refusal, the pass or write waits for the limit.
+    if (limits && isRateLimited(e)) throw e;
     return { refused: `${name}: live read failed: ${String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 200)}` };
   }
   if (!read) return { refused: `${name}: GitHub returned no such PR` };
-  if (read.state !== "OPEN") return { refused: `${name}: no longer open on GitHub (${read.state.toLowerCase()})` };
+  if (read.state !== "OPEN") return { refused: `${name}: no longer open on GitHub (${read.state.toLowerCase()})`, ...(read.state === "MERGED" ? { mergedHead: read.head } : {}) };
+  if (read.head !== head && onMove && !read.draft) { onMove(read.head); return null; }
   return read.head === head ? null : { refused: `${name}: ${what} moved from ${short(head)} to ${short(read.head)}` };
 }
 
 /**
- * The item core's grant for the merge of a PR in its merge queue (src/merge/adapter.ts): the core is on (setting core_v2), the PR is
+ * The item core's grant for the merge of a PR in its merge queue (src/merge/adapter.ts): the core is on (setting core_v2), the repo's
+ * Merge train is on, the PR is
  * queued at `head` (item_state.merge_head, which next() sets only while every merge rule holds), the merge train did not eject it
- * at that head as a culprit (an ejection not found wrong and not set aside, as the item core reads it), and it is still open there
- * on GitHub. It is made as the approver, or as the app for the automatic merge rule.
+ * at that head as a culprit (an ejection not found wrong and not set aside at or after it, as the item core reads it), and it is still open there
+ * on GitHub. It is made as the approver, or as the app for the automatic merge rule, whose merge also needs the global switch and
+ * the repo's Merge switch on.
  */
 export async function guardQueuedMerge(db: Db, ref: Ref, head: string, live: Live): Promise<Guarded<"merge"> | Refused> {
-  const name = `${ref.repo}#${ref.number}`;
-  if (!SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name))) return { refused: `${name}: the item core is off` };
-  const queued = await queuedAt(db, ref);
-  if (!queued || queued.head !== head) return { refused: `${name}: not in the merge queue at ${short(head)}` };
-  // Held across passes and restarts: an ejected head lands only once the ejection is found wrong or a person sets it aside.
-  const key = `${name}@${head}`;
-  if ((await loadEjectionsAt(db, [{ ...ref, head }])).has(key) && !(await loadReleasedHeads(db, [ref])).has(key)) {
-    return { refused: `${name}: ejected from a merge car at ${short(head)}` };
+  const r = await queuedMerges(db, ref.repo, [{ number: ref.number, head }], live);
+  if (!("refused" in r)) return make(ref, { kind: "merge" }, head, r.as[0]);
+  const { number: _, ...refusal } = r;
+  return refusal;
+}
+
+/**
+ * A PR a landing or a car's write is for, at the head it was approved at. `car`: the running merge car that holds it, when the car may
+ * land that version although the PR has newer commits (ItemRow.mergeRiding, src/merge/train/riding.ts carMembers); absent: the PR
+ * must still be at `head`.
+ */
+export type LandMember = { number: number; head: string; car?: number };
+
+/** A refusal of a member (`number`), or of the repo whatever its members. */
+type MemberRefused = Refused & { number?: number };
+
+/** The code of a refused push of a PR that still has its place in the merge queue: it leaves it once the item heard of the change. */
+export const STILL_QUEUED = "still-queued";
+
+/** The code of a refused merge of the automatic rule's that a switch pauses: it may land once the switch is on again. */
+export const SWITCH_OFF = "switch-off";
+
+/**
+ * What the tables say of merging `members` of one repo, read in one wave and never from a settings snapshot: who each is merged as up
+ * to the first, in the order given, that does not pass, those that pass, and that refusal. The item core or AutoCraft off for the repo refuses it whatever
+ * its members, so no car is rebuilt without one of them for it. A member of a running car passes with the approval of the version the
+ * car holds (mergeRowAt); `rides`: the PR is not queued at that head any more.
+ */
+async function storedMerges(db: Db, repo: string, members: readonly LandMember[]): Promise<{ as: Identity[]; passed: (LandMember & { rides: boolean })[]; refusal: MemberRefused | null }> {
+  const refs = members.map((m) => ({ repo, number: m.number }));
+  const [coreOn, off, rows, gate, ejections, released, sensitive] = await db.together(() => Promise.all([
+    loadCoreOn(db), trainBreak(db, repo), loadItemRows(db, refs), loadRepoGuards(db, [repo]).then((g) => g.get(repo)),
+    loadEjectionsAt(db, members.map((m) => ({ repo, number: m.number, head: m.head }))), loadReleasedHeads(db, refs), loadSensitive(db, refs),
+  ]));
+  const as: Identity[] = [];
+  if (gate?.disabled) return { as, passed: [], refusal: { refused: `${repo}: ${repoDisabledText(repo)}`, code: "repo-disabled" } };
+  if (!coreOn) return { as, passed: [], refusal: { refused: `${repo}: the item core is off` } };
+  const viewOf = (m: LandMember): ItemRow | null => mergeRowAt(rows.get(itemId({ repo, number: m.number })), m.head, m.car);
+  const stored = (m: LandMember): Refused | null => {
+    const name = `${repo}#${m.number}`;
+    if (off) return { refused: `${name}: ${trainOffText(repo, off)}`, code: "train-off" };
+    const row = viewOf(m);
+    if (!row) return { refused: `${name}: not in the merge queue at ${short(m.head)}` };
+    // The automatic rule's merge, nobody's approval, needs the global switch and the repo's Merge switch now, not only when it was queued.
+    if (automatic(row)) {
+      if (!gate?.pipelineOn) return { refused: `${name}: the pipeline is off`, code: SWITCH_OFF };
+      if (!gate.merge) return { refused: `${name}: ${switchOffText(repo, "merge")}`, code: SWITCH_OFF };
+    }
+    // Nor does it land a head whose content check found what a person looks at first, before the item's own step heard of it too, and
+    // also when the head rides in its car after a push.
+    if (row.approved?.login === AUTO_RULE && sensitive.get(itemId({ repo, number: m.number }))?.barred.includes(m.head)) return { refused: `${name}: ${short(m.head)} changes what a person looks at first` };
+    // Held across passes and restarts: an ejected head lands only once the ejection is found wrong or set aside at or after it; a
+    // later ejection at the same head holds it again.
+    const key = `${name}@${m.head}` as const;
+    const ejection = ejections.get(key);
+    if (ejection && !ejectionReleased(released, key, ejection)) return { refused: `${name}: ejected from a merge car at ${short(m.head)}` };
+    const login = runsAs(row);
+    as.push(login ? `user:${login}` : "app");
+    return null;
+  };
+  let refusal: MemberRefused | null = null;
+  const passed: (LandMember & { rides: boolean })[] = [];
+  for (const m of members) {
+    const r = stored(m);
+    if (r) { refusal = { ...r, number: m.number }; break; }
+    passed.push({ ...m, rides: rows.get(itemId({ repo, number: m.number }))?.mergeQueued?.head !== m.head });
   }
-  const moved = await liveAt(ref, head, live);
-  return moved ?? make(ref, { kind: "merge" }, head, queued.as);
+  return { as, passed, refusal };
+}
+
+/**
+ * guardQueuedMerge of several PRs of one repo: who each is merged as, or the refusal of the first, in the order given, that does not
+ * pass. What is stored is read first (storedMerges), then GitHub once for the PRs up to the first
+ * one refused (Live `heads`; one by one where `live` has none). A PR GitHub shows closed or at another head is read again with its
+ * checks, which stores them, so the item core learns of it. A member a running car holds (`car`) passes at another head too: `moved`
+ * has the head GitHub shows for each such PR.
+ */
+async function queuedMerges(db: Db, repo: string, members: readonly LandMember[], live: Live): Promise<{ as: Identity[]; moved: ReadonlyMap<number, string> } | MemberRefused> {
+  const { as, passed, refusal } = await storedMerges(db, repo, members);
+  let read: Live = live;
+  if (live.heads && passed.length) {
+    try {
+      const heads = await live.heads(repo, passed.map((m) => m.number));
+      read = async (_repo, number) => heads.get(number) ?? null;
+    } catch (e) {
+      read = async () => { throw e; };
+    }
+  }
+  const moved = new Map<number, string>();
+  for (const m of passed) {
+    const refused = await liveAt({ repo, number: m.number }, m.head, read, "head", true, m.car === undefined ? undefined : (now) => moved.set(m.number, now));
+    // The item core learns of a push the mirror does not show yet; it knows the push of a version that rides already.
+    if (read !== live && (refused || (moved.has(m.number) && !m.rides))) await live(repo, m.number).catch(() => null);
+    if (refused) return { ...refused, number: m.number };
+  }
+  return refusal ?? { as, moved };
 }
 
 /** The item core's grant for the merge of a batch PR at its tip: every member passes guardQueuedMerge at its batched head. Made as the app. */
 export async function guardQueuedBatch(db: Db, batch: Ref & { head: string }, members: { number: number; head: string }[], live: Live): Promise<Guarded<"merge"> | Refused> {
-  for (const m of members) {
-    const r = await guardQueuedMerge(db, { repo: batch.repo, number: m.number }, m.head, live);
-    if ("refused" in r) return r;
-  }
-  return await liveAt(batch, batch.head, live, "the batch branch") ?? make(batch, { kind: "merge" }, batch.head);
+  const r = await queuedMerges(db, batch.repo, members, live);
+  if ("refused" in r) return { refused: r.refused, ...(r.code ? { code: r.code } : {}) };
+  return await liveAt(batch, batch.head, live, "the batch branch", true) ?? make(batch, { kind: "merge" }, batch.head);
 }
 
 /**
  * A merge train landing: the default branch moves by fast-forward to a commit that holds `land` (src/github/write.ts ghFastForward).
  * Only `guardLand` makes one.
  */
-export type GuardedLand = GuardedRepo & { readonly land: readonly { number: number; head: string }[] };
+export type GuardedLand = GuardedRepo & { readonly land: readonly LandMember[]; /** The members GitHub shows at a newer head, with that head: only the version the car holds lands. */ readonly moved: ReadonlyMap<number, string> };
 
 /**
  * The item core's grant to land merge train cars (a car with the cars below it, or a car of one): every member passes
- * guardQueuedMerge at the head it was built with. Made as the app, since one push lands PRs that several people approved. A refusal
+ * guardQueuedMerge at the head it was built with, or rides in its car at that head (LandMember `car`), and the repo's Merge train is on. Made as the app, since one push lands PRs that several people approved. A refusal
  * names the first member that does not pass (`number`).
  */
-export async function guardLand(db: Db, repo: string, members: readonly { number: number; head: string }[], live: Live): Promise<GuardedLand | (Refused & { number?: number })> {
+export async function guardLand(db: Db, repo: string, members: readonly LandMember[], live: Live): Promise<GuardedLand | (Refused & { number?: number })> {
   if (!members.length) return { refused: `${repo}: nothing to land` };
-  for (const m of members) {
-    const r = await guardQueuedMerge(db, { repo, number: m.number }, m.head, live);
-    if ("refused" in r) return { ...r, number: m.number };
-  }
-  return { scope: "repo", need: "merge", repo, as: "app", land: members.map((m) => ({ number: m.number, head: m.head })) } as unknown as GuardedLand;
+  const r = await queuedMerges(db, repo, members, live);
+  // Merge train off is refused for the repo, not a member, so the landing leaves every car as it is (src/merge/train/land.ts).
+  if ("refused" in r) return r.code === "train-off" ? { refused: r.refused, code: r.code } : r;
+  return { scope: "repo", need: "merge", repo, as: "app", land: members.map((m) => ({ number: m.number, head: m.head, ...(m.car !== undefined ? { car: m.car } : {}) })), moved: r.moved } as unknown as GuardedLand;
 }
+
+/** What refuses any write of the merge train of src/train, read once for the writes of one step (guardTrainWrite). */
+export type TrainGates = { readonly coreOn: boolean; readonly off: TripRow | undefined; readonly gate: RepoGuard | undefined };
+export async function trainGates(db: Db, repo: string): Promise<TrainGates> {
+  const [coreOn, off, gates] = await db.together(() => Promise.all([loadCoreOn(db), trainBreak(db, repo), loadRepoGuards(db, [repo])]));
+  return { coreOn, off, gate: gates.get(repo) };
+}
+
+/** `automatic`: the car holds a merge that nobody approved, which needs the switches. */
+function trainRefusal({ coreOn, off, gate }: TrainGates, repo: string, automatic: boolean): Refused | null {
+  if (gate?.disabled) return { refused: `${repo}: ${repoDisabledText(repo)}`, code: "repo-disabled" };
+  if (!coreOn) return { refused: `${repo}: the item core is off` };
+  if (off) return { refused: `${repo}: ${trainOffText(repo, off)}`, code: "train-off" };
+  if (automatic && !gate?.pipelineOn) return { refused: `${repo}: the pipeline is off`, code: SWITCH_OFF };
+  if (automatic && !gate?.merge) return { refused: `${repo}: ${switchOffText(repo, "merge")}`, code: SWITCH_OFF };
+  return null;
+}
+
+/** The grant of the merge train's writes around its cars: their branches, pull requests and checks. It is no GuardedLand, so nothing can land with it. */
+export function guardTrainWrite(gates: TrainGates, repo: string, automatic: boolean): GuardedRepo | Refused {
+  return trainRefusal(gates, repo, automatic) ?? { scope: "repo", need: "merge", repo, as: "app" } as unknown as GuardedRepo;
+}
+
+/** A pull request a car lands at `head`, approved there at `approvedAt` (ms). `newer`: the later approval of another commit that the step knew of. */
+export type TrainMember = { number: number; head: string; approvedAt: number; newer: string | null };
+
+/**
+ * The grant of the merge train of src/train to land a car. The train itself checks each approval against a fresh read of its PR (src/train/eligible.ts),
+ * so this checks what no PR shows: the item core, the repo and its merge train are on, and the switches that a merge nobody approved needs. All of it is read
+ * here, and so are the items, since a hold or a withdrawn approval may have come after the step read its rows; one that waits in the item core's
+ * inbox counts too. The train's own events there say nothing of an approval. An approved commit lands whatever is pushed after it; only an approval
+ * of another commit that the step has not seen (`newer`) refuses it, since that one may take its place.
+ */
+export async function guardTrain(db: Db, repo: string, land: readonly TrainMember[], automatic: boolean): Promise<GuardedLand | Refused> {
+  const items = land.map(({ number }) => ({ repo, number }));
+  const [gates, rows, pending] = await db.together(() => Promise.all([trainGates(db, repo), loadItemRows(db, items), itemsWithPending(db, repo)]));
+  const refusal = trainRefusal(gates, repo, automatic);
+  if (refusal) return refusal;
+  for (const { number, head, approvedAt, newer } of land) {
+    const item = { repo, number };
+    const row = rows.get(itemId(item)), name = shownRef(repo, number);
+    if (row?.parked) return { refused: `${name}: held by ${row.parked.by}` };
+    if (row?.goal !== "merge" || !row.approved) return { refused: `${name}: not approved for merge` };
+    if (pending.has(number)) return { refused: `${name}: an event of it is not handled yet` };
+    const later = laterApproval(row, head, approvedAt);
+    if (later !== null && later !== newer) return { refused: `${name}: approved at ${short(later)} since` };
+  }
+  return { scope: "repo", need: "merge", repo, as: "app", land: land.map(({ number, head }) => ({ number, head })), moved: new Map() } as unknown as GuardedLand;
+}
+
+/**
+ * Why what guardLand let through may not land any more by what the tables say now, or null: read right before the landing's GitHub
+ * writes begin, since the live reads between the grant and them take time in which a switch or a PR's place in the queue may change.
+ */
+export const landingStopped = async (db: Db, g: GuardedLand): Promise<Refused | null> => (await storedMerges(db, g.repo, g.land)).refusal;
 
 /**
  * The item core's grant to approve the fork runs GitHub holds on a batch PR at its tip: every member passes guardQueuedMerge at its
  * batched head, where it was reviewed, and the batch branch is still at its tip. Made as the app.
  */
-export async function guardBatchRuns(db: Db, batch: Ref & { head: string }, members: { number: number; head: string }[], live: Live): Promise<Guarded<"approve-ci"> | Refused> {
-  for (const m of members) {
-    const r = await guardQueuedMerge(db, { repo: batch.repo, number: m.number }, m.head, live);
-    if ("refused" in r) return r;
-  }
-  return await liveAt(batch, batch.head, live, "the batch branch") ?? make(batch, { kind: "approve-ci" }, batch.head);
+export async function guardBatchRuns(db: Db, batch: Ref & { head: string }, members: readonly LandMember[], live: Live): Promise<Guarded<"approve-ci"> | Refused> {
+  const r = await queuedMerges(db, batch.repo, members, live);
+  if ("refused" in r) return { refused: r.refused, ...(r.code ? { code: r.code } : {}) };
+  return await liveAt(batch, batch.head, live, "the batch branch", true) ?? make(batch, { kind: "approve-ci" }, batch.head);
 }
 
 /**
@@ -223,36 +389,82 @@ export async function guardImplementTask(db: Db, ref: Ref, taskId: number): Prom
 }
 
 /**
- * The grant for a triage label write on an item (src/labels): its labels are still due at the current classification run
- * (src/triage/select.ts) and may be written for `by` (the global switch for the pipeline's own jobs; the repo's switch unless
- * a person started or approved the item). Read right before the write. Made as the app.
+ * The grants for triage label writes on items of one batch (src/labels), from one reading of their triage state: for each item, every
+ * label of `add`, the planned write, is still due at the current classification run (src/triage/select.ts) and may be written for
+ * `by` (the global switch for the pipeline's own jobs; the repo's switch unless a person started or approved the item). Read just
+ * before the batch's write, which goes out in one request. Made as the app. Keyed by `repo#number`.
  */
-export async function guardLabels(db: Db, ref: Ref, by: By, run: string): Promise<GuardedItem | Refused> {
-  const name = `${ref.repo}#${ref.number}`;
-  const [t] = await loadTriage(db, { refs: [name], run });
+export async function guardLabelsAll(db: Db, items: readonly { ref: Ref; add: readonly string[] }[], by: By, run: string): Promise<Map<string, GuardedItem | Refused>> {
+  const out = new Map<string, GuardedItem | Refused>();
+  if (!items.length) return out;
+  const names = items.map((i) => `${i.ref.repo}#${i.ref.number}`);
+  const repos = [...new Set(items.map((i) => i.ref.repo))];
+  const triaged = new Map((await loadTriage(db, { refs: names, run, ...(repos.length === 1 && { repo: repos[0] }) })).map((t) => [`${t.facts.repo}#${t.facts.number}`, t]));
+  items.forEach(({ ref, add }, k) => {
+    const name = names[k]!, t = triaged.get(name);
+    out.set(name, labelGrant(name, ref, t, by, add));
+  });
+  return out;
+}
+
+function labelGrant(name: string, ref: Ref, t: Triaged | undefined, by: By, add: readonly string[]): GuardedItem | Refused {
   if (!t) return { refused: `${name}: not an open item the pipeline tracks`, code: "untracked" };
   const due = t.actions.find((a) => a.kind === "label");
   if (!due) return { refused: `${name}: no labels are due for it any more`, code: "unplanned" };
+  // Every planned label must still be due: a type or priority label a person set since, or a changed rating, drops it.
+  const now = (due.params?.add as string[] | undefined) ?? [];
+  const stale = add.filter((a) => !now.some((d) => d.toLowerCase() === a.toLowerCase()));
+  if (stale.length) return { refused: `${name}: ${stale.join(", ")} no longer due`, code: "unplanned" };
   const why = triageRefusal(t.facts, due, by);
   if (why) return { refused: `${name}: ${why}` };
   return { scope: "item", action: { kind: "label" }, repo: ref.repo, number: ref.number, as: "app" } as unknown as GuardedItem;
+}
+
+/** guardLabelsAll for one item. */
+export async function guardLabels(db: Db, ref: Ref, by: By, run: string, add: readonly string[]): Promise<GuardedItem | Refused> {
+  return (await guardLabelsAll(db, [{ ref, add }], by, run)).get(`${ref.repo}#${ref.number}`)!;
+}
+
+/**
+ * What guardCoreEffect reads: the core switch, the item's row and the repo's gate. The outbox reads them once for a round of
+ * due effects (src/effects/outbox.ts OutboxBatch) and its writers pass them on; `guardReads` reads them for one write.
+ */
+export type GuardReads = { core(): Promise<boolean>; itemRow(ref: Ref): Promise<ItemRow | null>; repoGate(repo: string): Promise<RepoGate> };
+
+/** The reads of one write: each read now, once; a read that failed is made again when asked again. */
+export function guardReads(db: Db): GuardReads {
+  const rows = new Map<string, Promise<ItemRow | null>>(), gates = new Map<string, Promise<RepoGate>>(), cores = new Map<string, Promise<boolean>>();
+  const once = <T>(m: Map<string, Promise<T>>, key: string, load: () => Promise<T>): Promise<T> => {
+    const known = m.get(key);
+    if (known) return known;
+    const p = load();
+    m.set(key, p);
+    // Not awaited on purpose: the caller awaits `p` and sees its error; this only forgets the failed read.
+    void p.catch(() => { if (m.get(key) === p) m.delete(key); });
+    return p;
+  };
+  return {
+    core: () => once(cores, "core", () => setting(db, SETTINGS.coreV2.name).then((v) => SETTINGS.coreV2.read(v) as boolean)),
+    itemRow: (ref) => once(rows, `${ref.repo}#${ref.number}`, () => loadItemRow(db, ref)),
+    repoGate: (repo) => once(gates, repo, () => repoGate(db, repo)),
+  };
 }
 
 /**
  * The item core's grants for an effect its reducer queued (src/effects/writers.ts): the core is on (setting core_v2) and the
  * item has an item core row. Work a person started, approved or commanded (a write made as a person) passes in a repo that is off; the automatic rule's work needs
  * the repo's switch and the global switch on, read now. Made as `as` (a close or a merge-related write made as the person),
- * else the app.
+ * else the app. `reads`: the outbox round's reads of these (GuardReads), else they are read now.
  */
-export async function guardCoreEffect(db: Db, ref: Ref, as: string | null): Promise<{ item: GuardedItem; repo: GuardedRepo } | Refused> {
+export async function guardCoreEffect(db: Db, ref: Ref, as: string | null, reads: GuardReads = guardReads(db)): Promise<{ item: GuardedItem; repo: GuardedRepo } | Refused> {
   const name = `${ref.repo}#${ref.number}`;
-  if (!SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name))) return { refused: `${name}: the item core is off` };
-  const row = ref.number === 0 ? null : await loadItemRow(db, ref);
+  if (!(await reads.core())) return { refused: `${name}: the item core is off` };
+  const row = ref.number === 0 ? null : await reads.itemRow(ref);
   if (ref.number !== 0 && !row) return { refused: `${name}: not an item the item core holds` };
   // A write made as a person (`as`: the approver, or whoever gave the command, e.g. a close) is that person's work too.
   const person = [row?.started?.login, row?.approved?.login, as].some((l) => !!l && l !== AUTO_RULE);
   if (!person) {
-    const gate = await repoGate(db, ref.repo);
+    const gate = await reads.repoGate(ref.repo);
     if (!gate.pipelineOn) return { refused: `${name}: the pipeline is off` };
     if (!gate.on) return { refused: `${name}: the repo's switch is off` };
   }
@@ -268,20 +480,40 @@ export async function guardCoreEffect(db: Db, ref: Ref, as: string | null): Prom
  * that is not the item's (a placement finding's upstream) passes only while it is tracked, its switch and the global switch
  * let the pipeline's own writes through (guardRepo) and it has no quiet pull request; otherwise the filing is refused.
  */
-export async function guardCoreFiling(db: Db, ref: Ref, as: string | null, repo: string): Promise<GuardedRepo | Refused> {
-  const g = await guardCoreEffect(db, ref, as);
+export async function guardCoreFiling(db: Db, ref: Ref, as: string | null, repo: string, reads?: GuardReads): Promise<GuardedRepo | Refused> {
+  const g = await guardCoreEffect(db, ref, as, reads);
   if ("refused" in g) return g;
   if ((await loadQuiet(db, [`${ref.repo}#${ref.number}`])).size) return { refused: `${ref.repo}#${ref.number}: a quiet pull request files no follow-up` };
   if (repo === ref.repo) return g.repo;
-  if (!(await loadTrackedRepos(db, [repo])).has(repo)) return { refused: `${repo}: not a tracked repo, so ${ref.repo}#${ref.number}'s follow-up is not filed there` };
+  if (!(await loadTrackedRepos(db, [repo])).has(repo)) return { refused: `${shownRepo(repo)}: not a tracked repo, so ${shownRef(ref.repo, ref.number)}'s follow-up is not filed there` };
   if ((await listQuietPrs(db, { repo })).size) return { refused: `${repo}: it has a quiet pull request, so ${ref.repo}#${ref.number}'s follow-up is not filed there` };
   return await guardRepo(db, repo, "comment", "pipeline", as ?? undefined);
 }
 
 /** The item core's grant for a run write of a PR at `head` (fork-run approval, a rerun of failed jobs): guardCoreEffect's rule. */
-export async function guardCoreRuns<K extends "approve-ci" | "cifix">(db: Db, ref: Ref, kind: K, head: string, as: string | null): Promise<Guarded<K> | Refused> {
-  const g = await guardCoreEffect(db, ref, as);
+export async function guardCoreRuns<K extends "approve-ci" | "cifix">(db: Db, ref: Ref, kind: K, head: string, as: string | null, reads?: GuardReads): Promise<Guarded<K> | Refused> {
+  const g = await guardCoreEffect(db, ref, as, reads);
   return "refused" in g ? g : make(ref, { kind } as Want<K>, head, g.item.as);
+}
+
+/**
+ * The item core's grant to dismiss a writer's changes-requested review on a PR at `head`, after a review takeover proved the changes
+ * it asked for (src/effects/writers.ts `dismiss-review`): guardCoreEffect's rule for the item, and a live read that the PR is still
+ * open at `head`. Made as `as`, else the app.
+ */
+export async function guardCoreDismiss(db: Db, ref: Ref, head: string, live: Live, as: string | null, reads?: GuardReads): Promise<Guarded<"dismiss-review"> | Refused> {
+  const g = await guardCoreEffect(db, ref, as, reads);
+  if ("refused" in g) return g;
+  return await liveAt(ref, head, live, "head", true) ?? make(ref, { kind: "dismiss-review" }, head, g.item.as);
+}
+
+/**
+ * The item core's grant to resolve AutoCraft's own review threads on a PR whose fixes were confirmed at `head`: guardCoreEffect's rule
+ * for the item. The write itself reads the thread, the PR's state and its head live (src/github/write.ts ghResolveThread).
+ */
+export async function guardCoreResolve(db: Db, ref: Ref, head: string, as: string | null, reads?: GuardReads): Promise<Guarded<"resolve-thread"> | Refused> {
+  const g = await guardCoreEffect(db, ref, as, reads);
+  return "refused" in g ? g : make(ref, { kind: "resolve-thread" }, head, g.item.as);
 }
 
 /** The write kind and bucket a pushing task's push goes as: a fix or a person's change is a fix-up, a CI fix a CI fix, a merge of the default branch a conflict push. */
@@ -295,9 +527,10 @@ export const TASK_PUSH_ACTION: Partial<Record<TaskKind, string>> = { fix: "fixup
 
 /**
  * The item core's grant for a task's push to a PR's branch (src/task/gate.ts, design 3.2 step 6): the core is on (setting core_v2),
- * the task is the PR's running pushing task and started at `head`, the PR is held by the item core, not parked or ended, and it is
- * still open at `head` on GitHub. Made as the app: AutoCraft authors the change. The gate's lease has checked the item's own
- * conditions (I4, I8) right before; this grant is what write.ts takes.
+ * the task is the PR's running pushing task and started at `head`, the PR is held by the item core, not parked or ended, it is out of the
+ * merge queue at `head`, and it is still open at `head` on GitHub. Made as the app: AutoCraft authors the change. The gate's lease has checked the item's own
+ * conditions (I4, I8) right before; this grant is what write.ts takes. AutoCraft's own push on automatic work also needs the global
+ * switch and the repo's Fix switch on.
  */
 export async function guardTaskPush(db: Db, ref: Ref, taskId: number, head: string, live: Live): Promise<Guarded<AskKind> | Refused> {
   const name = `${ref.repo}#${ref.number}`;
@@ -312,5 +545,14 @@ export async function guardTaskPush(db: Db, ref: Ref, taskId: number, head: stri
   if (!want || !task.pushes) return { refused: `${name}: a ${task.kind} task does not push` };
   if (task.state !== "running") return { refused: `${name}: ${task.kind} task ${taskId} is ${task.state}` };
   if (task.headAtStart !== head) return { refused: `${name}: ${task.kind} task ${taskId} started at ${short(task.headAtStart)}, not ${short(head)}` };
+  // A car may land the approved version of a PR that keeps its place in the merge queue: the PR leaves it before anything is pushed.
+  if ((row.mergeQueued ?? row.mergePaused)?.head === head) return { refused: `${name}: still in the merge queue at ${short(head)}`, code: STILL_QUEUED };
+  // AutoCraft's own push on automatic work, which no person asked for, needs the global switch and the repo's Fix switch now: a
+  // switch turned off while the task ran stops its push.
+  if (automatic(row) && !(task.requestedBy && task.requestedBy.login !== AUTO_RULE)) {
+    const g = await repoGate(db, ref.repo);
+    if (!g.pipelineOn) return { refused: `${name}: the pipeline is off` };
+    if (!g.fix) return { refused: `${name}: ${switchOffText(ref.repo, "fix")}` };
+  }
   return await liveAt(ref, head, live) ?? make(ref, want, head);
 }

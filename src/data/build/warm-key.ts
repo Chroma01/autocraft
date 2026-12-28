@@ -17,5 +17,7 @@ export const warmBytesKey = (key: string): string => `warm_bytes:${key}`;
 /** Whether a reflink from `node`'s warm store into a build pod's volume worked, as the pod's last probe found ("1" or "0"). */
 export const warmReflinkKey = (node: string): string => `warm_reflink:${node}`;
 export const warmRebuildKey = (repo: string): string => `warm_rebuild:${repo}`;
+/** JSON WarmLockMark: whether a head's Cargo.lock differs from the one of the repo's newest warm build, done or in flight (warm-queue.ts markLockChanges). */
+export const warmLockKey = (repo: string): string => `warm_lock:${repo}`;
 export const mirrorSourcesKey = (repo: string): string => `mirror_git_sources:${repo}`;
 export const repoToolchainKey = (repo: string): string => `repo_toolchain:${repo}`;

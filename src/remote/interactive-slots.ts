@@ -2,7 +2,10 @@
 // their helpers may hold on the interactive lane together (claimCall with `interactiveLane`). Only calls on the interactive
 // lane (remote_calls.lane) use these slots, and they use no other slot. No row means the default: 1 for an operator and for a
 // shared runner (a user whose settings take everything: not Manual only, every repo, every task, every item), 0 for others. So the
-// chat router's reading (read.ts) finds a shared runner first, and the sender's own runner stays its fallback.
+// chat router's reading (read.ts) finds a shared runner first, and the sender's own runner stays its fallback. Discord calls
+// (discord.*) run in the Interactive slots of any maintainer's or operator's Task Runner whose settings take them, a shared
+// runner's first (src/remote/calls.ts claimOrder); one whose data includes a private repo needs write permission on it
+// (enqueueCall), as every other call.
 import type { Db } from "../db/index.ts";
 import { INTERACTIVE_SLOTS_MAX, laneOf, loadUserSettings, saveUserSettings, type UserSettings } from "../data/runners/index.ts";
 
@@ -12,12 +15,6 @@ export const INTERACTIVE_SLOTS_KEY = "interactive_slots";
 export const INTERACTIVE_HELPER = "1.4.0";
 /** Whether a call runs on the interactive lane. */
 export const interactive = (r: { lane: string | null; prompt_id: string }): boolean => laneOf(r) === "interactive";
-
-/** The slots of a stored value (undefined: no row), for operators' rows read without their other settings: the role's default, 1 for an operator and 0 for others. */
-export function interactiveSlotsOf(value: string | undefined, role: string): number {
-  const n = value !== undefined ? Number(value) : NaN;
-  return Number.isInteger(n) && n >= 0 && n <= INTERACTIVE_SLOTS_MAX ? n : role === "operator" ? 1 : 0;
-}
 
 /** The settings that make a user's runners shared runners: they take everything. */
 export type SharedSettings = Pick<UserSettings, "manualOnly" | "repos" | "skipTasks" | "taskItems">;

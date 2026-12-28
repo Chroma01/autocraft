@@ -16,7 +16,7 @@ import { parkJob } from "../src/runner/park.ts";
 import { saveSettings } from "../src/data/control/settings.ts";
 import { insertTask, moveTask } from "../src/data/task/index.ts";
 import { needsPg, TEST_PG_URL, testDatabase } from "./test-db.ts";
-import { JOBS_DOMAIN } from "../src/db/domains.ts";
+import { forgetDomainSetting, JOBS_DOMAIN } from "../src/db/domains.ts";
 import type { DbEvent } from "../src/db/index.ts";
 
 const T0 = "2026-01-01T00:00:00Z";
@@ -35,7 +35,7 @@ test("the job lifecycle's writes: one round trip each on Postgres, the same rows
       tasks.set(id, task);
       return id;
     };
-    const claim = async (id: number) => await claimJob(db, { id, step: "task", repo: "o/r", number: null, task: tasks.get(id)!, lane: null, cap: null, mutexSteps: [], logPath: `/tmp/job-${id}.log` });
+    const claim = async (id: number) => await claimJob(db, { id, holder: "test:1", step: "task", repo: "o/r", number: null, task: tasks.get(id)!, lane: null, cap: null, mutexSteps: [], logPath: `/tmp/job-${id}.log` });
     // The domain setting's read, once per 5 s, goes before the first declared write.
     await claim(await job("queued", -1));
 
@@ -64,7 +64,7 @@ test("the job lifecycle's writes: one round trip each on Postgres, the same rows
     assert.ok(!events.some((e) => e.kind === "query" && e.sql.includes("exited with code")), "the error text is in no statement's text");
     // A claim the queue's rules refuse changes nothing: the same task already runs.
     const twin = await job("queued", -1);
-    assert.equal(await claim(twin), false);
+    assert.equal(await claim(twin), null);
 
     const task = await insertTask(db, { item: { repo: "o/r", number: 1 }, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "h" }, T0);
     assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: T0 }));
@@ -89,8 +89,9 @@ test("the job lifecycle's writes: one round trip each on Postgres, the same rows
     assert.deepEqual(woken, [b]);
     if (!pg) return;
     console.log(`round trips: ${JSON.stringify({ ...rt, failedEnd, park, wake })}`);
-    // The outcome carries texts, so it is a parameterised row write: BEGIN with the fence check, the update, COMMIT.
-    assert.deepEqual(rt, { claim: 1, pid: 1, result: 3, end: 2 });
+    // The outcome carries texts, so it is a parameterised row write: a fenced lone write sends BEGIN with the fence check, the
+    // update and COMMIT as one message.
+    assert.deepEqual(rt, { claim: 1, pid: 1, result: 1, end: 2 });
     // The read, BEGIN, the row with its error, then the leases' release with the COMMIT.
     assert.equal(failedEnd, 4);
     assert.equal(wake, 1);
@@ -144,6 +145,8 @@ test("a batch with `commit` in a transaction that must run again under the write
     const db = queryDb(await t.open());
     const k = db.k as any;
     await db.run(k.insertInto("settings").values({ key: "writer_lock_domains", value: "jobs" }));
+    // The insert's own write read the setting before it held the value; this process would keep that reading for DOMAINS_TTL_MS.
+    forgetDomainSetting();
     let runs = 0;
     const got = await db.write(async () => {
       runs++;

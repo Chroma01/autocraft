@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { NavLink, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { Dialog } from "radix-ui";
-import { BookOpenIcon, CaretRightIcon, ChartLineUpIcon, CpuIcon, GearSixIcon, HouseIcon, ListBulletsIcon, ListIcon, MagnifyingGlassIcon, QuestionIcon, QueueIcon, RobotIcon, SidebarSimpleIcon, XIcon, type Icon } from "@phosphor-icons/react";
+import { BookOpenIcon, CaretRightIcon, ChartLineUpIcon, GaugeIcon, GearSixIcon, HouseIcon, ListBulletsIcon, ListIcon, MagnifyingGlassIcon, PlugsConnectedIcon, QuestionIcon, QueueIcon, RobotIcon, SidebarSimpleIcon, TrainIcon, XIcon, type Icon } from "@phosphor-icons/react";
 import { t, tk } from "../../../src/i18n/index.ts";
 import { modules } from "../registry";
 import { can } from "../registry/permissions";
@@ -33,16 +33,20 @@ interface Page {
   label: string;
   icon?: Icon;
   also?: string[];
+  /** Further permission for the rail entry only; the route's own permission still decides who can open the page. */
+  rail?: Permission;
 }
 
 const MAIN: Page[] = [
   { to: "/", label: tk("Home"), icon: HouseIcon },
+  { to: "/merge-train", label: tk("Merge train"), icon: TrainIcon },
+  { to: "/overview", label: tk("Overview"), icon: GaugeIcon },
   { to: "/items", label: tk("Items"), icon: ListBulletsIcon },
   { to: "/queue", label: tk("Work queue"), icon: QueueIcon },
   { to: "/agents", label: tk("Agents"), icon: RobotIcon },
   { to: "/stats", label: tk("Stats"), icon: ChartLineUpIcon, also: ["/main-ci"] },
 ];
-const RUNNER: Page = { to: "/runner", label: tk("Runner"), icon: CpuIcon, also: ["/connect"] };
+const CONNECT: Page = { to: "/connect", label: tk("Connect"), icon: PlugsConnectedIcon };
 const REFERENCE: Page[] = [
   { to: "/prompts", label: tk("Prompts") },
   { to: "/envs", label: tk("Environments"), also: ["/workspaces"] },
@@ -50,7 +54,8 @@ const REFERENCE: Page[] = [
   { to: "/audit", label: tk("Audit log") },
 ];
 const ADMIN: Page[] = [
-  { to: "/admin/users", label: tk("Users and access"), also: ["/contributors"] },
+  { to: "/admin/users", label: tk("Users and access") },
+  { to: "/contributors", label: tk("Contributors"), rail: "operator" },
   { to: "/repos", label: tk("Repos") },
   { to: "/admin/health", label: tk("Health") },
   { to: "/admin/settings", label: tk("Instance settings"), also: ["/pipeline"] },
@@ -74,11 +79,10 @@ function routeOf(p: Page, routes: RouteDef[]): RouteDef | undefined {
 function useRail(user: User, routes: RouteDef[]) {
   const opens = (p: Page) => {
     const r = routeOf(p, routes);
-    return !!r && (!r.permission || can(user, r.permission));
+    return !!r && (!r.permission || can(user, r.permission)) && (!p.rail || can(user, p.rail));
   };
-  const staff = user.role !== "viewer";
   return {
-    main: [...MAIN, ...(staff ? [RUNNER] : [])].filter(opens),
+    main: [...MAIN, CONNECT].filter(opens),
     groups: [
       { id: "reference", label: tk("Reference"), icon: BookOpenIcon, pages: REFERENCE.filter(opens) },
       { id: "admin", label: tk("Admin"), icon: GearSixIcon, pages: ADMIN.filter(opens) },
@@ -194,7 +198,7 @@ function PhoneTabs({ rail }: { rail: Rail }) {
               <Ico aria-hidden className="text-[20px]" />
               {!!count && <span className="num absolute -right-3.5 -top-1 rounded-full bg-accent px-1 text-[10px] font-semibold leading-[14px] text-white">{count}</span>}
             </span>
-            {p.to === "/queue" ? t("Queue") : t(p.label)}
+            {p.to === "/queue" ? t("Queue") : p.to === "/merge-train" ? t("Trains") : t(p.label)}
           </NavLink>
         );
       })}
@@ -263,8 +267,10 @@ export function AppShell() {
     "?": () => setHelp(true),
     "[": () => setRailOpen(!railOpen),
     "g h": () => navigate("/"),
+    "g o": () => navigate("/overview"),
     "g i": () => navigate("/items"),
     "g q": () => navigate("/queue"),
+    "g m": () => navigate("/merge-train"),
     "g s": () => navigate("/stats"),
   });
 

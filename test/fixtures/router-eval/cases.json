@@ -1881,7 +1881,8 @@
    "state": "needs-answer",
    "parts": 0,
    "question": "Plan ready for the PDF/A export. Recommendation: implement the plan.",
-   "planned": true
+   "planned": true,
+   "planQuestion": true
   },
   "message": "yes",
   "expect": {
@@ -1897,15 +1898,16 @@
    "state": "needs-answer",
    "parts": 0,
    "question": "Plan ready for the PDF/A export. Recommendation: implement the plan.",
-   "planned": true
+   "planned": true,
+   "planQuestion": true
   },
   "message": "yes, but use the existing metadata helper instead of a new one",
   "expect": {
    "kind": "skills",
    "skills": [
     {
-     "skill": "implement",
-     "instructions": "use the existing metadata helper instead of a new one",
+     "skill": "plan",
+     "instructions": "yes, but use the existing metadata helper instead of a new one",
      "parts": null
     }
    ],
@@ -1913,8 +1915,8 @@
    "weight": null,
    "answersQuestion": true
   },
-  "risk": "medium",
-  "why": "yes with instructions for the recommended skill"
+  "risk": "low",
+  "why": "free text answering a plan question changes the plan"
  },
  {
   "id": "answers-17",
@@ -2013,6 +2015,60 @@
   },
   "risk": "low",
   "why": "no answer given"
+ },
+ {
+  "id": "answers-21",
+  "item": {
+   "kind": "issue",
+   "state": "needs-answer",
+   "parts": 0,
+   "question": "Plan revision 1 is ready (size L). Implement it as planned? Or reply with changes to the plan.",
+   "planned": true,
+   "planQuestion": true
+  },
+  "message": "Change the plan: keep the parser where it is instead of moving it into a new module. Read the cached copy first and only fetch when it is older than a day. Leave the settings page out of this change; it gets its own issue.",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "plan",
+     "instructions": "Change the plan: keep the parser where it is instead of moving it into a new module. Read the cached copy first and only fetch when it is older than a day. Leave the settings page out of this change; it gets its own issue.",
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null,
+   "answersQuestion": true
+  },
+  "risk": "low",
+  "why": "a paragraph of plan changes that opens with 'Change the plan:' answers the plan question as changes to it"
+ },
+ {
+  "id": "answers-22",
+  "item": {
+   "kind": "issue",
+   "state": "needs-answer",
+   "parts": 0,
+   "question": "Plan revision 1 is ready (size L). Implement it as planned? Or reply with changes to the plan.",
+   "planned": true,
+   "planQuestion": true
+  },
+  "message": "The export should write the metadata through the existing helper rather than a new one, and the dialog needs no new option. Add a test for an empty document as well.",
+  "expect": {
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "plan",
+     "instructions": "The export should write the metadata through the existing helper rather than a new one, and the dialog needs no new option. Add a test for an empty document as well.",
+     "parts": null
+    }
+   ],
+   "approvesMerge": false,
+   "weight": null,
+   "answersQuestion": true
+  },
+  "risk": "low",
+  "why": "a paragraph of plan changes with no lead-in answers the plan question as changes to it"
  },
  {
   "id": "questions-01",

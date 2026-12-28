@@ -6,11 +6,15 @@ import * as kx from "../../db/kx.ts";
 import { retryRows } from "../../db/rows.ts";
 import { JOBS_DOMAIN } from "../../db/domains.ts";
 import { domainWrite } from "../../db/domain-write.ts";
+import { jobClaimLock } from "../../db/fence.ts";
 import { lastLeaseOf, remoteQueuedOf } from "../runners/fragments.ts";
 import { LIVE_JOB_STATES } from "./fragments.ts";
 import { onMergePath, type Goal, type ItemKind } from "../../item/contract.ts";
 import type { TaskKind, TaskScope } from "../../task/contract.ts";
 import { hasFilter, nowIso, numberOf, octets, perItemOf, repoVisible } from "./sql.ts";
+import { JOB_HOLD_MS } from "./leases.ts";
+import { JOBS_READY_CHANNEL } from "./workers.ts";
+import { SAVED_STATE_VERSION } from "../../runner/saved-state.ts";
 import type { CliJob, HiddenRepos, JobRow, JobState, LiveJob, LogCursor, NewJob, QueuedJob, RunningState } from "./types.ts";
 
 /** Longest a Task Runner caller may go unseen and still count as polling; the runner passes `CALLER_STALE_MS` of the remote protocol. */
@@ -77,8 +81,17 @@ export async function loadJobs(db: Db, ids: number[]): Promise<Map<number, JobRo
   if (!ids.length) return out;
   const q = queryDb(db);
   for (const part of kx.chunks(ids)) {
-    for (const r of await q.all(q.k.selectFrom("jobs").select(kx.cols("jobs")).$narrowType<{ state: JobState }>().where(kx.inList(db, "id", part, "bigint")))) out.set(r.id, r);
+    for (const r of await q.all(jobsQuery(db, part))) out.set(r.id, r);
   }
+  return out;
+}
+
+/** loadJobs' statement for one chunk of ids. */
+export const jobsQuery = (db: Db, ids: readonly number[]) => queryDb(db).k.selectFrom("jobs").select(kx.cols("jobs")).$narrowType<{ state: JobState }>().where(kx.inList(db, "id", [...ids], "bigint"));
+
+/** jobsQuery's rows by id, as loadJobs gives them. */
+export function jobsFrom(rows: readonly unknown[], out = new Map<number, JobRow>()): Map<number, JobRow> {
+  for (const r of rows as JobRow[]) out.set(Number(r.id), r);
   return out;
 }
 
@@ -99,41 +112,69 @@ export async function listJobs(db: Db, filter: { step?: string; state?: string; 
 
 const liveJobs = (db: Db) => {
   const q = queryDb(db);
-  return q.k.selectFrom("jobs").select(["id", "step", "state", "repo", numberOf(db).as("number"), "params", "items", "requested_by", "requested_at", "resumes", "cancel_requested_at", "started_at", "pid", "wake_key", "wake_at"])
+  return q.k.selectFrom("jobs").select(["id", "step", "state", "repo", numberOf(db).as("number"), "params", "items", "requested_by", "requested_at", "resumes", "cancel_requested_at", "started_at", "pid", "wake_key", "wake_at", "saved_version"])
     .$narrowType<{ state: JobState }>().where("state", "in", LIVE_JOB_STATES).orderBy("id");
 };
 
 /** Queued, running and parked (`waiting`) jobs. */
 export async function loadLiveJobs(db: Db): Promise<LiveJob[]> {
-  return (await queryDb(db).all(liveJobs(db))).map((r) => ({ ...r, number: r.number === null ? null : Number(r.number) }));
+  // The conversion of the bigint saved_version is defensive: the pool already parses int8 to a number.
+  return (await queryDb(db).all(liveJobs(db))).map((r) => ({ ...r, number: r.number === null ? null : Number(r.number), saved_version: r.saved_version === null ? null : Number(r.saved_version) }));
+}
+
+/** The running jobs' rows as the job host's checks read them (RunningState); `ids` limits them to those jobs. */
+const runningStates = (db: Db, nowMs: number, callerStaleMs: number, ids?: readonly number[]) => {
+  const q = queryDb(db);
+  return q.k.selectFrom("jobs").select((eb) => ["jobs.id", "jobs.cancel_requested_at", "jobs.error", "jobs.started_at",
+    remoteQueuedOf(eb, "jobs.id", nowMs, callerStaleMs).as("remote_queued"), lastLeaseOf(eb, "jobs.id").as("last_lease")]).where("jobs.state", "=", "running")
+    .$if(ids !== undefined, (b) => b.where(kx.inList(db, "jobs.id", [...ids!], "bigint"))).orderBy("jobs.id");
+};
+
+const runningStateOf = (r: { id: number; cancel_requested_at: string | null; error: string | null; started_at: string | null; remote_queued: unknown; last_lease: unknown }): RunningState =>
+  ({ id: r.id, cancel_requested_at: r.cancel_requested_at, error: r.error, started_at: r.started_at, queued: Number(r.remote_queued) === 1, lastLeaseAt: r.last_lease === null ? null : Number(r.last_lease) });
+
+/** The log chunks stored so far, per job, as a resumed job's log copy goes on from them. */
+function logCursorsOf(chunks: readonly { job_id: number; seq: number | bigint; bytes: unknown }[]): Map<number, LogCursor> {
+  const logCursors = new Map<number, LogCursor>();
+  for (const c of chunks) {
+    const cur = logCursors.get(c.job_id) ?? { kept: [] };
+    cur.kept.push({ seq: Number(c.seq), bytes: Number(c.bytes) });
+    logCursors.set(c.job_id, cur);
+  }
+  return logCursors;
 }
 
 /**
- * Everything a runner tick reads, in one round trip of three statements. `callerStaleMs` is how long a remote-call
+ * Everything a runner tick reads, in one round trip of two statements. `callerStaleMs` is how long a remote-call
  * caller may go unseen and still hold its call in the queue.
  */
-export async function loadRunnerTick(db: Db, nowMs: number, callerStaleMs: number = CALLER_STALE_MS): Promise<{ queued: QueuedJob[]; running: RunningState[]; logCursors: Map<number, LogCursor> }> {
+export async function loadRunnerTick(db: Db, nowMs: number, callerStaleMs: number = CALLER_STALE_MS): Promise<{ queued: QueuedJob[]; running: RunningState[] }> {
   const q = queryDb(db);
-  const [running, queued, chunks] = await db.together(() => Promise.all([
-    q.all(q.k.selectFrom("jobs").select((eb) => ["jobs.id", "jobs.cancel_requested_at", "jobs.error", "jobs.started_at",
-      remoteQueuedOf(eb, "jobs.id", nowMs, callerStaleMs).as("remote_queued"), lastLeaseOf(eb, "jobs.id").as("last_lease")]).where("jobs.state", "=", "running").orderBy("jobs.id")),
-    q.all(q.k.selectFrom("jobs").select(["id", "step", "repo", "params", "requested_by", "resumes"]).where("state", "=", "queued").orderBy("id")),
-    q.all(q.k.selectFrom("job_log_chunks").select(["job_id", "seq", "next_start", octets(db, "chunk").as("bytes")])
-      .where("job_id", "in", q.k.selectFrom("jobs as rj").select("rj.id").where("rj.state", "=", "queued").where("rj.resumes", ">", 0)).orderBy("job_id").orderBy("seq")),
+  const [running, queued] = await db.together(() => Promise.all([
+    q.all(runningStates(db, nowMs, callerStaleMs)),
+    q.all(q.k.selectFrom("jobs").select(["id", "step", "repo", "params", "requested_by", "resumes", "dispatched_at", "dispatch_rank"]).where("state", "=", "queued").orderBy("id")),
   ]));
-  const logCursors = new Map<number, LogCursor>();
-  for (const c of chunks) {
-    const cur = logCursors.get(c.job_id) ?? { lastSeq: 0, lastNextStart: 0, bytes: [] };
-    cur.lastSeq = Number(c.seq);
-    cur.lastNextStart = Number(c.next_start);
-    cur.bytes.push(Number(c.bytes));
-    logCursors.set(c.job_id, cur);
-  }
   return {
-    queued: queued.map((r): QueuedJob => ({ id: r.id, step: r.step, repo: r.repo, params: r.params, limit: limitOf(r.params), requested_by: r.requested_by, resumes: Number(r.resumes) })),
-    running: running.map((r): RunningState => ({ id: r.id, cancel_requested_at: r.cancel_requested_at, error: r.error, started_at: r.started_at, queued: Number(r.remote_queued) === 1, lastLeaseAt: r.last_lease === null ? null : Number(r.last_lease) })),
-    logCursors,
+    queued: queued.map((r): QueuedJob => ({
+      id: r.id, step: r.step, repo: r.repo, params: r.params, limit: limitOf(r.params), requested_by: r.requested_by, resumes: Number(r.resumes),
+      dispatched: r.dispatched_at !== null, rank: r.dispatch_rank === null ? null : Number(r.dispatch_rank),
+    })),
+    running: running.map(runningStateOf),
   };
+}
+
+/** The running jobs among `ids`, as the job host's checks read them (loadRunnerTick's `running` for those jobs). One statement. */
+export async function loadRunningStates(db: Db, ids: readonly number[], nowMs: number, callerStaleMs: number = CALLER_STALE_MS): Promise<RunningState[]> {
+  if (!ids.length) return [];
+  return (await queryDb(db).all(runningStates(db, nowMs, callerStaleMs, ids))).map(runningStateOf);
+}
+
+/** Where the stored logs of jobs `ids` end, for the copies of their resumed runs (JobLogCopy.resume). One statement. */
+export async function loadLogCursors(db: Db, ids: readonly number[]): Promise<Map<number, LogCursor>> {
+  if (!ids.length) return new Map();
+  const q = queryDb(db);
+  return logCursorsOf(await q.all(q.k.selectFrom("job_log_chunks").select(["job_id", "seq", octets(db, "chunk").as("bytes")])
+    .where(kx.inList(db, "job_id", [...ids], "bigint")).orderBy("job_id").orderBy("seq")));
 }
 
 /** The job's `limit` param when it is a number. */
@@ -149,14 +190,39 @@ function limitOf(params: string): number | null {
  * (the same work running, the step already working `cap` repos, a running job of a mutex step) are the SQL twin of
  * `jobBlock` with `states: ["running"]`. `lane`: the job's lane param; a per-item job (`approved` or `item`) is one per PR
  * `number`, outside the repo count, and an `item` job also clashes with a job of its repo without a lane. A core `task` job is
- * one per `task`. Under the job queue's domain: under READ COMMITTED two claims whose rules clash would each find the other's
+ * one per `task`; a step with `shared` runs one job per repo (and one that names none), that many at once, whatever `cap`. Under the job queue's domain: under READ COMMITTED two claims whose rules clash would each find the other's
  * job still queued.
+ * The claim takes the job's lease for `holder` (src/data/jobs/leases.ts): `held_by`, `held_until` JOB_HOLD_MS ahead of the server's clock, and the next
+ * claim number, which it returns; null when no row changed. A job whose saved_version is newer than this build's
+ * SAVED_STATE_VERSION (src/runner/saved-state.ts) is not claimed: it stays queued for a newer worker. On Postgres it first
+ * takes the job's fence lock exclusive (src/db/fence.ts), in the same round trip: it waits for the writes under way of the
+ * job's earlier holder, and that holder's later writes find the new claim number and are refused.
  */
-export async function claimJob(db: Db, c: { id: number; step: string; repo: string | null; number: number | null; task?: number | null; lane?: string | null; cap: number | null; mutexSteps: string[]; logPath: string }): Promise<boolean> {
+export async function claimJob(db: Db, c: ClaimRules & { id: number; holder: string }): Promise<number | null> {
+  return (await claimJobs(db, c.holder, [c]))[0]?.row.hold_epoch ?? null;
+}
+
+/**
+ * claimJob's update for each of `jobs` in turn, in one batch (one round trip on Postgres): a job an earlier one of them now blocks is
+ * not claimed. Returns those claimed, with their rows as the claim left them. `dispatched`: only while the runner has dispatched it.
+ */
+async function claimJobs(db: Db, holder: string, jobs: readonly (ClaimRules & { id: number })[], o: { dispatched?: boolean } = {}): Promise<{ id: number; row: JobRow }[]> {
+  if (!jobs.length) return [];
+  const pg = db.dialect === "postgres";
+  const out = await jobsBatch(db, jobs.flatMap((c) => [...(pg ? [jobClaimLock(db, c.id)] : []), claimUpdate(db, holder, c, !!o.dispatched)]));
+  // Each update's result comes after its job's fence lock's.
+  return jobs.flatMap((c, i) => {
+    const row = out[pg ? 2 * i + 1 : i]!.rows[0] as JobRow | undefined;
+    return row ? [{ id: c.id, row: { ...row, id: Number(row.id), hold_epoch: Number(row.hold_epoch) } }] : [];
+  });
+}
+
+/** claimJob's guarded update; it returns the row. */
+function claimUpdate(db: Db, holder: string, c: ClaimRules & { id: number }, dispatched: boolean) {
   const q = queryDb(db);
   const running = (eb: kx.AnyEb, alias: string): any => (kx.schemaEb(eb) as any).selectFrom(`jobs as ${alias}`).where(`${alias}.state`, "=", "running");
-  const [res] = await jobsBatch(db, [q.k.updateTable("jobs").set({ state: "running", started_at: nowIso(), log_path: c.logPath })
-    .where("id", "=", c.id).where("state", "=", "queued")
+  return q.k.updateTable("jobs").set((eb) => ({ state: "running", started_at: nowIso(), log_path: c.logPath, held_by: holder, held_until: kx.serverIso(db, JOB_HOLD_MS), hold_epoch: eb("hold_epoch", "+", 1) }))
+    .where("id", "=", c.id).where("state", "=", "queued").$if(dispatched, (b) => b.where("dispatched_at", "is not", null))
     .where((eb) => {
       // The claimed row's own step and repo, not values: the batch's text carries no job parameters.
       const same = running(eb, "s").whereRef("s.step", "=", "jobs.step").select(eb.lit(1).as("one"));
@@ -173,8 +239,10 @@ export async function claimJob(db: Db, c: { id: number; step: string; repo: stri
         : c.number !== null ? (e: kx.AnyEb) => e.or([laneless(e), e.and([perItemOf(db, e, "s.params"), sameNumber(e)])])
         : (e: kx.AnyEb) => e(e.fn.coalesce(kx.jsonText(db, "s.params", "$.lane"), e.val("")), "<>", "approved");
       const sameWork = c.repo === null ? same : same.where((e: kx.AnyEb) => e.or([e("s.repo", "is", null), e.and([e("s.repo", "=", e.ref("jobs.repo")), lane(e)])]));
-      const conds = [eb.not(eb.exists(sameWork))];
-      if (c.cap !== null && !perItem) {
+      const sameRepo = same.where((e: kx.AnyEb) => e(e.fn.coalesce("s.repo", e.val("")), "=", e.fn.coalesce("jobs.repo", e.val(""))));
+      const conds = [eb.not(eb.exists(c.shared == null ? sameWork : sameRepo))];
+      if (c.shared != null) conds.push(eb(running(eb, "n").whereRef("n.step", "=", "jobs.step").select((e: kx.AnyEb) => e.fn.countAll<number>().as("n")), "<", c.shared));
+      else if (c.cap !== null && !perItem) {
         const repos = running(eb, "p").whereRef("p.step", "=", "jobs.step").where((e: kx.AnyEb) => e.not(perItemOf(db, e, "p.params")));
         conds.push(eb.or([
           eb(repos.select((e: kx.AnyEb) => e.fn.count<number>(e.fn.coalesce("p.repo", e.val(""))).distinct().as("n")), "<", c.cap),
@@ -182,9 +250,130 @@ export async function claimJob(db: Db, c: { id: number; step: string; repo: stri
         ]));
       }
       if (c.mutexSteps.length) conds.push(eb.not(eb.exists(running(eb, "m").where("m.step", "in", c.mutexSteps).select(eb.lit(1).as("one")))));
+      // A job whose saved state a newer build wrote stays queued for a worker of that build.
+      conds.push(eb.or([eb("jobs.saved_version", "is", null), eb("jobs.saved_version", "<=", eb.lit(SAVED_STATE_VERSION))]));
       return eb.and(conds);
-    })]);
-  return res!.changes > 0;
+    }).returning(kx.cols("jobs"));
+}
+
+/**
+ * What claimJob checks of a job beside its row: its step, repo, item, task and lane, its step's repo cap and mutex steps, and the
+ * log file it gets. `shared`: how many jobs of the step run at once, each on a repo of its own, in place of the same-work
+ * rule and the cap (src/runner/steps.ts SHARED_STEPS).
+ */
+export type ClaimRules = { step: string; repo: string | null; number: number | null; task?: number | null; lane?: string | null; cap: number | null; mutexSteps: string[]; shared?: number | null; logPath: string };
+
+/** A queued job as claimReady offers it to its caller's rules. */
+export type ReadyJob = Pick<QueuedJob, "id" | "step" | "repo" | "params" | "limit" | "requested_by" | "resumes">;
+
+/**
+ * claimReady's page size, in queued rows per job it may claim: some rows of a page are blocked by a job that runs or left queued by
+ * `rules`, so claimReady reads further pages until it has `limit` claims or the queue ends.
+ */
+const READY_SCAN = 4;
+
+/**
+ * Dispatches queued jobs to the job workers (the runner's start pass under job_host `workers`): each row's job becomes claimable
+ * (claimReady) at `rank`, its place in the claim order. A job already dispatched keeps its `dispatched_at` and takes the new rank;
+ * a job that left the queue meanwhile is untouched. One batch per 500 rows under the job queue's domain; once a write that
+ * dispatched a job commits, a NOTIFY on JOBS_READY_CHANNEL wakes the workers (Db.afterCommit); new ranks alone wake nobody.
+ * Returns the rows changed.
+ */
+export async function dispatchJobs(db: Db, rows: readonly { id: number; rank: number }[]): Promise<number> {
+  if (!rows.length) return 0;
+  const q = queryDb(db);
+  const at = nowIso();
+  return await jobsWrite(db, async () => {
+    let n = 0, fresh = false;
+    for (const part of kx.batches([...rows])) {
+      const [first, ...rest] = part as [{ id: number; rank: number }, ...{ id: number; rank: number }[]];
+      const ranked = q.k.updateTable("jobs").set((eb) => {
+        // The ranks as integer literals, so Postgres reads the CASE as a number; the ids are bound.
+        let rank = eb.case("id").when(first.id).then(eb.lit(Math.trunc(first.rank)));
+        for (const r of rest) rank = rank.when(r.id).then(eb.lit(Math.trunc(r.rank)));
+        return { dispatch_rank: rank.end() };
+      }).where(kx.inList(q, "id", part.map((r) => r.id), "bigint")).where("state", "=", "queued");
+      // Update already dispatched jobs first so a new dispatch is counted only once.
+      // Equal timestamps cannot distinguish a new dispatch from a rank change.
+      const [reranked, dispatched] = await q.batch([
+        ranked.where("dispatched_at", "is not", null),
+        ranked.where("dispatched_at", "is", null).set({ dispatched_at: at }),
+      ]);
+      n += reranked!.changes + dispatched!.changes;
+      fresh ||= dispatched!.changes > 0;
+    }
+    if (fresh) db.afterCommit(() => db.notify(JOBS_READY_CHANNEL, ""));
+    return n;
+  });
+}
+
+/** A page of dispatched queued jobs in their claim order (readyPage). */
+export type ReadyPage = { jobs: (ReadyJob & { rank: number })[]; /** The queue goes on past it. */ more: boolean };
+
+/**
+ * The dispatched queued jobs (dispatchJobs) a claim of up to `limit` jobs reads first, in their dispatch order (`dispatch_rank`, then
+ * id): `limit * READY_SCAN` rows, past `after` when given. One plain read; joins the caller's wave.
+ */
+export async function readyPage(db: Db, limit: number, after?: { rank: number; id: number }): Promise<ReadyPage> {
+  const q = queryDb(db);
+  const page = limit * READY_SCAN;
+  // Past the last (rank, id) read, not OFFSET: jobs claimed meanwhile leave the queued set and would shift an offset.
+  const rows = await q.all(q.k.selectFrom("jobs").select(["id", "step", "repo", "params", "requested_by", "resumes", "dispatch_rank"]).where("state", "=", "queued").where("dispatched_at", "is not", null)
+    .$if(!!after, (b) => b.where((eb) => eb.or([eb("dispatch_rank", ">", after!.rank), eb.and([eb("dispatch_rank", "=", after!.rank), eb("id", ">", after!.id)])])))
+    .orderBy("dispatch_rank").orderBy("id").limit(page));
+  return {
+    jobs: rows.map((r) => ({ id: Number(r.id), step: r.step, repo: r.repo, params: r.params, limit: limitOf(r.params), requested_by: r.requested_by, resumes: Number(r.resumes), rank: Number(r.dispatch_rank ?? 0) })),
+    more: rows.length >= page,
+  };
+}
+
+/** A job claimReady claimed: its claim number, its row as the claim left it, and when the claim was sent (performance.now), which its lease runs from. */
+export type ClaimedJob = ReadyJob & { epoch: number; row: JobRow; heldAt: number };
+
+/**
+ * Claims up to `limit` dispatched queued jobs (dispatchJobs) for `holder`, in their dispatch order; a queued job the runner has not
+ * dispatched is never claimed. The queue is read page by page (readyPage; `first`, a page the caller has just read, spares the first
+ * read), so rows that are blocked, or that `rules` leaves queued, do not hide claimable jobs behind them; the reads stop at `limit`
+ * claims or the queue's end. `rules` gives each row's ClaimRules, or null to leave it queued (a step this process does not run). The
+ * rows are read without a lock: each then takes claimJob's guarded update, which finds a job another process claimed since no longer
+ * queued, applies its block rules and takes its lease. As many jobs as may still be claimed go in one batch, a transaction under the
+ * job queue's domain, so a row a claim earlier in it blocks stays queued. A claimed job keeps its dispatch: a wake or resume queues
+ * it claimable again.
+ * A batch takes the jobs' fence locks exclusive in dispatch order, while a write batch of several jobs takes them shared in key order
+ * (src/db/fence.ts), so Postgres can end the claim as a deadlock whatever the write mode; the batch runs again (retryRows) then. What
+ * an earlier batch claimed is returned also when a later read or batch fails: those jobs run.
+ */
+export async function claimReady(db: Db, o: { holder: string; limit: number; rules: (job: ReadyJob) => ClaimRules | null; first?: ReadyPage }): Promise<ClaimedJob[]> {
+  if (o.limit <= 0) return [];
+  const out: ClaimedJob[] = [];
+  try {
+    for (let page = o.first ?? await readyPage(db, o.limit); ;) {
+      for (let i = 0; i < page.jobs.length && out.length < o.limit;) {
+        const batch: { job: ReadyJob; rules: ClaimRules }[] = [];
+        for (; i < page.jobs.length && out.length + batch.length < o.limit; i++) {
+          const { rank: _, ...job } = page.jobs[i]!;
+          const rules = o.rules(job);
+          if (rules) batch.push({ job, rules });
+        }
+        let heldAt = 0;
+        const claimed = new Map((await retryRows(db, () => {
+          heldAt = performance.now();
+          return claimJobs(db, o.holder, batch.map((b) => ({ ...b.rules, id: b.job.id })), { dispatched: true });
+        })).map((c) => [c.id, c.row]));
+        for (const { job } of batch) {
+          const row = claimed.get(job.id);
+          if (row) out.push({ ...job, epoch: row.hold_epoch, row, heldAt });
+        }
+      }
+      const last = page.jobs.at(-1);
+      if (out.length >= o.limit || !page.more || !last) return out;
+      page = await readyPage(db, o.limit, last);
+    }
+  } catch (e) {
+    if (!out.length) throw e;
+    console.error(`claim: stopped after ${out.length} jobs: ${(e as Error)?.message ?? String(e)}`);
+    return out;
+  }
 }
 
 /**
@@ -233,13 +422,13 @@ export async function claimCliJob(db: Db, o: { step: string; params: Record<stri
  * approved by someone other than the automatic merge rule, `person`), its weight, and whether the task is on the merge path
  * (src/item/contract.ts onMergePath); jobs whose item has no row are left out.
  */
-export async function taskJobItems(db: Db, jobs: readonly { id: number; repo: string; number: number; task: number | null }[], autoRule: string): Promise<Map<number, { person: boolean; weight: number; mergePath: boolean }>> {
-  const out = new Map<number, { person: boolean; weight: number; mergePath: boolean }>();
+export async function taskJobItems(db: Db, jobs: readonly { id: number; repo: string; number: number; task: number | null }[], autoRule: string): Promise<Map<number, { person: boolean; weight: number; mergePath: boolean; redMain: boolean }>> {
+  const out = new Map<number, { person: boolean; weight: number; mergePath: boolean; redMain: boolean }>();
   if (!jobs.length) return out;
   const q = queryDb(db);
   const taskIds = jobs.flatMap((j) => (j.task === null ? [] : [j.task]));
   const [rows, tasks] = await db.together(() => Promise.all([
-    q.all(q.k.selectFrom("main.item_state as s").select(["s.repo", "s.number", "s.kind", "s.goal", "s.started_by", "s.approved_by", "s.weight"])
+    q.all(q.k.selectFrom("main.item_state as s").select(["s.repo", "s.number", "s.kind", "s.goal", "s.started_by", "s.approved_by", "s.weight", "s.red_main"])
       .where(kx.refIn(db, "s", jobs.map((j) => [j.repo, j.number] as const))), { label: "jobs.taskJobItems" }),
     taskIds.length ? q.all(q.k.selectFrom("main.tasks").select(["id", "kind", "scope", "pushes"]).where("id", "in", taskIds), { label: "jobs.taskJobKinds" }) : Promise.resolve([]),
   ]));
@@ -252,7 +441,7 @@ export async function taskJobItems(db: Db, jobs: readonly { id: number; repo: st
     const t = j.task === null ? undefined : byTask.get(j.task);
     const row = { kind: r.kind as ItemKind, goal: r.goal as Goal | null, approved: r.approved_by ? { login: r.approved_by } : null };
     const mergePath = !!t && onMergePath({ kind: t.kind as TaskKind, scope: t.scope as TaskScope | null, pushes: !!t.pushes }, row);
-    out.set(j.id, { person, weight: Number(r.weight ?? 0), mergePath });
+    out.set(j.id, { person, weight: Number(r.weight ?? 0), mergePath, redMain: r.red_main !== null });
   }
   return out;
 }

@@ -130,6 +130,9 @@ export function idleText(r: IdleReading): string {
 /** The workspace states that hold a slot as a claim counts them (src/item/facts.ts SLOT_STATES): requested ones too. */
 const CLAIM_STATES = ["requested", ...POD_STATES];
 
+/** A workspace row with whether it is an item session's (owner `item session <id>`, src/build/workspaces.ts itemSessionOf). */
+export type PoolWorkspace = IdleWorkspace & { session?: boolean };
+
 /** A workspace environment as the check reads it: its slots, and its pod launcher's health text while that is not ok. */
 export type WorkspaceEnv = { id: string; enabled: boolean; slots: number; health: string | null };
 
@@ -137,12 +140,15 @@ export type WorkspaceEnv = { id: string; enabled: boolean; slots: number; health
  * The workspace pool's requests, each against the free slots of its own pool: a requested workspace against its environment's
  * slots less its starting, seeding and ready ones (the launcher's count), unless it still waits for its CI gate read; a claim
  * that found no slot (an item waiting on `pod` workspace:<repo>) against the session environment's slots less its requested,
- * starting, seeding and ready ones (the claim's count). `claimActive`: the claim's own count with the runs it holds slots for
- * (src/item/facts.ts workspacePool), when read.
+ * starting, seeding and ready ones (the claim's count, which also holds the parked workspaces the launcher is about to resume).
+ * `claimActive`: the claim's own count with the runs it holds slots for and those parked workspaces (src/item/facts.ts
+ * workspacePool), when read. `promised`: the slots of the session environment promised to claimed runs whose workspace
+ * is not requested yet (src/build/slot-promises.ts promisedSlots), when read; while they and the item sessions' requested workspaces
+ * fill the free slots, the launcher keeps every other requested workspace waiting, so those are `kept`, not idle.
  */
 export function workspaceEntry(o: {
-  nowMs: number; envs: readonly WorkspaceEnv[]; rows: readonly IdleWorkspace[]; session: string | null;
-  claims: readonly { since: string }[]; claimActive?: number | null;
+  nowMs: number; envs: readonly WorkspaceEnv[]; rows: readonly PoolWorkspace[]; session: string | null;
+  claims: readonly { since: string }[]; claimActive?: number | null; promised?: number | null;
 }): { idle: IdleEntry; kept: IdleEntry } {
   const live = (envId: string, states: readonly string[]): number => o.rows.filter((w) => w.envId === envId && states.includes(w.state)).length;
   let free = 0;
@@ -153,16 +159,24 @@ export function workspaceEntry(o: {
     if (room <= 0) continue;
     free += room;
     const why = env.health ? `pod launcher: ${env.health.slice(0, 100)}` : "requested and not started by the launcher";
+    // The session environment's launcher starts a workspace that is not an item session's only while the slots in use, the slots
+    // promised to claimed runs and the item sessions' workspaces it leaves waiting stay below the slots (src/build/workspace-launch.ts).
+    const held = env.id === o.session && o.promised !== undefined && o.promised !== null
+      ? o.promised + o.rows.filter((w) => w.envId === env.id && w.state === "requested" && w.session).length : 0;
+    const keeps = held >= room;
     for (const w of o.rows) {
-      if (w.envId === env.id && w.state === "requested") requests.push({ waitedMs: o.nowMs - Date.parse(w.stateAt), rule: w.unprepared ? null : why });
+      if (w.envId !== env.id || w.state !== "requested") continue;
+      if (keeps && !w.session && !w.unprepared && !env.health) kept.push({ waitedMs: o.nowMs - Date.parse(w.stateAt), rule: "the launcher keeps the free slots for runs claimed without a workspace yet" });
+      else requests.push({ waitedMs: o.nowMs - Date.parse(w.stateAt), rule: w.unprepared ? null : why });
     }
   }
   const session = o.envs.find((e) => e.id === o.session && e.enabled);
   if (session && session.slots - live(session.id, CLAIM_STATES) > 0) {
-    // Runs claimed without a workspace yet hold a slot by the claim's rule; past them, the claim missed a slot that freed.
+    // Runs claimed without a workspace yet, and parked workspaces about to resume (not among the rows counted above), hold a slot by
+    // the claim's rule; past them, the claim missed a slot that freed.
     const counted = o.claimActive !== undefined && o.claimActive !== null && o.claimActive >= session.slots;
     for (const c of o.claims) {
-      (counted ? kept : requests).push({ waitedMs: o.nowMs - Date.parse(c.since), rule: counted ? "the claim counts runs claimed without a workspace yet as holding slots" : "the claim found no slot and was not re-checked when one freed" });
+      (counted ? kept : requests).push({ waitedMs: o.nowMs - Date.parse(c.since), rule: counted ? "the claim counts runs claimed without a workspace yet, and parked workspaces the launcher is about to resume, as holding slots" : "the claim found no slot and was not re-checked when one freed" });
     }
   }
   return { idle: entryOf(free, requests), kept: entryOf(free, kept) };

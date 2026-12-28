@@ -5,6 +5,7 @@ import { delayed, waitLine } from "../src/item/line.ts";
 import { CORE_TIMERS } from "../src/stages/registry.ts";
 import { QUEUE_POLL_MS } from "../src/runner/core-schedule.ts";
 import { SWEEP_EVERY_MS } from "../src/item/sweep.ts";
+import { ESTIMATES_EVERY_MS } from "../src/sched/estimates.ts";
 import type { Wait } from "../src/item/contract.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 
@@ -22,6 +23,9 @@ test("a CI wait reads Delayed past twice the repo's median CI time, from the set
   const median = await ciMedianMsOf(db, "o/r");
   assert.equal(median, 20 * 60_000);
   assert.equal(await ciMedianMsOf(db, "o/other"), null);
+  // A head a later re-read settled (state_changed_at after updated_at) says when the poll asked again, not how long CI took.
+  await db.prepare("INSERT INTO main_ci (repo, head_sha, branch, state, failing, checks, committed_at, first_seen_at, state_changed_at, updated_at) VALUES ('o/r', 'e', 'main', 'green', '[]', '[]', NULL, '2026-11-28T14:00:00.000Z', '2026-11-28T14:30:00.000Z', '2026-11-28T14:05:00.000Z')").run();
+  assert.equal(await ciMedianMsOf(db, "o/r"), median, "a head settled by a re-read is left out");
   const wait: Wait = { kind: "ci", ref: "head:abc", since, detail: { head: "abc", running: 1, total: 2 } };
   assert.equal(delayed(wait, "2026-11-29T10:39:00.000Z", median), false);
   assert.equal(delayed(wait, "2026-11-29T10:41:00.000Z", median), true);
@@ -31,6 +35,7 @@ test("the core's timers are registered with the periods the code runs on", () =>
   const every = (name: string) => CORE_TIMERS.find((x) => x.name === name)?.everyMs;
   assert.equal(every("Merge queue poll"), QUEUE_POLL_MS);
   assert.equal(every("Sweep"), SWEEP_EVERY_MS);
+  assert.equal(every("Resource estimates"), ESTIMATES_EVERY_MS);
 });
 
 test("the wait lines name the right thing", () => {

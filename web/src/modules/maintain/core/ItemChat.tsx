@@ -1,7 +1,7 @@
 // The item's chat with AutoCraft, built from the item's log: people's messages with the surface they used and AutoCraft's
 // confirmation under each, AutoCraft's own lines and replies, one work row per task (it opens Events on that task), GitHub
 // activity folded into one line per stretch (it opens the GitHub tab), and the open question where it was asked, marked Open,
-// with the current plan above it. Bookkeeping stays in Events.
+// with the bug's investigation and the current plan above it. Bookkeeping stays in Events.
 // The log opens at the bottom and follows new entries while the reader is there; scrolled up, a New messages button shows.
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowDownIcon, ArrowUUpLeftIcon, AtIcon, CaretRightIcon, CircleNotchIcon, GearSixIcon, GithubLogoIcon, WarningCircleIcon } from "@phosphor-icons/react";
@@ -16,12 +16,13 @@ import { Logo } from "../../../ui/atoms/Logo";
 import { cn } from "../../../ui/cn";
 import { Markdown } from "../../../ui/molecules/Markdown";
 import { chatRows, type Row } from "./chatRows";
+import { ReassignDecision } from "./ReassignDecision";
 import { costText, viaWords, withDays } from "./logParts";
 
 /** How long the chat is in view before the notes to the reader count as read, when none of them is on screen. */
 const NOTES_READ_AFTER_MS = 2000;
 
-export function ItemChat({ d, entries, sent, me, hasOlder, loadingOlder, onOlder, onShow, onDismiss, onWithdraw, visible, composer, onNotesSeen }: {
+export function ItemChat({ d, entries, sent, me, hasOlder, loadingOlder, onOlder, onShow, onDismiss, onWithdraw, onReassign, visible, composer, onNotesSeen }: {
   d: ItemResponse;
   entries: ItemEntry[];
   sent: Sent[];
@@ -34,6 +35,8 @@ export function ItemChat({ d, entries, sent, me, hasOlder, loadingOlder, onOlder
   onDismiss: (id: string) => void;
   /** Withdraws a message whose work waits for a Task Runner; resolves to the refusal's reason, or null once withdrawn. */
   onWithdraw: (key: string) => Promise<string | null>;
+  /** Moves the open decision to a login; resolves to the refusal's reason, or null once moved. */
+  onReassign: (to: string) => Promise<string | null>;
   /** False while another tab covers the chat. */
   visible: boolean;
   composer: ReactNode;
@@ -101,6 +104,7 @@ export function ItemChat({ d, entries, sent, me, hasOlder, loadingOlder, onOlder
         {rows.length === 0 && <li className="text-sm text-ink/60">{t("Nothing yet.")}</li>}
         {withDays(rows, (r) => r.k === "question" ? (
           <Fragment key={r.id}>
+            {d.investigation && <li><InvestigationCard v={d.investigation} /></li>}
             {d.plan && <li><PlanCard plan={d.plan} /></li>}
             {d.question && (
               <li>
@@ -112,11 +116,13 @@ export function ItemChat({ d, entries, sent, me, hasOlder, loadingOlder, onOlder
                   {d.question.options.length > 0 && (
                     <ul className="mt-2 list-disc pl-5 text-sm text-ink/70">{d.question.options.map((o) => <li key={o.label}>{o.label}</li>)}</ul>
                   )}
+                  {d.reassign?.mayReassign && <ReassignDecision reassign={d.reassign} onReassign={onReassign} />}
                 </section>
               </li>
             )}
           </Fragment>
         ) : <ChatRow key={r.id} r={r} me={me} onShow={onShow} onDismiss={onDismiss} onWithdraw={onWithdraw} />)}
+        {d.investigation && !asked && <li><InvestigationCard v={d.investigation} /></li>}
         {d.plan && !asked && <li><PlanCard plan={d.plan} /></li>}
       </ol>
       {fresh && (
@@ -151,6 +157,69 @@ function PlanCard({ plan: p }: { plan: NonNullable<ItemResponse["plan"]> }) {
       {list(t("Files to change"), p.plan.files.map((f) => ({ key: f.path, text: <><code className="text-xs">{f.path}</code>: {f.change}</> })))}
       {list(t("Tests"), p.plan.tests.map((x, i) => ({ key: `${i}`, text: <>{x.path && <><code className="text-xs">{x.path}</code>: </>}{x.change}</> })))}
       {list(t("Risks and open choices"), p.plan.risks.map((r, i) => ({ key: `${i}`, text: r })))}
+    </section>
+  );
+}
+
+/** The verdict of an investigation as its badge shows it: the words, and a tone that is never the only signal. */
+function verdictBadge(v: NonNullable<ItemResponse["investigation"]>["investigation"]["verdict"]): { text: string; tone: "ok" | "warn" | "neutral" } {
+  switch (v) {
+    case "confirmed": return { text: t("reproduced"), tone: "ok" };
+    case "cannot-reproduce": return { text: t("could not reproduce"), tone: "warn" };
+    case "already-fixed": return { text: t("already fixed"), tone: "neutral" };
+    case "not-a-bug": return { text: t("not a bug"), tone: "neutral" };
+  }
+}
+
+/**
+ * An issue's newest investigation of its bug: the verdict, the root cause with its file and line, the reproduction's commands and
+ * output, and the failing test, which the plan, the implementation and the pull request's review start from.
+ */
+function InvestigationCard({ v }: { v: NonNullable<ItemResponse["investigation"]> }) {
+  const inv = v.investigation;
+  const head = t("Bug investigation");
+  const badge = verdictBadge(inv.verdict);
+  const pre = (s: string) => <pre className="mt-1 max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-md border border-line bg-ink/[0.03] p-2 font-mono text-xs">{s}</pre>;
+  const h4 = (s: string) => <h4 className="mt-2 text-xs font-medium text-ink/70">{s}</h4>;
+  return (
+    <section aria-label={`${head}: ${badge.text}`} className="rounded-xl border border-line bg-raised p-3">
+      <h3 className="mb-1 flex flex-wrap items-center gap-2 text-xs font-medium text-ink/70">
+        <Logo size={14} />{head}
+        <Badge tone={badge.tone}>{badge.text}</Badge>
+      </h3>
+      {inv.rootCause && (
+        <>
+          <p className="whitespace-pre-wrap break-words text-sm"><span className="font-medium">{t("Root cause:")}</span> {inv.rootCause.text}</p>
+          <ul className="mt-0.5 list-disc pl-5 text-sm">
+            {inv.rootCause.locations.map((l) => <li key={`${l.file}:${l.line}`} className="break-words"><code className="text-xs">{l.file}:{l.line}</code>{l.evidence && <>: {l.evidence}</>}</li>)}
+          </ul>
+        </>
+      )}
+      {inv.fix && <p className="mt-2 break-words text-sm"><span className="font-medium">{t("Fix direction:")}</span> {inv.fix}</p>}
+      {inv.fixedBy && <p className="mt-2 break-words text-sm"><span className="font-medium">{t("Fixed by:")}</span> {inv.fixedBy}</p>}
+      {inv.reason && <p className="mt-2 break-words text-sm"><span className="font-medium">{t("Reason:")}</span> {inv.reason}</p>}
+      {inv.tried && inv.tried.length > 0 && (
+        <>
+          {h4(t("Tried:"))}
+          <ol className="mt-0.5 list-decimal pl-5 text-sm">{inv.tried.map((s, i) => <li key={i} className="break-words">{s}</li>)}</ol>
+        </>
+      )}
+      {inv.question && <p className="mt-2 break-words text-sm"><span className="font-medium">{t("Question for the reporter:")}</span> {inv.question}</p>}
+      {inv.reproduction.map((r, i) => (
+        <Fragment key={i}>
+          {h4(t("Reproduction:"))}
+          <p className="break-words text-sm"><code className="text-xs">{r.command}</code></p>
+          {r.output && pre(r.output)}
+        </Fragment>
+      ))}
+      {inv.test && (
+        <>
+          {h4(t("Failing test:"))}
+          <p className="break-words text-sm"><code className="text-xs">{inv.test.path}</code>, {t("run with")} <code className="text-xs">{inv.test.command}</code></p>
+          {pre(inv.test.content)}
+          {inv.test.output && pre(inv.test.output)}
+        </>
+      )}
     </section>
   );
 }

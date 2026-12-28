@@ -93,6 +93,17 @@ export function scrubFinding(f: EvalFinding, scrub: Scrub): EvalFinding {
   return { ...f, title: scrub(f.title), cause: scrub(f.cause), fix: scrub(f.fix), evidence: f.evidence.map((e) => ({ where: e.where, what: scrub(e.what) })) };
 }
 
+/** Private repository names replaced by stable aliases (`private-repo-1`) and back. */
+export type Masker = { repo: (r: string) => string; text: (t: string) => string };
+
+/** Private repository names replaced by stable aliases (`private-repo-1`), so neither a prompt nor its reply carries them. */
+export function masker(repos: Map<string, { visibility: string | null }>): Masker {
+  const priv = [...repos].filter(([, r]) => r.visibility !== "public").map(([n]) => n).sort();
+  const alias = new Map(priv.map((n, i) => [n, `private-repo-${i + 1}`]));
+  const re = priv.length ? new RegExp(`(?<![A-Za-z0-9._-])(?:[A-Za-z0-9-]+/)?(${[...priv].sort((a, b) => b.length - a.length).map(esc).join("|")})(?![A-Za-z0-9_-])`, "g") : null;
+  return { repo: (r) => alias.get(r) ?? r, text: (t) => (re ? t.replace(re, (_m, n: string) => alias.get(n) ?? n) : t) };
+}
+
 const hostsOfEnv = (): string[] => ["BASE_URL", "RUNNER_URL", "ATTACH_PUBLIC_URL"].flatMap((k) => {
   try { const v = envVar(k); return v ? [new URL(v).hostname] : []; } catch { return []; }
 });
@@ -103,6 +114,7 @@ export async function loadScrubber(db: Db): Promise<Scrub> {
   return publicScrubber({
     ...names,
     hosts: [...names.hosts, ...hostsOfEnv(), hostname()].filter((h) => h && !GITHUB_HOSTS.has(h.toLowerCase()) && !/^(?:localhost|127\.0\.0\.1)$/i.test(h)),
-    repos: [...repos].map(([name, r]) => ({ name, owner: r.owner ?? null, public: r.visibility === "public" })),
+    // A renamed repo is known by its key and by its name on GitHub; text may hold either.
+    repos: [...repos].flatMap(([name, r]) => [...new Set([name, r.gh_name ?? name])].map((n) => ({ name: n, owner: r.owner ?? null, public: r.visibility === "public" }))),
   });
 }

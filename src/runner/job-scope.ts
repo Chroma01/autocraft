@@ -1,7 +1,9 @@
 // The scope of one running job: what a job process held for itself when every job had a process of its own, now held per job
 // so several jobs share one worker process (src/runner/pool.ts). Code a job runs reads its job's state through AsyncLocalStorage:
 // its abort signal, its log, the child processes it started, and the per-job state of other modules (`scoped`). Outside a job
-// (the dashboard, the runner's own work, a command) the same accessors read one process-wide instance.
+// (the dashboard, the runner's own work, a command) the same accessors read one process-wide instance. A job the runner claimed
+// carries the lease of its claim (`lease`: holder and claim number), so the database fence (src/db/fence.ts) refuses its writes
+// once another holder has claimed the job; a command-line run has none.
 //
 // A leaf module: it imports nothing from src/, so the database layer and the GitHub write gate may read it.
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -20,9 +22,25 @@ export class JobEndedError extends Error {
 
 const als = new AsyncLocalStorage<JobScope>();
 
+/** The lease a job runs under (src/data/jobs/leases.ts): the process that claimed it and the claim's number (`hold_epoch`). */
+export type JobLease = { readonly holder: string; readonly epoch: number };
+
+/** How the runner hands a job in a process of its own (`runner exec`) its lease: `<epoch>:<holder>`. */
+export const JOB_LEASE_ENV = "AUTOCRAFT_JOB_LEASE";
+
+export const leaseEnvValue = (lease: JobLease): string => `${lease.epoch}:${lease.holder}`;
+
+/** The lease JOB_LEASE_ENV carries, or null when it is unset or malformed. */
+export function parseLeaseEnv(text: string | undefined): JobLease | null {
+  const m = /^([0-9]{1,15}):(.+)$/s.exec(text ?? "");
+  return m ? { holder: m[2]!, epoch: Number(m[1]) } : null;
+}
+
 /** One running job's state. */
 export class JobScope {
   readonly jobId: number;
+  /** The lease of the claim the job runs under; null for a run no claim leased (a command-line run). */
+  readonly lease: JobLease | null;
   /** The processes the job started that have not exited. */
   readonly children = new Set<ChildProcess>();
   /** GitHub writes of the job parked by the stop (src/github/write.ts); a job whose leftover work waits only there has settled. */
@@ -34,9 +52,10 @@ export class JobScope {
   #ended = false;
   #cut = false;
 
-  /** `write`: where the job's log output goes. */
-  constructor(jobId: number, write: (text: string) => void) {
+  /** `write`: where the job's log output goes. `lease`: the claim's lease, which the database fence checks its writes against. */
+  constructor(jobId: number, write: (text: string) => void, lease: JobLease | null = null) {
     this.jobId = jobId;
+    this.lease = lease;
     this.#write = write;
   }
 

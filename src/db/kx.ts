@@ -13,13 +13,14 @@
  * - `.orderBy("x", (o) => o.asc().nullsFirst())`, `eb("a", "is distinct from", b)`, `eb.and/or/not`, `$if`
  * - `eb.fn.count/sum/max/min/coalesce`, `eb.case()`, `eb.exists(...)`, `with(...)`, `union(...)`, `returning(...)`
  */
-import type { AliasedRawBuilder, Expression, ExpressionBuilder, InsertObject, RawBuilder, SelectQueryBuilder, SqlBool } from "kysely";
+import type { AliasedRawBuilder, Compilable, Expression, ExpressionBuilder, InsertObject, RawBuilder, SelectQueryBuilder, SqlBool } from "kysely";
 import type { Db, Dialect, Param } from "./index.ts";
 import { nowParam, pgPath, quote, rowidOf } from "./portable.ts";
 import { queryDb } from "./query-db.ts";
 import { fts5Query, tsQueryText, type Search } from "./search.ts";
 import { sql } from "./sql.ts";
 import { COLUMNS, type DB } from "./types.ts";
+import { DEFERRED_MARK } from "./errors.ts";
 
 type D = Dialect | { readonly dialect: Dialect };
 
@@ -68,6 +69,19 @@ export function jsonValid(d: D, e: Ex): RawBuilder<SqlBool> {
 }
 
 /**
+ * The JSON text `e` as the helpers above can read it: NULL when it is not valid JSON, and with U+FFFD for each escaped NUL and
+ * lone surrogate. JSON allows both and `jsonValid` accepts them, but on Postgres reading any field of a document that holds
+ * one, in whatever field, fails the statement. For text written by JSON.stringify, whose escapes are lower case and which
+ * escapes a surrogate only when it is alone.
+ */
+export function jsonReadable(d: D, e: Ex): RawBuilder<string | null> {
+  if (!pgOf(d)) return sql`(CASE WHEN json_valid(${x(e)}) THEN ${x(e)} END)`;
+  // An escape counts only after an even number of backslashes: `\\u0000` is a backslash and the text "u0000".
+  return sql`(CASE WHEN (${x(e)}) IS JSON THEN CASE WHEN strpos(${x(e)}, '\\u0000') > 0 OR strpos(${x(e)}, '\\ud') > 0
+    THEN regexp_replace(${x(e)}, '(?<!\\\\)((?:\\\\\\\\)*)\\\\u(?:0000|d[89a-f][0-9a-f]{2})', '\\1\\\\ufffd', 'g') ELSE ${x(e)} END END)`;
+}
+
+/**
  * The JSON object `e` without its top-level `key`, as text. Postgres goes through jsonb, so key order and spacing of the
  * text may differ from SQLite's (the parsed value is the same); guard text that may not be valid JSON.
  */
@@ -104,6 +118,26 @@ export function jsonEachField<A extends string>(d: D, e: Ex, key: string, alias:
   }
   return {
     from: sql<{ value: string }>`json_each(CASE WHEN json_valid(${x(e)}) THEN CASE json_type(${x(e)}) WHEN 'array' THEN ${x(e)} ELSE '[]' END ELSE '[]' END)`.as(alias),
+    value: sql`(CASE ${sql.ref(`${alias}.type`)} WHEN 'object' THEN json_extract(${sql.ref(`${alias}.value`)}, ${sql.lit(`$.${key}`)}) END)`,
+  };
+}
+
+/**
+ * The string at `key` of each value of the JSON object at `path` in `e` (`$.calls` of `{"calls":{"a":{"call":"7"}}}` gives "7"):
+ * `from` is the table expression to join (as `jsonEach`), `value` the string, NULL for a value that is not an object or has no
+ * such key. Text that is not valid JSON, NULL, and a path that is missing or holds no object give no rows.
+ */
+export function jsonObjectValues<A extends string>(d: D, e: Ex, path: string, key: string, alias: A): { from: AliasedRawBuilder<{ value: string }, A>; value: RawBuilder<string | null> } {
+  if (pgOf(d)) {
+    const at = sql`(${x(e)})::json #> ${sql.raw(pgPath(path))}`;
+    return {
+      from: sql<{ value: string }>`LATERAL (SELECT v.value ->> ${sql.lit(key)} AS value FROM json_each(CASE WHEN (${x(e)}) IS JSON THEN CASE json_typeof(${at}) WHEN 'object' THEN ${at} ELSE '{}'::json END ELSE '{}'::json END) AS v)`.as(alias),
+      value: sql`${sql.ref(`${alias}.value`)}`,
+    };
+  }
+  const p = sql.raw(quote(path));
+  return {
+    from: sql<{ value: string }>`json_each(CASE WHEN json_valid(${x(e)}) THEN CASE json_type(${x(e)}, ${p}) WHEN 'object' THEN json_extract(${x(e)}, ${p}) ELSE '{}' END ELSE '{}' END)`.as(alias),
     value: sql`(CASE ${sql.ref(`${alias}.type`)} WHEN 'object' THEN json_extract(${sql.ref(`${alias}.value`)}, ${sql.lit(`$.${key}`)}) END)`,
   };
 }
@@ -165,9 +199,12 @@ const ident = (name: string): string => {
  * the value with `parseJsonRows`. `q` may refer to the enclosing query's tables.
  */
 export function jsonRows(d: D, q: SelectQueryBuilder<any, any, any>): RawBuilder<string | null> {
-  const pairs = sql.join(selectionNames(q).flatMap((n) => [sql.lit(n), sql.ref(`s.${n}`)]));
+  const names = selectionNames(q);
+  const pairs = sql.join(names.flatMap((n) => [sql.lit(n), sql.ref(`s.${n}`)]));
+  // Postgres functions take at most 100 arguments: a wider row goes whole (row_to_json keys it by the same column names).
+  const row = names.length > 50 ? sql`row_to_json(s)` : sql`json_build_object(${pairs})`;
   return pgOf(d)
-    ? sql`(SELECT COALESCE(json_agg(json_build_object(${pairs})), '[]'::json)::text FROM ${q} AS s)`
+    ? sql`(SELECT COALESCE(json_agg(${row}), '[]'::json)::text FROM ${q} AS s)`
     : sql`(SELECT json_group_array(json_object(${pairs})) FROM ${q} AS s)`;
 }
 
@@ -219,22 +256,27 @@ export const chunks = <T>(rows: readonly T[], n: number = JSON_CHUNK): T[][] => 
  * inside `db.write`.
  */
 export async function updateFrom(db: Db, table: string, keyCols: readonly string[], rows: readonly Record<string, Param>[], setCols?: readonly string[]): Promise<number> {
-  if (rows.length === 0) return 0;
+  const q = queryDb(db);
+  let changed = 0;
+  for (const stmt of updateFromStatements(db, table, keyCols, rows, setCols)) changed += (await q.run(stmt)).changes;
+  return changed;
+}
+
+/** updateFrom's statements, for a write that sends them with its own (QueryDb.batch). */
+export function updateFromStatements(db: Db, table: string, keyCols: readonly string[], rows: readonly Record<string, Param>[], setCols?: readonly string[]): Compilable<unknown>[] {
+  if (rows.length === 0) return [];
   const set = setCols ?? Object.keys(rows[0]).filter((c) => !keyCols.includes(c));
   if (set.length === 0 || keyCols.length === 0) throw new Error("updateFrom needs key columns and columns to set");
-  const qdb = queryDb(db), k = qdb.k as any;
+  const k = queryDb(db).k as any;
   const names = [...keyCols, ...set].map(ident);
-  let changed = 0;
-  for (const chunk of chunks(rows)) {
+  return chunks(rows).map((chunk) => {
     const v = db.dialect === "postgres"
       ? sql`json_populate_recordset(NULL::${sql.table(table)}, ${JSON.stringify(chunk)}::json)`.as("v")
       : valuesTable(db, chunk, Object.fromEntries(names.map((n) => [n, "text" as const])), "v");
-    const q = k.updateTable(table).from(v)
+    return k.updateTable(table).from(v)
       .set((eb: ExpressionBuilder<any, any>) => Object.fromEntries(set.map((c) => [c, eb.ref(`v.${c}`)])))
       .where((eb: ExpressionBuilder<any, any>) => eb.and(keyCols.map((c) => eb(`${table}.${c}`, "=", eb.ref(`v.${c}`)))));
-    changed += (await qdb.run(q)).changes;
-  }
-  return changed;
+  });
 }
 
 // ---- item refs ----------------------------------------------------------------------------------------------------
@@ -372,6 +414,14 @@ export function trimChars(d: D, e: Ex, chars: string): RawBuilder<string | null>
   return pgOf(d) ? sql`btrim(${x(e)}, ${chars})` : sql`trim(${x(e)}, ${chars})`;
 }
 
+/** The integer of the text `e` when it is 1 to `max` ASCII digits (as `/^\d{1,max}$/` tests it), else NULL. */
+export function digitsInt(d: D, e: Ex, max: number): RawBuilder<number | null> {
+  const n = sql.lit(max);
+  return pgOf(d)
+    ? sql`(CASE WHEN ${x(e)} ~ ${sql.lit(`^[0-9]{1,${max}}$`)} THEN (${x(e)})::bigint END)`
+    : sql`(CASE WHEN typeof(${x(e)}) = 'text' AND length(${x(e)}) BETWEEN 1 AND ${n} AND ${x(e)} NOT GLOB '*[^0-9]*' THEN CAST(${x(e)} AS INTEGER) END)`;
+}
+
 /** The size in bytes of the UTF-8 text `e`, as `Buffer.byteLength` counts it. */
 export function byteLength(d: D, e: Ex): RawBuilder<number> {
   return pgOf(d) ? sql`octet_length(${x(e)})` : sql`length(CAST(${x(e)} AS BLOB))`;
@@ -383,6 +433,19 @@ export function isoMinusHours(d: D, e: Ex, hours: number): RawBuilder<string | n
   return pgOf(d)
     ? sql`to_char(((${x(e)})::timestamptz - make_interval(hours => ${n})) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`
     : sql`strftime('%Y-%m-%dT%H:%M:%fZ', ${x(e)}, '-' || ${n} || ' hours')`;
+}
+
+/**
+ * The database server's current UTC time plus `plusMs` (a whole number of milliseconds, may be negative), in the text form
+ * `Date.toISOString` writes. It is the clock every process of an install shares: times that processes on different machines write
+ * and compare (job leases) come from it, not from each process's own clock. SQLite runs in the process, so there it is the host's
+ * clock. `plusMs` is written into the statement text.
+ */
+export function serverIso(d: D, plusMs = 0): RawBuilder<string> {
+  const ms = Math.trunc(plusMs);
+  return pgOf(d)
+    ? sql`to_char((clock_timestamp() AT TIME ZONE 'UTC') + ${sql.lit(ms)} * interval '1 millisecond', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`
+    : sql`strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ${sql.lit(`${ms / 1000} seconds`)})`;
 }
 
 /** `text` with `esc` (one character), `%` and `_` escaped by `esc`: `like(db, "title", eb.val(`%${likeEscape(s)}%`), "\\")`. */
@@ -486,15 +549,17 @@ export async function replaceRow<T extends keyof DB & string>(db: Db, table: T, 
  * rowids in the order given. Call inside `db.write`.
  */
 export async function replaceRows<T extends keyof DB & string>(db: Db, table: T, key: readonly string[], rows: readonly InsertObject<DB, T>[]): Promise<void> {
-  const q = queryDb(db), k = q.k as any;
-  for (const chunk of batches(rows)) {
-    if (db.dialect !== "postgres") {
-      await q.run(k.insertInto(table).orReplace().values(chunk));
-      continue;
-    }
-    await q.run(k.deleteFrom(table).where((eb: ExpressionBuilder<any, any>) => eb.or(chunk.map((row) => eb.and(key.map((c) => eb(c, "=", (row as Record<string, unknown>)[c])))))));
-    await q.run(k.insertInto(table).values(chunk));
-  }
+  const q = queryDb(db);
+  for (const stmt of replaceRowsStatements(db, table, key, rows)) await q.run(stmt);
+}
+
+/** replaceRows' statements, in order, for a write that sends them with its own (QueryDb.batch). */
+export function replaceRowsStatements<T extends keyof DB & string>(db: Db, table: T, key: readonly string[], rows: readonly InsertObject<DB, T>[]): Compilable<unknown>[] {
+  const k = queryDb(db).k as any;
+  return batches(rows).flatMap((chunk) => db.dialect !== "postgres" ? [k.insertInto(table).orReplace().values(chunk)] : [
+    k.deleteFrom(table).where((eb: ExpressionBuilder<any, any>) => eb.or(chunk.map((row) => eb.and(key.map((c) => eb(c, "=", (row as Record<string, unknown>)[c])))))),
+    k.insertInto(table).values(chunk),
+  ]);
 }
 
 // ---- full-text search -----------------------------------------------------------------------------------------------
@@ -625,6 +690,43 @@ export async function rowValues(db: Db, queries: readonly SelectQueryBuilder<any
 }
 
 /**
+ * Postgres: one `pg_notify(channel, payload)` select-list expression per payload, for a `selectNoFrom` that a write sends with its
+ * other statements (QueryDb.batch), so its notifications go out at that write's commit without a round trip of their own.
+ */
+export function pgNotifies(channel: string, payloads: readonly string[]): AliasedRawBuilder<null, string>[] {
+  return payloads.map((p, i) => sql<null>`pg_notify(${channel}, ${p})`.as(`n${i}`));
+}
+
+/** A query of `readColumns`; with `skip`, its column is NULL (not read) where `skip` holds. */
+export type ColumnRead = SelectQueryBuilder<any, any, any> | { query: SelectQueryBuilder<any, any, any>; skip: (eb: ExpressionBuilder<DB, never>) => Expression<SqlBool> };
+
+/**
+ * The rows of each query of `cols` in one statement: a `selectNoFrom` with a `jsonRows` column per query, all from one snapshot.
+ * Each query's rows are the ones a read of it alone gives its mapper (the same JSON a fused Postgres wave returns, booleans as
+ * 1/0); null for a query skipped. Same column limits as `jsonRows`.
+ */
+export async function readColumns<K extends string>(db: Db, cols: Readonly<Record<K, ColumnRead>>, label: string): Promise<Record<K, Record<string, unknown>[] | null>> {
+  const q = queryDb(db);
+  const names = Object.keys(cols) as K[];
+  const row = (await q.get(q.k.selectNoFrom((eb) => names.map((n) => columnOf(db, eb as unknown as ExpressionBuilder<DB, never>, cols[n]).as(n))), { alone: true, label })) as Record<string, unknown> | undefined;
+  return Object.fromEntries(names.map((n) => [n, columnRows(row?.[n])])) as Record<K, Record<string, unknown>[] | null>;
+}
+
+/** The select-list expression of one `readColumns` query, for a statement that adds it to its own columns. */
+export function columnOf(d: D, eb: ExpressionBuilder<DB, never>, c: ColumnRead): RawBuilder<string | null> {
+  if (!("skip" in c)) return jsonRows(d, c);
+  return sql<string | null>`(CASE WHEN ${c.skip(eb)} THEN NULL ELSE ${jsonRows(d, c.query)} END)`;
+}
+
+/** The rows of a `columnOf` value as `readColumns` gives them; null for a skipped (NULL) column. */
+export function columnRows(v: unknown): Record<string, unknown>[] | null {
+  if (v === null || v === undefined) return null;
+  const rows = (typeof v === "string" ? JSON.parse(v) : v) as Record<string, unknown>[];
+  for (const r of rows) for (const key in r) if (typeof r[key] === "boolean") r[key] = r[key] ? 1 : 0;
+  return rows;
+}
+
+/**
  * The expression builder a fragment twin takes from its caller's callback (`.where((eb) => quietExprFor(db, eb, "i.repo",
  * "i.number"))`). Its tables are the caller's, so the twin's column references are not checked against them.
  */
@@ -632,3 +734,32 @@ export type Eb = AnyEb;
 
 /** `e` as an expression: a string is a column reference, a value goes in as `eb.val(v)`. For twins whose arguments are `Ex`. */
 export const ref = <T = unknown>(e: Ex): Expression<T> => x(e) as Expression<T>;
+
+/**
+ * Postgres: the next value of `table`'s serial column `column`, as text: the table itself, not a scoped view of it (src/db/scoped.ts),
+ * found as the table of that name in the first schema on the search path that holds one.
+ */
+export function nextSerial(table: string, column: string): RawBuilder<string> {
+  return sql<string>`nextval(pg_get_serial_sequence((select quote_ident(n.nspname) || '.' || ${sql.lit(table)} from pg_class c join pg_namespace n on n.oid = c.relnamespace
+    where c.relname = ${sql.lit(table)} and c.relkind = 'r' and n.nspname = any(current_schemas(false)) order by array_position(current_schemas(false), n.nspname) limit 1), ${sql.lit(column)}))::text`;
+}
+
+/**
+ * Postgres: the check column of a deferred write (QueryDb.defer) whose written rows are CTE `cte`: 1 when it holds `n` rows, else
+ * the statement fails with 22P02 on the text DEFERRED_MARK, `label` and the count. The failing cast reads the CTE, so the planner
+ * cannot evaluate it ahead of the CASE. The label is a parameter, so the statement's text does not change with it (the call-site
+ * counts of src/db/handle.ts textSite are keyed by text).
+ */
+export function deferredCheck(cte: string, n: number, label: string): AliasedRawBuilder<number, "ok"> {
+  const count = sql`(select count(*) from ${sql.table(cte)})`;
+  return sql<number>`case when ${count} = ${sql.lit(n)} then 1 else cast(concat(cast(${`${DEFERRED_MARK} ${label}: `} as text), ${count}) as integer) end`.as("ok");
+}
+
+/** Postgres: a NOTIFY on `channel` whose payload is the value of `payload` as text, as a select column (one per row it is selected on). */
+export const pgNotifyOf = (channel: string, payload: Ex): RawBuilder<null> => sql<null>`pg_notify(${channel}, CAST(${x(payload)} AS TEXT))`;
+
+/** Postgres: takes the transaction-scoped advisory lock `l` (a src/db/domains.ts DomainLock), as a select column. */
+export const advisoryXactLock = (l: { k1: number; k2: number }): RawBuilder<null> => sql<null>`pg_advisory_xact_lock(${sql.lit(l.k1)}, ${sql.lit(l.k2)})`;
+
+/** Postgres: a NOTIFY on `channel` with an empty payload, as a select column; inside a transaction it goes out at the commit. */
+export const pgNotify = (channel: string): RawBuilder<unknown> => sql<unknown>`pg_notify(${channel}, '')`;

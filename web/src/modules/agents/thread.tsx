@@ -212,8 +212,10 @@ function RowView({ row, live }: { row: Row; live: boolean }) {
   }
   if (row.kind === "line") {
     const e = row.e, k = KIND[e.kind];
+    // A user entry with a sender is a message steered into the running call, not the prompt.
+    const label = e.kind === "user" && e.name ? t("Message from {name}", { name: e.name }) : t(k.label);
     return (
-      <FoldRow Icon={k.Icon} label={t(k.label)} summary={firstLine(e.text)} at={e.at} error={e.isError} hint={e.isError ? t("error") : undefined}>
+      <FoldRow Icon={k.Icon} label={label} summary={firstLine(e.text)} at={e.at} error={e.isError} hint={e.isError ? t("error") : undefined}>
         <EntryText e={e} />
       </FoldRow>
     );

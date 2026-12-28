@@ -7,7 +7,7 @@ import { TERMINAL } from "./types.ts";
 registerTriggerSource("envs",
   { table: "build_state", when: "new_key = 'warm_report'" },
   { table: "build_envs", ops: ["INSERT","DELETE"] },
-  { table: "build_envs", ops: ["UPDATE"], when: "old.label IS NOT new.label OR old.kind IS NOT new.kind OR old.enabled IS NOT new.enabled OR old.slots IS NOT new.slots OR old.key_hash IS NOT new.key_hash OR old.capabilities IS NOT new.capabilities OR old.reported_slots IS NOT new.reported_slots OR old.version IS NOT new.version OR old.paused_reason IS NOT new.paused_reason OR old.confidential IS NOT new.confidential OR old.settings IS NOT new.settings OR old.health IS NOT new.health" },
+  { table: "build_envs", ops: ["UPDATE"], when: "old.label IS NOT new.label OR old.kind IS NOT new.kind OR old.enabled IS NOT new.enabled OR old.slots IS NOT new.slots OR old.key_hash IS NOT new.key_hash OR old.capabilities IS NOT new.capabilities OR old.reported_slots IS NOT new.reported_slots OR old.reported_workspace_slots IS NOT new.reported_workspace_slots OR old.version IS NOT new.version OR old.paused_reason IS NOT new.paused_reason OR old.confidential IS NOT new.confidential OR old.settings IS NOT new.settings OR old.health IS NOT new.health" },
 );
 
 // The build feature switches (settings rows `build_feature:*`); not planner input.
@@ -20,6 +20,9 @@ registerTriggerSource("workspaces",
   { table: "workspaces" },
   { table: "workspace_sessions" },
   { table: "workspace_calls" },
+  // The agent build share's line: a waiter asking again moves only seen_at, which changes nothing shown.
+  { table: "agent_build_slots", ops: ["INSERT", "DELETE"] },
+  { table: "agent_build_slots", ops: ["UPDATE"], when: "old.state IS NOT new.state" },
 );
 
 registerTriggerSource("tasks",

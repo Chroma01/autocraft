@@ -35,7 +35,7 @@ import { askedQuestion, describe, parse } from "../commands/parse.ts";
 import type { ItemRef, Parsed } from "../commands/parsed.ts";
 import type { ReadDeps } from "../commands/read.ts";
 import { commandOf } from "../commands/vocab.ts";
-import { bareNumbers, repliedItems, settle } from "./context.ts";
+import { bareNumbers, commandHead, repliedItems, settle } from "./context.ts";
 import { prepareDo, type DoText } from "./do.ts";
 import type { DiscordKeys } from "./keys.ts";
 import { statusReply } from "./commands.ts";
@@ -46,6 +46,7 @@ import { CREATE_PUBLIC_THREADS, READ_MESSAGE_HISTORY, SEND_MESSAGES_IN_THREADS, 
 import { answerAndFollow, followOf, replyTarget, threadTarget, type Follow, type ThreadRest } from "./threads.ts";
 import { WindowLimits } from "./window-limit.ts";
 import { discordRequest, publicShown, type Shown } from "./request-v2.ts";
+import { keyOrWritten, shownRef } from "../owners.ts";
 
 /** The least time between two refusal replies to one sender. */
 export const REFUSAL_GAP_MS = 10 * 60_000;
@@ -70,7 +71,8 @@ export function statusRest(text: string): string | null {
   return withoutRefs(m[1]!).replace(/\b(?:of|for|and|on)\b|[\s,.:;!?&]/gi, "") ? null : m[1]!;
 }
 
-function startsWithCommandWord(text: string): boolean {
+/** Whether the text starts with a command word or alias, or is `ask <question>`. */
+export function startsWithCommandWord(text: string): boolean {
   if (askedQuestion(text) !== null) return true;
   const words = text.toLowerCase().replace(/[‘’]/g, "'").split(/[\s,.:;!]+/).filter(Boolean);
   for (let n = Math.min(4, words.length); n > 0; n--) if (commandOf(words.slice(0, n).join(" "))) return true;
@@ -94,7 +96,7 @@ export type AtDeps = {
   followed?: () => void;
 };
 
-const refOf = (i: ItemRef): string => `${i.repo.split("/").pop()!}#${i.number}`;
+const refOf = (i: ItemRef): string => shownRef(keyOrWritten(i.repo), i.number);
 
 /** The command as the thread name and the follow rows show it. */
 function commandLabel(p: Parsed): string {
@@ -174,9 +176,9 @@ export class AtCommands {
     if (withoutRefs(rest) !== rest) items = parseRefs(rest, await trackedRepos(db));
     else {
       const seen = new Set<string>();
-      items = [...ours.map((i) => ({ repo: i.repo.split("/").pop()!, number: i.number })), ...(repliedId ? await messageItems(db, keys, repliedId, m.referenced_message) : [])]
+      items = [...ours.map((i) => ({ repo: keyOrWritten(i.repo), number: i.number })), ...(repliedId ? await messageItems(db, keys, repliedId, m.referenced_message) : [])]
         .filter((i) => !seen.has(`${i.repo}#${i.number}`) && !!seen.add(`${i.repo}#${i.number}`));
-      if (!items.length) items = thread.map((i) => ({ repo: i.repo.split("/").pop()!, number: i.number }));
+      if (!items.length) items = thread.map((i) => ({ repo: keyOrWritten(i.repo), number: i.number }));
     }
     const { content, components } = await statusReply(db, items);
     await discord.createMessage(m.channel_id, { content, components, allowed_mentions: { parse: [] }, message_reference: { message_id: m.id, fail_if_not_exists: false } });
@@ -197,7 +199,9 @@ export class AtCommands {
     // The text as the conversation settled it (a bare number written out as repo#n); the items it acts on when it names none.
     const items = d.named.length ? [] : replied.length ? replied : d.context;
     const where = (await dc.loadWatchedChannels(db, [m.channel_id])).get(m.channel_id);
-    const shown = named(d, await discordRequest(db, { login, text: d.text, items, messageId: m.id, guildId: m.guild_id ?? where?.guildId ?? null, channelId: m.channel_id, replyLater: true, author: keys.hash("author", userId), ...(this.#d.read ? { read: this.#d.read } : {}), ...(this.#d.permission ? { permission: this.#d.permission } : {}) }));
+    // On one item the thread posted about, the head the mirror had when that post was written is the one the person is taken to have seen.
+    const head = await commandHead(db, here, d.named.length ? d.named : items);
+    const shown = named(d, await discordRequest(db, { login, text: d.text, items, messageId: m.id, guildId: m.guild_id ?? where?.guildId ?? null, channelId: m.channel_id, replyLater: true, author: keys.hash("author", userId), head, log: this.#d.log, ...(this.#d.read ? { read: this.#d.read } : {}), ...(this.#d.permission ? { permission: this.#d.permission } : {}) }));
     if (shown.readOnly) {
       // A question is answered by a reply to its message, where it was asked: no thread, nothing to follow.
       const content = (await publicShown(db, shown)).join("\n").slice(0, 1990) || t("Nothing ran.");

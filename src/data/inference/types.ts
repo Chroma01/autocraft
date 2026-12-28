@@ -16,6 +16,8 @@ export const TEXT_KEEP_MS = RUN_KEEP_MS;
 export const RUN_SLOT_MS = 60 * 60_000;
 export const TEXT_MAX = 1_000_000;
 export const ERROR_MAX = 400;
+/** The summary of a run whose item-session turn was cut at its Task Runner's login refresh: the session goes on, so the model-call rates do not count it as failed. */
+export const LOGIN_CUT_SUMMARY = "cut at its Task Runner's login refresh; the session goes on";
 
 /** A stored text: gzip, which SQLite keeps as a BLOB. */
 export const packText = (s: string): Uint8Array => gzipSync(s);
@@ -40,6 +42,8 @@ export type RunEnd = {
   refusal?: RunRefusal;
   /** The output text (stored scrubbed: `finishRuns` then needs the caller's `scrub`), or the stored form `packPrompt` made of it. */
   output?: string | Uint8Array | null;
+  /** When it ended, for an end that is stored later; default: now. */
+  endedAt?: string;
 };
 export type RunRefusal = "retried" | "failed";
 export type RunRow = {

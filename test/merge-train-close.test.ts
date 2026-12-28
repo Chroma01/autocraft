@@ -3,6 +3,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { closeRule } from "../src/merge/train/close.ts";
+import { orderLayers } from "../src/merge/train/order.ts";
+import { publishWait } from "../src/merge/train/pass.ts";
 import type { CloseDecision, CloseWait, Params, Waiting } from "../src/merge/train/types.ts";
 
 const MIN = 60_000;
@@ -107,4 +109,46 @@ test("a steady stream never has more than K cars in flight, and stacked cars kee
     if (c.inFlightBefore > 0 && c.lastStartBefore !== null) assert.ok((c.min - c.lastStartBefore) * MIN >= p.paceMs, `pace kept at minute ${c.min}`);
   }
   assert.ok(sim.waits.some((w) => w.wait?.kind === "pace"), "the pace held a car back at least once");
+});
+
+const risky = (w: Waiting): Waiting => ({ ...w, alone: [{ kind: "failed-in-car", text: `its head ${w.head} failed in car 1` }] });
+const numbers = (layers: Waiting[][]): number[][] => layers.map((l) => l.map((w) => w.item.number));
+
+test("a risky PR rides in a car of its own above the others, in rank order, while the others keep their split and the red-main PR the bottom", () => {
+  const clean = Array.from({ length: 40 }, (_, i) => pr(i + 1, 0));
+  const queue = [pr(100, 0, { red: true }), clean[0]!, risky(pr(50, 0)), ...clean.slice(1, 30), risky(pr(60, 0)), ...clean.slice(30)];
+  const layers = orderLayers(queue, { on: "quiet", layer: 14, freeSlots: 8 });
+  const without = orderLayers([pr(100, 0, { red: true }), ...clean], { on: "quiet", layer: 14, freeSlots: 8 });
+  assert.deepEqual(numbers(layers)[0], [100], "the red-main PR stays the bottom layer");
+  assert.deepEqual(numbers(layers).slice(-2), [[50], [60]], "each risky PR is a layer of its own on top, in rank order");
+  assert.deepEqual(numbers(layers).slice(0, -2), numbers(without), "the other PRs split as they would without the risky ones");
+});
+
+test("slots go out in rank order: a risky PR ranked first takes the only slot and the others wait, and the other way round", () => {
+  const first = orderLayers([risky(pr(1, 0)), pr(2, 0), pr(3, 0)], { on: "quiet", layer: 14, freeSlots: 1 });
+  assert.deepEqual(numbers(first), [[1]], "the risky PR is never starved");
+  const after = orderLayers([pr(2, 0), pr(3, 0), risky(pr(1, 0))], { on: "quiet", layer: 14, freeSlots: 1 });
+  assert.deepEqual(numbers(after), [[2, 3]], "the others take the slot, and the risky PR waits for the next car");
+  const two = orderLayers([pr(2, 0), risky(pr(1, 0)), pr(3, 0), risky(pr(4, 0))], { on: "quiet", layer: 14, freeSlots: 2 });
+  assert.deepEqual(numbers(two), [[2, 3], [1]], "a risky PR past the last slot stays in the queue");
+});
+
+test("a hold close packs the other PRs in one layer under the risky ones", () => {
+  const clean = Array.from({ length: 40 }, (_, i) => pr(i + 1, 0));
+  const layers = orderLayers([...clean.slice(0, 20), risky(pr(99, 0)), ...clean.slice(20)], { on: "hold", layer: 14, freeSlots: 4 });
+  assert.deepEqual(numbers(layers), [clean.map((w) => w.item.number), [99]]);
+});
+
+test("cars that keep failing to publish back off for a bounded series, then wait for a change since the last failure", () => {
+  const now = Date.parse("2026-03-02T12:00:00Z");
+  const last = "2026-03-02T11:50:00Z";
+  const none = { mainAt: "2026-03-01T00:00:00Z", queuedAt: ["2026-03-01T00:00:00Z"], releasedAt: "2026-03-01T00:00:00Z" };
+  const within = publishWait({ count: 2, inRow: 2, lastAt: last, lastInRowAt: last }, none, now);
+  assert.ok(within?.until && within.until > new Date(now).toISOString(), "within the series the next car waits for a period");
+  const past = { count: 9, inRow: 9, lastAt: last, lastInRowAt: last };
+  const waits = publishWait(past, none, now + 30 * 86_400_000);
+  assert.ok(waits && waits.until === undefined, "past the series no time ends the wait");
+  for (const change of [{ mainAt: "2026-03-02T11:55:00Z" }, { queuedAt: ["2026-03-02T11:55:00Z"] }, { releasedAt: "2026-03-02T11:55:00Z" }]) {
+    assert.equal(publishWait(past, { ...none, ...change }, now), null, `a change after the last failure starts the next car: ${JSON.stringify(change)}`);
+  }
 });

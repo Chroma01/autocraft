@@ -48,6 +48,8 @@ export type WorkspaceWarm = {
   use: WarmUse | null;
   /** Why the target starts cold; null when it starts warm or keeps its volume's. */
   why: string | null;
+  /** Warm nodes that had no room for a pod of this start, in the order tried. */
+  tried?: string[];
   /** The commit of the version whose CARGO_HOME the volume holds, once seeding found the copy done. */
   crates?: string;
   /** What the item page shows once seeding is done, and when. */
@@ -100,6 +102,8 @@ export type WarmChoice = {
   toolchain?: ToolchainId | null;
   /** Nodes whose status holds the key (WarmStatus.warmNodesFor), newest version first. */
   nodes: WarmNode[];
+  /** Nodes not to choose, and why. */
+  skip?: ReadonlyMap<string, string>;
   /** Live workspaces per node, so the copies spread out. */
   load: Map<string, number>;
   /** The workspace container's memory limit before a memory-backed target is added. */
@@ -115,7 +119,8 @@ export const WARM_NODE_MAX_FS_PCT = 85;
 
 /**
  * The node and version a fresh workspace target starts from, or why it starts cold. Nodes holding the newest version come
- * first, then the one with the fewest workspaces, then the one with the lower disk usage; nodes above WARM_NODE_MAX_FS_PCT are skipped.
+ * first, then the one with the fewest workspaces, then the one with the lower disk usage; nodes in `skip` and nodes above
+ * WARM_NODE_MAX_FS_PCT are skipped.
  * When no node's version fits the target, the workspace still copies one version's CARGO_HOME (`cargoOnly`), preferring one
  * built from the base commit's Cargo.lock, so its dependency fetch downloads only what that version lacks; `why` then says why
  * the target starts cold.
@@ -123,7 +128,9 @@ export const WARM_NODE_MAX_FS_PCT = 85;
 export function chooseWarm(c: WarmChoice): { use: WarmUse; why: string | null } | { use: null; why: string } {
   if (c.target === "none") return { use: null, why: "the repository has no warm target" };
   const envHash = workspaceEnvHash(c.prepared);
-  const holding = c.nodes.filter((n) => (!c.node || n.node === c.node) && (!c.commit || n.commit === c.commit));
+  const held = c.nodes.filter((n) => (!c.node || n.node === c.node) && (!c.commit || n.commit === c.commit));
+  const holding = held.filter((n) => !c.skip?.has(n.node));
+  if (held.length && !holding.length) return { use: null, why: `every node holding ${c.key} is unusable (${held.map((n) => `${n.node}: ${c.skip!.get(n.node)}`).join("; ")})` };
   const nodes = holding.filter((n) => n.fsUsedPct <= WARM_NODE_MAX_FS_PCT)
     .sort((a, b) => b.stored - a.stored || (c.load.get(a.node) ?? 0) - (c.load.get(b.node) ?? 0) || a.fsUsedPct - b.fsUsedPct || a.node.localeCompare(b.node));
   let why: string | null = null;
@@ -135,7 +142,7 @@ export function chooseWarm(c: WarmChoice): { use: WarmUse; why: string | null } 
     if (d.use) return d;
     why ??= d.why;
   }
-  if (!nodes.length && holding.length) return { use: null, why: `every node holding ${c.key} has its disk over ${WARM_NODE_MAX_FS_PCT}% full` };
+  if (!nodes.length && holding.length) return { use: null, why: `every ${holding.length < held.length ? "usable " : ""}node holding ${c.key} has its disk over ${WARM_NODE_MAX_FS_PCT}% full` };
   const where = c.node ? `node ${c.node}` : "no node";
   why ??= `${where} holds a version of ${c.key}${c.commit ? ` at ${c.commit.slice(0, 12)}` : ""}`;
   const sameLock = (n: WarmNode) => (c.prepared.cargoLock !== null && n.cargoLock === c.prepared.cargoLock ? 1 : 0);

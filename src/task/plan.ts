@@ -1,6 +1,6 @@
 // An issue's implementation plan (task kind `plan`): read from a report, numbered into revisions from the item's tasks, and
 // rendered as text for a prompt or a surface. Pure; the web bundle may import it.
-import { PLAN_SIZES, type Plan, type PlanSize, type Task } from "./contract.ts";
+import { isIssueReview, PLAN_SIZES, type Plan, type PlanSize, type Task } from "./contract.ts";
 
 const FILES_MAX = 40;
 const TESTS_MAX = 40;
@@ -56,7 +56,7 @@ export function planRevisions(tasks: readonly Task[]): PlanRevision[] {
 export function currentPlan(tasks: readonly Task[]): PlanRevision | null {
   const last = planRevisions(tasks).at(-1);
   if (!last) return null;
-  const reviewed = tasks.filter((t) => t.kind === "review" && t.scope === "issue" && t.state === "done" && t.outcome === "replied").reduce((m, t) => Math.max(m, t.id), 0);
+  const reviewed = tasks.filter((t) => isIssueReview(t) && t.state === "done" && t.outcome === "replied" && !t.restricted).reduce((m, t) => Math.max(m, t.id), 0);
   return last.taskId > reviewed ? last : null;
 }
 

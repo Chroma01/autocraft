@@ -8,10 +8,10 @@ import { tk } from "../i18n/index.ts";
 import { WEIGHT_NORMAL, WEIGHT_WORDS, type Control, type Entry, type WeightWord } from "../commands/parsed.ts";
 
 /** The command words the parser reads today (vocab.ts COMMANDS). */
-export type CommandWord = "review" | "fix-up" | "implement" | "plan" | "merge" | "drop" | "fix" | "ask-author" | "backlog" | "close" | "hold" | "resume" | "take" | "release" | "autorepin" | "ignore" | "update";
+export type CommandWord = "review" | "investigate" | "fix-up" | "implement" | "plan" | "merge" | "drop" | "fix" | "ask-author" | "backlog" | "close" | "hold" | "resume" | "take" | "release" | "autorepin" | "ignore" | "update";
 
-export type SkillId = CommandWord | "plan" | "weight";
-export type SequenceId = "review and merge" | "review and plan" | "review and plan and merge" | "review and implement" | "fix-up and merge" | "implement and merge";
+export type SkillId = CommandWord | "plan" | "weight" | "after";
+export type SequenceId = "review and merge" | "review and plan" | "review and plan and merge" | "review and implement" | "investigate and implement" | "investigate and implement and merge" | "fix-up and merge" | "implement and merge";
 export type OutcomeId = "ask" | "do";
 
 export type ItemKind = "issue" | "pr";
@@ -24,12 +24,13 @@ export type Applies = { kinds: readonly ItemKind[]; needs?: "parts" | "held" | "
 
 /**
  * What an entry accepts besides the item: the person's instructions for the model, part numbers, the item it names (a pull
- * request for autorepin and ignore), a close reason, the person's own words for the author, or a weight.
+ * request for autorepin, the issue or pull request ignore stops waiting for), the items it waits for (after), a close reason,
+ * the person's own words for the author, or a weight.
  */
-export type Take = "instructions" | "parts" | "item" | "reason" | "words" | "weight";
+export type Take = "instructions" | "parts" | "item" | "items" | "reason" | "words" | "weight";
 
 /** A task of a workflow, as the item's history and the confirmations name it. */
-export type Task = "review" | "plan" | "implement" | "fix-up" | "pre-merge check" | "ci" | "merge" | "close" | "post to author" | "wait for author" | "repin" | "answer" | "do" | "update";
+export type Task = "review" | "investigate" | "plan" | "implement" | "fix-up" | "pre-merge check" | "ci" | "merge" | "close" | "post to author" | "wait for author" | "repin" | "answer" | "do" | "update";
 
 /**
  * One task of an entry's workflow. `optional`: runs only when it is needed (a review when nothing was found yet, a fix-up when
@@ -98,11 +99,20 @@ export const SKILLS: readonly SkillDef[] = [
   {
     kind: "skill", id: "review", word: "review", name: "review", usage: "review", aliases: ["review again", "take a look", "take a look at", "have a look", "have a look at"], entry: "review",
     summary: tk("Start at Review."),
-    does: tk("Reviews the pull request. On an issue, reviews the issue against the code and recommends implement, close, ask the reporter or backlog. On a started item, reviews it again and withdraws its merge approval; review and merge keeps the approval."),
+    does: tk("Reviews the pull request. On an issue, reviews the issue against the code and recommends implement, close, ask the reporter or backlog; an issue classified as a bug is investigated instead, as investigate does. On a started item, reviews it again and withdraws its merge approval; review and merge keeps the approval."),
     back: tk("When the review is done, with one recommendation. If the merge is approved: only at a blocker."),
     example: "review",
     routerHint: "Runs a full review of the pull request, or of the issue against the code, and comes back with one recommendation. People say: review this, take a look, have a look, what do you think of it, check it over. It changes no code and approves no merge. Not a question about one detail (that is ask), not a request to fix something (fix-up), and not review and merge.",
     applies: { kinds: ANY }, takes: [], steps: [{ task: "review", back: true }], approvesMerge: false, risk: "low", who: STAFF, available: true,
+  },
+  {
+    kind: "skill", id: "investigate", word: "investigate", name: "investigate", usage: "investigate", aliases: [], entry: "review",
+    summary: tk("Investigate a bug: reproduce it, find the root cause and write a test that fails."),
+    does: tk("Issues only. Reproduces the bug on the default branch, finds where the code goes wrong (file and line) and writes the smallest test that fails there, then comes back with one recommendation: implement when the bug is reproduced, ask the reporter with the steps tried when it is not, close as completed when the default branch already fixes it, or close as not planned when the behaviour is intended. review does the same on an issue classified as a bug. investigate and implement goes on to implement it without stopping when the bug is reproduced: the plan starts from the root cause, and the implementation adds the failing test and makes it pass."),
+    back: tk("When the investigation is done, with one recommendation. With investigate and implement: when the pull request's review is done, or when the bug was not reproduced."),
+    example: "investigate",
+    routerHint: "Investigates a bug report on an issue: reproduces it on the default branch, finds the root cause with file and line, and writes a test that fails, then comes back with one recommendation. People say: investigate this, reproduce it, find the root cause, can you reproduce this bug, dig into this crash. It changes no code. Issues only; not a review of a pull request, and not implement.",
+    applies: { kinds: ISSUE }, takes: [], steps: [{ task: "investigate", back: true }], approvesMerge: false, risk: "low", who: STAFF, available: true,
   },
   {
     kind: "skill", id: "plan", word: "plan", name: "plan", usage: "plan", aliases: [], entry: "review",
@@ -143,7 +153,7 @@ export const SKILLS: readonly SkillDef[] = [
   {
     kind: "skill", id: "drop", word: "drop", name: "drop", usage: "drop <part>", aliases: ["skip", "leave out"], entry: null, answer: true,
     summary: tk("Remove a finding or change from the plan."),
-    does: tk("Leaves one finding or change out, named by its number or by words from its title. Words that match no part or several parts run nothing."),
+    does: tk("Leaves one finding or change out, named by its number or by words from its title. Words that match no part or several parts run nothing. A blocker a review classed as a regression, a security problem or data loss is first read afresh at the head: a review that finds no such defect drops it, with the reason recorded; one that confirms it holds the merge until someone merges with a written reason on the pull request."),
     back: tk("As the plan said before."),
     example: "drop 2",
     routerHint: "Leaves one or more numbered findings or changes out of the item's plan. People say: drop 2, skip the export change, leave 3 out, all but 1. Only on an item with listed parts; it starts no new work by itself.",
@@ -242,20 +252,29 @@ export const SKILLS: readonly SkillDef[] = [
   {
     kind: "skill", id: "autorepin", word: "autorepin", name: "autorepin", usage: "autorepin <pull request> [via <branch>]", aliases: ["auto-repin", "auto repin"], entry: null, more: true,
     summary: tk("Repin this pull request's Cargo dependencies on another pull request once that one merges."),
-    does: tk("Waits for the named pull request of a tracked repository to merge, then repins this pull request's Cargo dependencies on it to the merge commit, or with via, to the first commit of that branch that holds it, and rebuilds the lockfile. autorepin off ends the autorepins people asked for on this pull request, waiting or running. AutoCraft does the same by itself for a merged pull request the head pins."),
-    back: tk("Never."),
+    does: tk("Waits for the named pull request of a tracked repository to merge, then repins this pull request's Cargo dependencies on it to the merge commit, or with via, to the first commit of that branch that holds it, and rebuilds the lockfile. No model takes part: AutoCraft sets the pins in every manifest, a build task rebuilds the lockfile, and one commit goes through the push checks. A pull request approved for merge whose pins on that repository are all commits on its default branch is not repinned here: its merge-train car repins it once with the others. autorepin off ends the autorepins people asked for on this pull request, waiting or running. AutoCraft does the same by itself for a merged pull request whose branch the head pins."),
+    back: tk("A reply when it is done, or why nothing was repinned."),
     example: "autorepin photocraft#812",
     routerHint: "Waits for a named pull request of another tracked repository to merge, then repins this pull request's Cargo dependencies on it and rebuilds the lockfile. People say: autorepin lib#12, repin on lib#12 once it lands, autorepin off. Not a merge of this pull request.",
     applies: { kinds: PR }, takes: ["item"], steps: [{ task: "repin" }], approvesMerge: false, risk: "medium", who: STAFF, available: true,
   },
   {
-    kind: "skill", id: "ignore", word: "ignore", name: "ignore", usage: "ignore <pull request> | [owner/]<repo>@<commit>", aliases: [], entry: null, more: true,
-    summary: tk("Go on without waiting for a pull request the description names, or for a pinned commit to reach its default branch."),
-    does: tk("This pull request stops waiting for the named pull request of another repository: for good when its description says it depends on it, and while the head stays as it is when Cargo.toml pins it. With <repo>@<commit>, it stops waiting for that pinned commit to reach the repository's default branch, while the head stays as it is. A new push that still pins it waits again."),
+    kind: "skill", id: "ignore", word: "ignore", name: "ignore", usage: "ignore <item> | [owner/]<repo>@<commit>", aliases: [], entry: null, more: true,
+    summary: tk("Go on without waiting for an item the issue or pull request waits on, or for a pinned commit to reach its default branch."),
+    does: tk("The issue or pull request stops waiting for the named item: for good when its text says it depends on it (a Depends on line) or an after named it, and while the head stays as it is when Cargo.toml pins it. With <repo>@<commit>, a pull request stops waiting for that pinned commit to reach the repository's default branch, while the head stays as it is. A new push that still pins it waits again."),
     back: tk("As the plan said before."),
     example: "ignore lib#212",
-    routerHint: "Lets this pull request go on without waiting for a named pull request of another repository that it depends on, or for a commit it pins to reach that repository's default branch. People say: ignore lib#212, don't wait for lib#212, go on without it, ignore lib@1a2b3c4, keep the branch pin. Only for a pull request or pin this one waits on.",
-    applies: { kinds: PR }, takes: ["item"], steps: [], approvesMerge: false, risk: "medium", who: STAFF, available: true,
+    routerHint: "Lets this issue or pull request go on without waiting for an issue or pull request it waits on (one its text says it depends on, or one an after named), or, on a pull request, for a commit it pins to reach that repository's default branch. People say: ignore lib#212, don't wait for lib#212, go on without #12 (after a dependency closed without landing), ignore lib@1a2b3c4, keep the branch pin. The target is the item as written (#12, repo#12); only for an item or pin this one waits on.",
+    applies: { kinds: ANY }, takes: ["item"], steps: [], approvesMerge: false, risk: "medium", who: STAFF, available: true,
+  },
+  {
+    kind: "skill", id: "after", name: "after", usage: "after <item>[, <item> …]", aliases: [], entry: null, more: true,
+    summary: tk("Hold the work a command starts until the named issues or pull requests have landed."),
+    does: tk("Written at the end of goal work (review, plan, implement, fix-up, fix or merge), never alone: the work the same message starts waits until each named issue or pull request has landed (a pull request merged, an issue closed as completed), then runs. Items are #n for this repository, or owner/repo#n. A later command with goal or pushing work and no after ends the wait; ignore <item> stops waiting for one of them."),
+    back: tk("As the work it holds says, once the items have landed."),
+    example: "review, implement and merge after #443",
+    routerHint: "Holds the goal work asked for in the same message until the named issues or pull requests have landed. People say: implement and merge after issue 443, merge once lib#12 lands, review it after #20 and #21 are merged. Only beside review, plan, implement, fix-up, fix or merge, never alone. Not hold (which stops all work until someone resumes it), and not a wait for a time, for CI or for a person.",
+    applies: { kinds: ANY }, takes: ["items"], steps: [], approvesMerge: false, risk: "low", who: STAFF, available: true,
   },
 ];
 
@@ -290,11 +309,29 @@ export const SEQUENCES: readonly SequenceDef[] = [
   {
     kind: "sequence", id: "review and implement", of: ["review", "implement"], name: "review and implement", usage: "review and implement", aliases: [],
     summary: tk("Review the issue, and implement it when the review recommends that."),
-    does: tk("Reviews the issue against the code and implements it in a new pull request when the review recommends implementing; any other recommendation comes back to you."),
+    does: tk("Reviews the issue against the code and implements it in a new pull request when the review recommends implementing; any other recommendation comes back to you. An issue classified as a bug is investigated, as investigate and implement does."),
     back: tk("When the pull request's review is done, or when the issue review recommends something other than implementing."),
     example: "review and implement",
     routerHint: "Reviews an issue first and implements it in a new pull request only when the review recommends implementing; otherwise it comes back with the review's recommendation. People say: review and implement, check it and build it if it makes sense.",
     applies: { kinds: ISSUE }, takes: ["instructions"], steps: [{ task: "review" }, ...IMPLEMENT_STEPS], approvesMerge: false, risk: "medium", who: STAFF, available: true,
+  },
+  {
+    kind: "sequence", id: "investigate and implement", of: ["investigate", "implement"], name: "investigate and implement", usage: "investigate and implement", aliases: [],
+    summary: tk("Investigate the bug, and implement the fix when it is reproduced."),
+    does: tk("Reproduces the bug, finds its root cause and writes a failing test; when the bug is reproduced, plans and implements the fix in a new pull request that adds the test and makes it pass. Any other outcome comes back to you with its recommendation."),
+    back: tk("When the pull request's review is done, or when the bug was not reproduced."),
+    example: "investigate and implement",
+    routerHint: "Investigates a bug report on an issue and, only when the bug is reproduced, implements the fix in a new pull request with the failing test; otherwise it comes back with the investigation's recommendation. People say: investigate and fix it, reproduce it and fix it, find the root cause and implement the fix.",
+    applies: { kinds: ISSUE }, takes: ["instructions"], steps: [{ task: "investigate" }, ...IMPLEMENT_STEPS], approvesMerge: false, risk: "medium", who: STAFF, available: true,
+  },
+  {
+    kind: "sequence", id: "investigate and implement and merge", of: ["investigate", "implement", "merge"], name: "investigate and implement and merge", usage: "investigate and implement and merge", aliases: ["investigate, implement and merge"],
+    summary: tk("Investigate the bug, implement the fix when it is reproduced, and merge it."),
+    does: tk("As investigate and implement, and the merge is approved: the fix merges on green CI unless the review of its pull request finds a blocker. When the bug is not reproduced, it comes back to you with the investigation's recommendation."),
+    back: tk("Only at a blocker, or when the bug was not reproduced."),
+    example: "investigate, implement and merge",
+    routerHint: "Investigates a bug report on an issue and, when the bug is reproduced, implements the fix with its failing test and merges it on green CI, coming back only at a blocker or when the bug was not reproduced. People say: investigate, fix and merge it, reproduce it, fix it and land it.",
+    applies: { kinds: ISSUE }, takes: ["instructions"], steps: [{ task: "investigate" }, ...PR_REVIEWED, ...MERGE_STEPS.filter((s) => s.task !== "fix-up")], approvesMerge: true, risk: "high", who: STAFF, available: true,
   },
   {
     kind: "sequence", id: "fix-up and merge", of: ["fix-up", "merge"], name: "fix-up and merge", usage: "fix-up and merge", aliases: ["fix and merge"],
@@ -349,12 +386,12 @@ export function entryNamed(text: string): RegistryEntry | null {
   return REGISTRY.find((e) => e.name === s || e.id === s || ("word" in e && e.word === s)) ?? REGISTRY.find((e) => e.aliases.includes(s)) ?? null;
 }
 
-/** Answers that run the open recommendation as it stands, lower case and without punctuation. */
+/** Answers that run the open recommendation as it stands, lower case and without punctuation; the plain 👍 counts as one. */
 export const YES_WORDS: readonly string[] = [
-  "yes", "y", "yep", "yeah", "yup", "ok", "okay", "approve", "approved", "lgtm", "looks good", "looks good to me", "looks great", "go", "go ahead", "go for it", "sounds good", "do it", "proceed", "continue",
+  "yes", "y", "yep", "yeah", "yup", "ok", "okay", "approve", "approved", "lgtm", "looks good", "looks good to me", "looks great", "go", "go ahead", "go for it", "sounds good", "do it", "proceed", "continue", "sure", "great", "👍", "sure thing",
 ];
-/** Words a yes may carry after it without changing it: "yes please", "lgtm, thanks". */
-export const YES_TRAILERS: readonly string[] = ["please", "thanks", "thank you", "thx"];
+/** Words a yes may carry after it without changing it: "yes please", "lgtm, thanks", "lgtm 👍". */
+export const YES_TRAILERS: readonly string[] = ["please", "thanks", "thank you", "thx", "👍"];
 
 export const WEIGHT_HELP: readonly { word: string; weight: string }[] = [
   { word: "urgent", weight: tk("10, first in every queue") },
@@ -375,7 +412,7 @@ export type ControlDef = { control: Control; name: string; short: string };
 
 /** State changes panels need beyond the skills; each is a registered command, so the agent can do it too. */
 export const CONTROLS: readonly ControlDef[] = [
-  { control: "resume-breaker", name: tk("Resume"), short: tk("Resume a step its circuit breaker paused.") },
+  { control: "resume-breaker", name: tk("Turn merge train on"), short: tk("Switch a repo's merge train back on.") },
   { control: "release-outside", name: tk("Release"), short: tk("Release an outside author's held items.") },
   { control: "set-automatic", name: tk("Automatic"), short: tk("Turn automatic work on a repository on or off.") },
   { control: "runner-settings", name: tk("Task Runner settings"), short: tk("Choose what your Task Runner takes.") },

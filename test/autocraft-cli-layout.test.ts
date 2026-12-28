@@ -46,6 +46,13 @@ test("a boolean flag takes a following on/off only when no positional argument n
   assert.deepEqual(parseToolArgs(tool, ["--force", "off", "app#1"], withItem).args, { force: false, item: "app#1" });
 });
 
+test("repos switch takes the switch name before on|off, review when left out", () => {
+  const cmd = CLI_COMMANDS.find((c) => c.path.join(" ") === "repos switch")!;
+  const tool = { name: "set_repo_switch", inputSchema: { type: "object", properties: { repo: { type: "string" }, switch: { type: "string", enum: ["review", "fix", "merge", "mainfix"] }, on: { type: "boolean" } } } };
+  assert.deepEqual(parseToolArgs(tool, ["designcraft", "on"], cmd).args, { repo: "designcraft", on: true });
+  assert.deepEqual(parseToolArgs(tool, ["designcraft", "merge", "off"], cmd).args, { repo: "designcraft", switch: "merge", on: false });
+});
+
 test("commands send their tool with their arguments", async () => {
   const calls: { name: string; arguments: unknown }[] = [];
   let tools: { name: string }[] = [...TOOLS, ...PROMPT_EDIT_TOOLS, ...WORKFLOW_COMMAND_TOOLS, ...REPO_CONTROL_TOOLS, ...WORKSPACE_TOOLS];
@@ -66,14 +73,19 @@ test("commands send their tool with their arguments", async () => {
   try {
     const file = join(mkdtempSync(join(tmpdir(), "ac-prompt-")), "review.txt");
     writeFileSync(file, "Look closer.\n⟦locked:output⟧{}⟦/locked⟧");
-    for (const args of [["queue", "--repo", "photocraft"], ["repos"], ["prompts", "edit", "review.opus", "--file", file, "--note", "stricter"], ["do", "photocraft#1", "yes", "--asked", "12"], ["do", "photocraft#1", "yes", "--dry-run"], ["skill", "photocraft#12"], ["repos", "optional-check", "photocraft", "Lint", "off"], ["skill", "photocraft#12", "fix-up", "--parts", "1,3", "--merge", "--instructions", "merge main first"],
+    for (const args of [["queue", "--repo", "photocraft"], ["monitor", "--repo", "photocraft", "--since", "2h"], ["repos"], ["prompts", "edit", "review.opus", "--file", file, "--note", "stricter"], ["do", "photocraft#1", "yes", "--asked", "12"], ["do", "photocraft#1", "yes", "--dry-run"], ["skill", "photocraft#12"], ["repos", "optional-check", "photocraft", "Lint", "off"], ["skill", "photocraft#12", "fix-up", "--parts", "1,3", "--merge", "--instructions", "merge main first"],
       ["workspace", "build", "7", "cargo build -p a,b", "cargo test", "--files", "shots/*.png"]]) {
       const r = await cli(url, args);
       assert.equal(r.code, 0, `${args.join(" ")}: ${r.err}`);
     }
+    // monitor --json asks the tool for its JSON and prints that text alone, without the MCP result around it.
+    const mj = await cli(url, ["monitor", "--json"]);
+    assert.equal(mj.code, 0, mj.err);
+    assert.equal(mj.out.trim(), "ok");
     rmSync(file);
     assert.deepEqual(calls, [
       { name: "list_merge_queue", arguments: { repo: "photocraft" } },
+      { name: "monitor", arguments: { repo: "photocraft", since: "2h" } },
       { name: "list_repos", arguments: {} },
       { name: "edit_prompt", arguments: { id: "review.opus", body: "Look closer.\n⟦locked:output⟧{}⟦/locked⟧", note: "stricter" } },
       { name: "command", arguments: { asked: "12", item: "photocraft#1", text: "yes" } },
@@ -83,11 +95,12 @@ test("commands send their tool with their arguments", async () => {
       { name: "run_skill", arguments: { item: "photocraft#12", skill: "fix-up", parts: [1, 3], approveMerge: true, instructions: "merge main first" } },
       // Each word after the workspace is one whole command line, commas included.
       { name: "workspace_build", arguments: { files: ["shots/*.png"], workspace: 7, steps: ["cargo build -p a,b", "cargo test"] } },
+      { name: "monitor", arguments: { format: "json" } },
     ]);
     // A tool the credential lacks gets one line.
     tools = [...TOOLS];
     assert.equal((await cli(url, ["queue", "nope"])).code, 2);
-    assert.equal(calls.length, 9);
+    assert.equal(calls.length, 11);
     // A missing argument says what is missing, the usage, and the way back.
     tools = [...WORKFLOW_READ_TOOLS];
     const m = await cli(url, ["item"]);
@@ -103,7 +116,7 @@ test("commands send their tool with their arguments", async () => {
     const bad = await cli(url, ["skill", "photocraft#12", "deploy"]);
     assert.equal(bad.code, 2);
     assert.match(bad.err, /`autocraft skill <item>` lists the skills/);
-    assert.equal(calls.length, 9);
+    assert.equal(calls.length, 11);
   } finally { server.close(); }
 });
 

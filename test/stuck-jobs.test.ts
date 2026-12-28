@@ -24,6 +24,8 @@ mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "stuck-jobs-"));
 const dbFile = join(dir, "runner.db");
 const db = await connectDb(dbFile);
+// A ceiling on each wait, not a timing: job processes start slowly on a busy CI node.
+const WAIT_MS = 120_000;
 const runner = new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 2000, log: () => {}, maxMin: (s) => (s === "test-sleep" ? 0.02 : 999), noProgressMin: (s) => (s === "test-other" ? 0.02 : 999), graceMs: 500 });
 after(async () => {
   await runner.stop();
@@ -33,16 +35,16 @@ after(async () => {
 
 test("a job past its step's deadline is stopped and failed, and warns until acknowledged or beaten", async () => {
   const slow = await enqueue(db, "test-sleep", { ms: 60_000 }, "boss");
-  for (const end = Date.now() + 20_000; (await getJob(db, slow.id)).state !== "failed" && Date.now() < end; await new Promise((r) => setTimeout(r, 50))) await runner.tick();
+  for (const end = Date.now() + WAIT_MS; (await getJob(db, slow.id)).state !== "failed" && Date.now() < end; await new Promise((r) => setTimeout(r, 50))) await runner.tick();
   const j = await getJob(db, slow.id);
   assert.equal(j.state, "failed");
   assert.equal(j.error, deadlineError(0.02));
   assert.deepEqual((await deadlineStops(db)).map((d) => d.step), ["test-sleep"]);
   assert.match((await jobDetail(db, slow.id)).log ?? "", /may finish its current item/);
-  // The stopped paid work is not started again for an hour, whatever the input does.
+  // A stop that handled nothing is not started again for an hour, whatever the input does.
   await db.run(db.k.updateTable("jobs").set({ requested_by: "pipeline" }).where("id", "=", slow.id));
   const b = await failureBackoff(db, "test-sleep", Date.now(), { fp: "changed" });
-  assert.ok(b && b.until - Date.parse(j.endedAt!) >= DEADLINE_BACKOFF_MS);
+  assert.ok(b && b.until !== null && b.until - Date.parse(j.endedAt!) >= DEADLINE_BACKOFF_MS);
   // Every step with model calls gets at least the time the code lets its job work.
   const known = await loadSteps();
   for (const step of Object.keys(STEP_PLANS)) {
@@ -54,7 +56,7 @@ test("a job past its step's deadline is stopped and failed, and warns until ackn
 
   // A job that writes no log line for longer than its limit is stopped the same way, well inside its deadline.
   const quiet = await enqueue(db, "test-other", { ms: 60_000 }, "boss");
-  for (const end = Date.now() + 20_000; (await getJob(db, quiet.id)).state !== "failed" && Date.now() < end; await new Promise((r) => setTimeout(r, 50))) await runner.tick();
+  for (const end = Date.now() + WAIT_MS; (await getJob(db, quiet.id)).state !== "failed" && Date.now() < end; await new Promise((r) => setTimeout(r, 50))) await runner.tick();
   assert.equal((await getJob(db, quiet.id)).error, noProgressError(0.02));
   assert.deepEqual((await deadlineStops(db)).map((d) => d.step), ["test-other"]);
 });
@@ -63,9 +65,9 @@ test("a job that works in slices ends as a success before its deadline, with wor
   const job = await enqueue(db, "test-slices", { units: 10_000 }, "boss");
   // Its clock is the job's start: once it has done some work, the start moves back past its whole deadline (999 min here). The runner
   // keeps its own start in memory, so only the job sees the time as up.
-  for (const end = Date.now() + 20_000; Number((await db.get(db.k.selectFrom("jobs").select("items").where("id", "=", job.id)))?.items ?? 0) < 1 && Date.now() < end; await new Promise((r) => setTimeout(r, 50))) await runner.tick();
+  for (const end = Date.now() + WAIT_MS; Number((await db.get(db.k.selectFrom("jobs").select("items").where("id", "=", job.id)))?.items ?? 0) < 1 && Date.now() < end; await new Promise((r) => setTimeout(r, 50))) await runner.tick();
   await db.run(db.k.updateTable("jobs").set({ started_at: new Date(Date.now() - 1000 * 60_000).toISOString() }).where("id", "=", job.id));
-  for (const end = Date.now() + 20_000; !["done", "failed"].includes((await getJob(db, job.id)).state) && Date.now() < end; await new Promise((r) => setTimeout(r, 50))) await runner.tick();
+  for (const end = Date.now() + WAIT_MS; !["done", "failed"].includes((await getJob(db, job.id)).state) && Date.now() < end; await new Promise((r) => setTimeout(r, 50))) await runner.tick();
   const j = await getJob(db, job.id);
   assert.equal(j.state, "done");
   assert.equal(j.error, null);
@@ -84,7 +86,7 @@ test("draining keeps a running job's writes and starts nothing; off blocks the w
   for (let n = 0; n < 5; n++) { await runner.tick(); await new Promise((r) => setTimeout(r, 50)); }
   assert.equal((await getJob(db, manual.id)).state, "queued");
   await setEnabled(db, true, "op");
-  for (const end = Date.now() + 20_000; (await getJob(db, manual.id)).state !== "done" && Date.now() < end; await new Promise((r) => setTimeout(r, 50))) await runner.tick();
+  for (const end = Date.now() + WAIT_MS; (await getJob(db, manual.id)).state !== "done" && Date.now() < end; await new Promise((r) => setTimeout(r, 50))) await runner.tick();
   assert.equal((await getJob(db, manual.id)).state, "done");
   assert.equal(await refused(), undefined);
   await setEnabled(pipe, false, "op");

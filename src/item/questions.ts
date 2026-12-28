@@ -1,6 +1,7 @@
 // Questions (design 6): ask() is the only function that opens one; answers; withdrawal when the cause is gone; the inbox.
 // One open question per item (the unique index questions_open); any write-maintainer of the repo may answer it, and it shows
 // in the inbox of the starter, the approver and the people who wrote in the item's conversation (owner, 11-28).
+import { isDeepStrictEqual } from "node:util";
 import type { Db } from "../db/index.ts";
 import { t } from "../i18n/index.ts";
 import { AUTO_RULE, type Ask, type By, type Facts, type ItemKey, type Question } from "./contract.ts";
@@ -17,6 +18,16 @@ export async function ask(db: Db, item: ItemKey, a: Ask, at: string): Promise<Qu
   });
 }
 
+/**
+ * Whether an ask is the open question over again: the same kind, words, cause (its head, task and trigger) and what each answer
+ * runs, compared as the questions table stores them. Asking it would withdraw the open question only to open its copy, so the
+ * reducer keeps the open one.
+ */
+export function sameQuestion(q: Question, a: Ask): boolean {
+  const stored = JSON.parse(JSON.stringify({ cause: a.cause, recommendation: a.recommendation, options: a.options ?? [] })) as Pick<Question, "cause" | "recommendation" | "options">;
+  return q.kind === a.kind && q.text === a.text && isDeepStrictEqual({ cause: q.cause, recommendation: q.recommendation, options: q.options }, stored);
+}
+
 /** Records an answer; a second answer to an answered question is refused (null). */
 export async function answer(db: Db, questionId: number, by: By, text: string, commands: Command[]): Promise<Question | null> {
   return await db.write(async () => {
@@ -25,9 +36,9 @@ export async function answer(db: Db, questionId: number, by: By, text: string, c
   });
 }
 
-/** Withdraws an open question whose cause no longer holds. */
-export async function withdraw(db: Db, question: Question, why: string, at: string): Promise<void> {
-  await withdrawQuestion(db, question.id, why, at);
+/** Withdraws an open question whose cause no longer holds; false when it was not open. */
+export async function withdraw(db: Db, question: Question, why: string, at: string): Promise<boolean> {
+  return await withdrawQuestion(db, question.id, why, at);
 }
 
 /** Withdraws the open question of these facts when its cause is gone (design 6.2); the withdrawn question, for the event line. */

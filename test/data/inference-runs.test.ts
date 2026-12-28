@@ -5,9 +5,10 @@ import test from "node:test";
 import { gunzipSync } from "node:zlib";
 import {
   failRunning, finishRuns, listRunEvents, listRuns, loadCallDurations, loadCostSamples, loadItemRuns, loadJobRuns, loadPromptSpend, loadRun, loadRunBuckets, loadRunStamp,
-  loadRunsAfter, loadRunsById, loadRunningCounts, loadStepSpend, loadWorkerRuns, openRun, recordTexts, removeRunTexts, runWatermark, saveTools, setReportedModel, setRunProgress,
+  loadRunsAfter, loadRunsById, loadRunningCounts, loadStepSpend, loadWorkerRuns, openRun, recordRuns, recordTexts, removeRunTexts, runWatermark, saveTools, setReportedModel, setRunProgress,
   type RunVisibility,
 } from "../../src/data/inference/index.ts";
+import { LOGIN_CUT_SUMMARY } from "../../src/data/inference/types.ts";
 import { queryDb } from "../../src/db/query-db.ts";
 import type { Db } from "../../src/db/index.ts";
 import { expectFlat } from "../helpers/query-count.ts";
@@ -132,15 +133,42 @@ both("loadRunsAfter, spend and bucket aggregates read the runs they describe", a
   const mark = await runWatermark(db);
   const a = await start(db, [{ repo: "o/a", number: 1 }], { promptId: "fixup.patch", step: "fixup" });
   const b = await start(db, [{ repo: "o/b", number: 1 }], { promptId: "discord.x", step: "discord-issue" });
-  await finishRuns(db, [{ id: a, state: "done", costUsd: 1.5, summary: "s" }, { id: b, state: "failed", costUsd: 0.25 }]);
+  // A turn cut at its Task Runner's login refresh goes on in the session: a run of the step, not a failed one.
+  const cut = await start(db, [], { promptId: "session.turn", step: "discord-issue" });
+  await finishRuns(db, [{ id: a, state: "done", costUsd: 1.5, summary: "s" }, { id: b, state: "failed", costUsd: 0.25 }, { id: cut, state: "failed", summary: LOGIN_CUT_SUMMARY }]);
   assert.deepEqual((await loadRunsAfter(db, mark, { promptIds: ["fixup.patch"] })).map((r) => [r.id, r.costUsd]), [[a, 1.5]]);
   assert.deepEqual((await loadRunsAfter(db, mark, { item: { repo: "o/b", number: 1 } })).map((r) => r.id), [b]);
   assert.equal((await loadStepSpend(db, ["fixup", "discord-issue", "none"], "2000-01-01")).get("fixup"), 1.5);
   const spend = await loadPromptSpend(db, "discord.", "2000-01-01T00:00:00.000Z", "2000-01-01T00:00:00.000Z");
   assert.deepEqual(spend.map((s) => [s.prompt, s.dayCalls, s.weekUsd]), [["discord.x", 1, 0.25]]);
   const buckets = await loadRunBuckets(db, { from: "2000-01-01", to: "2999-01-01", prefixLen: 4, vis: everyone });
-  assert.deepEqual(buckets.map((x) => [x.step, x.runs, x.failed]).sort(), [["discord-issue", 1, 1], ["fixup", 1, 0]]);
+  assert.deepEqual(buckets.map((x) => [x.step, x.runs, x.failed]).sort(), [["discord-issue", 2, 1], ["fixup", 1, 0]]);
   assert.equal((await loadRunStamp(db)).running, 0);
+});
+
+both("ended runs written together each get their own items, texts, end time and usage", async ({ db }) => {
+  const rec = (n: number, usage?: { runId: string | null; agent: string }) => ({
+    start: { ...openBoth, provider: "jev" as const, step: "classify-new", items: [{ repo: "o/a", number: n }, { repo: "o/b", number: n * 10 }], prompt: `prompt ${n} SECRET` },
+    startedAt: `2026-01-01T00:00:0${n}.000Z`, endedAt: `2026-01-01T00:01:0${n}.000Z`,
+    end: { state: "done" as const, tokens: { input: n, output: 1, cacheRead: 0, cacheWrite: 0 }, summary: `answered ${n}`, output: `output ${n}` },
+    ...(usage && { usage: { ...usage, stage: "classify", model: "jev", items: 1, u: { input: n * 100, output: 1, cacheRead: 0, cacheWrite: 0, cost: null }, start: "s", end: "e" } }),
+  });
+  const ids = await recordRuns(db, [rec(1, { runId: null, agent: "jev" }), rec(2), rec(3, { runId: "classify-1", agent: "jev-o/a#3" })], scrub);
+  assert.equal(new Set(ids).size, 3);
+  const runs = await loadRunsById(db, ids);
+  for (const [i, id] of ids.entries()) {
+    const n = i + 1, run = runs.get(id)!, detail = (await loadRun(db, id, everyone))!;
+    assert.deepEqual(run.items.map((x) => `${x.repo}#${x.number}`), [`o/a#${n}`, `o/b#${n * 10}`], `run ${n} names its own items`);
+    assert.deepEqual([run.firstRepo, run.firstNumber, run.summary, run.tokens.input, run.endedAt], ["o/a", n, `answered ${n}`, n, `2026-01-01T00:01:0${n}.000Z`]);
+    assert.equal(text(detail.prompt), `prompt ${n} [removed]`);
+    assert.equal(text(detail.output), `output ${n}`);
+  }
+  const q = queryDb(db);
+  const usage = await q.all(q.k.selectFrom("main.token_usage").select(["run_id", "agent", "input_tokens"]).orderBy("input_tokens"));
+  assert.deepEqual(usage.map((u) => [u.run_id, u.agent, Number(u.input_tokens)]), [[String(ids[0]), "jev", 100], ["classify-1", "jev-o/a#3", 300]],
+    "a usage row without a run id lands on its own new run");
+  const items = await q.all(q.k.selectFrom("main.agent_run_items").select(["run_id", "number"]).orderBy("run_id").orderBy("number"));
+  assert.deepEqual(items.map((x) => [Number(x.run_id), Number(x.number)]), ids.flatMap((id, i) => [[id, i + 1], [id, (i + 1) * 10]]));
 });
 
 test("run reads and writers: statements do not grow with the number of runs, items or jobs", async () => {

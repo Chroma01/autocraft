@@ -8,14 +8,15 @@
 //   image gets one queued task, unless one is already queued or running. A new head or a new toolchain image both count.
 // - At claim the queued task takes the newest head, so merges that land while it waits share one build (warmClaim).
 // - Builds of one repo start at least warm_min_interval_minutes apart (default 15): a burst of merges coalesces into one
-//   publish. A head whose warm build failed is not built again under the same AutoCraft version; the next head or a new version is.
+//   publish. A head whose Cargo.lock differs from the newest warm build's (done or in flight) skips that interval (markLockChanges): placement
+//   and warm starts need the new lock's crates. A head whose warm build failed is not built again under the same AutoCraft version; the next head or a new version is.
 // - The warm store's gc runs in the producer pod at most once a day (takeGc, releaseGc).
 import type { TaskStep } from "../../web/src/api/types.ts";
 import { warmPlan } from "../worker/rust.ts";
 import type { Db } from "../db/index.ts";
 import { envVar } from "../env.ts";
 import {
-  loadEnvs, loadTrimmedPublish, loadWarmBytes, loadWarmFacts, QueueFullError, queueWarmTasks, recordTrimmedPublish, releaseWarmGc, saveWarmBytes, takeWarmGc, warmClaimGate, warmGate, WARM_PRIORITY, WARM_TOOLCHAINS,
+  loadEnvs, loadTrimmedPublish, loadWarmBytes, loadWarmFacts, loadWarmLockInputs, QueueFullError, queueWarmTasks, recordTrimmedPublish, releaseWarmGc, saveWarmBytes, saveWarmLockMarks, takeWarmGc, warmClaimGate, warmGate, WARM_PRIORITY, WARM_TOOLCHAINS,
 } from "../data/build/index.ts";
 import type { WarmFacts } from "../data/build/index.ts";
 import { addAudit, readConfig, saveSettings } from "../data/control/index.ts";
@@ -26,6 +27,7 @@ import { scopeRepos } from "../runner/scope.ts";
 import { trackedNames } from "../repos.ts";
 import { toolchainImage, type KubeSettings } from "./pods.ts";
 import { repoToolchain, repoToolchains } from "./toolchain-choice.ts";
+import { isRepoKey, shownRepo } from "../owners.ts";
 
 export { recordTrimmedPublish, WARM_PRIORITY };
 export const WARM_INTERVAL_KEY = "warm_min_interval_minutes";
@@ -67,11 +69,11 @@ export async function warmCoverage(db: Db): Promise<WarmCoverage> {
 }
 
 /**
- * An operator's override for `repo` (as it is tracked): `add` builds it before every pipeline repo is covered, `exclude`
+ * An operator's override for `repo` (its key): `add` builds it before every pipeline repo is covered, `exclude`
  * never builds it, `remove` takes either back. Returns the coverage after the change.
  */
 export async function changeWarmRepos(db: Db, action: "add" | "remove" | "exclude", repo: string, by: string): Promise<WarmCoverage> {
-  if (!/^[\w.-]+(\/[\w.-]+)?$/.test(repo)) throw new BuildError(400, "a repo is written as it is tracked, e.g. owner/name");
+  if (!isRepoKey(repo)) throw new BuildError(400, `not a repo: ${repo}`);
   const c = await readConfig(db, CONFIG_KEYS);
   const lists: [string, string[], boolean][] = [[WARM_REPOS_KEY, c.warmRepos, action === "add"], [WARM_EXCLUDED_KEY, c.warmReposExcluded, action === "exclude"]];
   const changes = lists.flatMap(([key, was, has]) => {
@@ -105,7 +107,7 @@ export async function mainHead(db: Db, repo: string): Promise<string | null> {
  * warm plan, the publish path) changes what a published warm version contains, so every repo's current head is built once
  * more: a finished warm build counts for its head only when it was queued under this revision or a later one.
  */
-export const WARM_PRODUCER_REV = 2;
+export const WARM_PRODUCER_REV = 3;
 
 /** The AutoCraft version a warm task is queued under: the runner's image. A failure under another version may have been a bug since fixed. */
 export const autocraftVersion = (): string => envVar("IMAGE") ?? "unknown";
@@ -114,10 +116,13 @@ export const autocraftVersion = (): string => envVar("IMAGE") ?? "unknown";
 export const loadWarm = async (db: Db, repos: string[], image: string): Promise<Map<string, WarmFacts>> =>
   await loadWarmFacts(db, repos, { version: autocraftVersion(), rev: WARM_PRODUCER_REV, image });
 
-/** Queues the warm builds for `repos` whose gate says so, in one call; returns the task id per queued repo. A full queue queues none. */
-async function queueWarmFor(db: Db, repos: string[], s: KubeSettings, force: boolean): Promise<Map<string, number>> {
+/**
+ * Queues the warm builds for `repos` whose gate says so, in one call; returns the task id per queued repo, and the warm facts it
+ * read (warmable repos only). A full queue queues none.
+ */
+async function queueWarmFor(db: Db, repos: string[], s: KubeSettings, force: boolean): Promise<{ ids: Map<string, number>; facts: Map<string, WarmFacts> }> {
   const image = toolchainImage(s, TOOLCHAINS);
-  if (!image || !repos.length) return new Map();
+  if (!image || !repos.length) return { ids: new Map(), facts: new Map() };
   repos = await warmable(db, repos);
   const facts = await loadWarm(db, repos, image);
   const rows = repos.flatMap((repo) => {
@@ -125,9 +130,9 @@ async function queueWarmFor(db: Db, repos: string[], s: KubeSettings, force: boo
     return f && warmGate(f, Date.now(), force) === "queue" ? [{ repo, head: f.head!, image, plan: warmPlan({ mirror: !!s.crateMirror }), version: autocraftVersion(), rev: WARM_PRODUCER_REV, force, jobId: currentJobId() }] : [];
   });
   try {
-    return await queueWarmTasks(db, rows);
+    return { ids: await queueWarmTasks(db, rows), facts };
   } catch (e) {
-    if (e instanceof QueueFullError) return new Map();
+    if (e instanceof QueueFullError) return { ids: new Map(), facts };
     throw e;
   }
 }
@@ -137,7 +142,7 @@ async function queueWarmFor(db: Db, repos: string[], s: KubeSettings, force: boo
  * one although the head was built already; the claim lets exactly that task through.
  */
 export async function queueWarm(db: Db, repo: string, s: KubeSettings, force = false): Promise<number | null> {
-  return (await queueWarmFor(db, [repo], s, force)).get(repo) ?? null;
+  return (await queueWarmFor(db, [repo], s, force)).ids.get(repo) ?? null;
 }
 
 /** The enabled warm writers with their settings. */
@@ -165,7 +170,7 @@ export function warmTaskImage(r: { sandbox_env: string | null; warm_image: strin
 export async function rebuildWarm(db: Db, repo: string, by: string): Promise<number> {
   const w = (await writers(db))[0]?.s;
   if (!w) throw new BuildError(409, "no enabled warm writer environment");
-  if (!(await warmCoverage(db)).repos.some((r) => r.repo === repo)) throw new BuildError(400, `${repo} is not tracked in the pipeline scope or not covered by warm builds`);
+  if (!(await warmCoverage(db)).repos.some((r) => r.repo === repo)) throw new BuildError(400, `${shownRepo(repo)} is not tracked in the pipeline scope or not covered by warm builds`);
   const tc = await repoToolchain(db, repo);
   if (tc.toolchain !== WARM_TOOLCHAIN) throw new BuildError(400, `${repo} builds in ${tc.toolchain}; warm builds are made for ${WARM_TOOLCHAIN} repos only`);
   const id = await queueWarm(db, repo, w, true);
@@ -174,11 +179,43 @@ export async function rebuildWarm(db: Db, repo: string, by: string): Promise<num
   return id;
 }
 
-/** Queues the warm builds the covered repos need (warmCoverage); returns how many. Nothing without an enabled warm writer. */
-export async function warmPass(db: Db): Promise<number> {
+/** Queues the warm builds the covered repos need (warmCoverage) and marks their heads' Cargo.lock changes; returns how many it queued. Nothing without an enabled warm writer. */
+export async function warmPass(db: Db, o: { compare?: CompareLocks; log?: (line: string) => void } = {}): Promise<number> {
   const w = (await writers(db))[0]?.s;
   if (!w) return 0;
-  return (await queueWarmFor(db, (await warmCoverage(db)).repos.map((r) => r.repo), w, false)).size;
+  const { ids, facts } = await queueWarmFor(db, (await warmCoverage(db)).repos.map((r) => r.repo), w, false);
+  try {
+    await markLockChanges(db, facts, Date.now(), o.compare);
+  } catch (e) {
+    // The marks only shorten a wait: the poll goes on, and the next one marks again.
+    o.log?.(`warm: Cargo.lock marks: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
+  }
+  return ids.size;
+}
+
+/** Whether the Cargo.lock files of `to` differ from those of `from` (null: whether `to` has any); null when it cannot tell. */
+export type CompareLocks = (repo: string, from: string | null, to: string) => Promise<boolean | null>;
+
+/**
+ * Records, for each repo of `facts` whose unbuilt head waits only for the minimum interval, whether that head's Cargo.lock differs from
+ * the one of the repo's newest warm build that is done, claimed or running (warmClaimGate lets such a head skip the interval). Once per head, read in
+ * AutoCraft's clone; a clone that cannot tell records nothing, so the head keeps the interval and the next poll asks again.
+ */
+async function markLockChanges(db: Db, facts: Map<string, WarmFacts>, nowMs: number, compare?: CompareLocks): Promise<void> {
+  const since = new Date(nowMs - (await warmMinInterval(db)) * 60_000).toISOString();
+  const held = [...facts].filter(([, f]) => !!f.head && !f.attempted && f.newestClaimedAt !== null && f.newestClaimedAt > since).map(([r]) => r);
+  if (!held.length) return;
+  const inputs = await loadWarmLockInputs(db, held);
+  const { compareCargoLocks } = await import("./workspace-launch.ts");
+  const cmp = compare ?? ((repo: string, from: string | null, to: string) => compareCargoLocks(db, repo, from, to));
+  const marks = [];
+  for (const repo of held) {
+    const head = facts.get(repo)!.head!, i = inputs.get(repo);
+    if (i?.mark?.head === head) continue;
+    const changed = await cmp(repo, i?.baseline ?? null, head);
+    if (changed !== null) marks.push({ repo, head, changed });
+  }
+  await saveWarmLockMarks(db, marks);
 }
 
 /**

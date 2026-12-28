@@ -2,7 +2,8 @@
   "name": "autocraft",
   "license": "MIT OR Apache-2.0",
   "version": "0.1.0",
-  "description": "Backlog mirror, triage pipeline state and dashboard for the storytold craft apps",
+  "description": "Backlog mirror, triage pipeline state and dashboard for the craft apps",
+  "repository": "https://github.com/storytold/autocraft",
   "private": true,
   "packageManager": "pnpm@11.28.10",
   "type": "module",
@@ -14,12 +15,13 @@
     "craft-auto": "src/cli.ts"
   },
   "scripts": {
-    "check": "tsc --noEmit && npm run docs:check && npm run pg-schema:check && npm run db-types:check",
+    "check": "tsc --noEmit && npm run lint && npm run docs:check && npm run pg-schema:check && npm run db-types:check",
     "db-types": "node scripts/gen-db-types.ts",
     "db-types:check": "node scripts/gen-db-types.ts --check",
     "docs": "node scripts/gen-docs.ts",
     "docs:check": "node scripts/gen-docs.ts --check",
     "gql-schema": "scripts/gql-schema.sh",
+    "lint": "oxlint",
     "pg-schema": "node scripts/gen-pg-schema.ts",
     "pg-schema:check": "node scripts/gen-pg-schema.ts --check",
     "test": "node --no-warnings scripts/test.ts",
@@ -30,10 +32,13 @@
     "sim:day": "node --no-warnings --max-old-space-size=8192 scripts/simday.ts"
   },
   "devDependencies": {
+    "@cloudflare/oxlint-config": "0.2.0",
     "@types/node": "^26.6.6",
     "@types/pg": "^8.23.1",
     "graphql": "^17.0.2",
+    "oxlint": "1.96.0",
     "ts5": "npm:typescript@~5.9.3",
+    "tsrs": "7.1.0-beta.tsrs9",
     "typescript": "^7.0.2"
   },
   "dependencies": {

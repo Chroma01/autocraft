@@ -67,6 +67,19 @@ both("JSON fields read as SQLite's json_extract, json_type, json_valid and json_
   return [row, valid];
 });
 
+both("jsonReadable lets a field be read next to a NUL or a lone surrogate, and gives NULL for text that is not JSON", async (db) => {
+  const read = async (text: string) => {
+    const j = kx.jsonReadable(db, "v.j");
+    return await db.get(k(db).selectFrom(kx.valuesTable(db, [{ j: text }], { j: "text" }, "v")).select([kx.jsonNum(db, j, "$.n").as("n"), kx.jsonText(db, j, "$.s").as("s")]));
+  };
+  for (const bad of ["a\0b", "\0\0", "\ud800", "x\udc00\udc00", "\\\0", "\\\\\ud83d"]) assert.equal((await read(JSON.stringify({ n: 5, x: bad, [bad]: 1 })))?.n, 5, JSON.stringify(bad));
+  const kept = await read(JSON.stringify({ n: 5, s: "\\u0000 \\ud800 😀", x: "\0" }));
+  assert.deepEqual(kept, { n: 5, s: "\\u0000 \\ud800 😀" }, "text that only spells an escape stays as it is");
+  assert.deepEqual(await read("not json"), { n: null, s: null });
+  if (db.dialect === "postgres") assert.equal((await read(JSON.stringify({ s: "a\0b\\\0" })))?.s, "a\ufffdb\\\ufffd");
+  return kept;
+});
+
 both("jsonEachField reads one key of each object and takes any other text for an empty list", async (db) => {
   const of = async (text: string) => {
     const f = kx.jsonEachField(db, "v.j", "name", "e");
@@ -76,6 +89,17 @@ both("jsonEachField reads one key of each object and takes any other text for an
   assert.deepEqual(await of('[{"x":1},"s",5,null,[1]]'), [null, null, null, null, null]);
   for (const text of ['{"name":"a"}', "not json", "", "5"]) assert.deepEqual(await of(text), [], text);
   return null;
+});
+
+both("jsonObjectValues reads one key of each value of the object at a path, and gives no rows for anything else", async (db) => {
+  const of = async (text: string | null) => {
+    const f = kx.jsonObjectValues(db, "v.j", "$.calls", "call", "e");
+    return (await db.all(k(db).selectFrom(kx.valuesTable(db, [{ j: text }], { j: "text" }, "v")).crossJoin(f.from).select(f.value.as("call")))).map((r) => r.call).sort();
+  };
+  const read = await of(JSON.stringify({ plan: { x: 1 }, calls: { "pass 1": { call: "12", login: "bob" }, "pass 2": { call: "7" }, odd: "s", none: { login: "bob" } } }));
+  assert.deepEqual(read, ["12", "7", null, null]);
+  for (const text of [null, "not json", "", "5", '{"calls":[{"call":"1"}]}', '{"plan":{}}', '{"calls":"x"}', '[{"calls":{"a":{"call":"1"}}}]']) assert.deepEqual(await of(text), [], String(text));
+  return read;
 });
 
 both("jsonEach joins array elements as `value` after the table it reads", async (db) => {
@@ -254,6 +278,16 @@ both("trimChars strips the given characters from both ends only", async (db) => 
   const row = await db.get(db.k.selectNoFrom((eb) => [kx.trimChars(db, eb.val(" \n\ta b\t\n "), " \n\t").as("t"), kx.trimChars(db, eb.val("xxaxbxx"), "x").as("x")]));
   assert.deepEqual(row, { t: "a b", x: "axb" });
   return row;
+});
+
+both("serverIso gives the server's time plus an offset in milliseconds, in toISOString's form", async (db) => {
+  const row = (await db.get(db.k.selectNoFrom([kx.serverIso(db, -60_000).as("before"), kx.serverIso(db).as("now"), kx.serverIso(db, 60_000).as("plus"), kx.serverIso(db, 120_000).as("later")])))!;
+  for (const v of Object.values(row)) assert.match(v, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+  for (const v of Object.values(row)) assert.equal(new Date(v).toISOString(), v, "it reads back as the same time");
+  assert.ok(row.before < row.now && row.now < row.plus && row.plus < row.later, "the offset moves the time, as text order too");
+  const ahead = Date.parse(row.plus) - Date.parse(row.now);
+  assert.ok(ahead > 59_000 && ahead < 61_000, `the offset is in milliseconds: ${ahead}`);
+  return null;
 });
 
 both("cols selects a table's whole row: every column selectAll() reads, without rowid or Postgres' full-text column", async (db) => {

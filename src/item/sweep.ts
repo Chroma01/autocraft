@@ -1,281 +1,367 @@
 // The sweep (design 2.6): every 10 minutes re-run the reducer for every item that is not idle, parked or terminal, apply the
-// end or reopening the mirror shows for a row in any state, and check invariants I1–I5. A sweep that changes an item's state
-// counts in health as a missed event. T1.3. The re-runs go on from a cursor across sweep jobs: a job whose time slice is used
-// stops after a batch, and the next job starts after the last item it re-ran, so every item is re-run whatever one job's time.
+// end or reopening the mirror shows for a row in any state, end the try of a task left running with no run, and check
+// invariants I1–I5. A sweep that changes an item's state counts in health as a missed event. T1.3. The re-runs work in slices:
+// a sweep whose job used its time slice stops after the item it is on and returns where it stopped, and the next sweep goes on
+// from there. A sweep's report holds the faults of its own part (the rows it re-ran), of the resting rows with work, I1 and the
+// `reduce` faults of applying the mirror's end or reopening, which can be on any row; the caller keeps the faults the other parts
+// found (src/runner/core-steps.ts sweepStep). The re-runs are set-based: a page of up to FACTS_CHUNK items is read once (its
+// facts, rows and live work) and goes through one round on it (src/item/batch.ts reduceRound: each item's step in memory, and one
+// write for those that change); the invariants of the rows the steps left as they were are checked on what the page read, those of
+// the others on one read at the end. A sweep's round trips do not grow with its items, only with its pages.
 import type { Db } from "../db/index.ts";
-import { STATES, SWEPT_STATES, TERMINAL_STATES, WAIT_KINDS, itemId, proposalOf } from "./contract.ts";
-import type { Facts, ItemEvent, ItemKey, ItemRow, State, Wait, WaitKind } from "./contract.ts";
-import type { Task } from "../task/contract.ts";
+import { askedByPerson, STATES, SWEPT_STATES, TERMINAL_STATES, WAIT_KINDS, itemId, proposalOf } from "./contract.ts";
+import type { ItemEvent, ItemKey, ItemRow, Reduced, State, Wait, WaitKind } from "./contract.ts";
+import type { Task, TaskRun } from "../task/contract.ts";
 import type { Question } from "./contract.ts";
 import * as itemData from "../data/item/index.ts";
+import { FACTS_CHUNK } from "../data/item/index.ts";
 import * as taskData from "../data/task/index.ts";
-import { mergeCallLive } from "../merge/adapter.ts";
-import { REDUCE_DEPS, recheckItem, reduceItem, stateOf, type ReduceDeps } from "./reduce.ts";
-import { liftMergeBreakers } from "./merge-breaker.ts";
-import { loadFactsMany, prefetchSensitiveMany } from "./facts.ts";
-import { watchWriteLocks } from "../db/lock-stats.ts";
+import { mergeCallsLive } from "../merge/adapter.ts";
+import { preloadFactsMany, type LateRead } from "./facts.ts";
+import { isChat, queuedHead } from "./next.ts";
+import { reduceEvents, reduceRound, stateOf } from "./reduce.ts";
+import { lateReads, roundSize, type LateReads, type PageLoad, type RoundOutcome } from "./batch.ts";
+import { liftPostMergeTrips } from "./merge-breaker.ts";
+import { expireTrips } from "../data/control/index.ts";
+import { currentScope, JobEndedError } from "../runner/job-scope.ts";
 
 export const SWEEP_EVERY_MS = 10 * 60_000;
-
-export type Violation = { item: ItemKey; invariant: "I1" | "I2" | "I3" | "I4" | "I5" | "I8" | "I10"; detail: string };
 /**
- * Milliseconds of this run's re-runs by phase, summed: the batches' fact preloads, each item's row read, the facts its step
- * loaded itself, next(), the wait for write locks, and the rest of the step (its read snapshot and writes).
+ * How long a running task's newest run has ended before the sweep ends its try: longer than the inbox's retries of the run's own
+ * end (INFRA_BACKOFF_MS), so the sweep corrects only an end that will not apply.
  */
-export type SweepPhases = { preload: number; row: number; facts: number; plan: number; lockWait: number; rest: number };
+export const STRANDED_GRACE_MS = 30 * 60_000;
+
+/** `reduce`: the item's reducer step threw; the sweep went on with the other items. */
+export type Violation = { item: ItemKey; invariant: "I1" | "I2" | "I3" | "I4" | "I5" | "I8" | "I10" | "reduce"; detail: string };
+/**
+ * `checked` counts the items re-run in this sweep (with those an interrupted run of it re-ran before). `start` is the item after
+ * which the re-runs began (null: at the first item). `resumeAfter` is the last item re-run when the sweep stopped at its time
+ * slice, the start of the next sweep's re-runs; null when the re-runs reached the last item. Together they give the part this
+ * sweep re-ran and checked (`reRan`). `violations` holds the faults of that part, of the idle and parked rows with work, I1,
+ * and the `reduce` faults of applying the mirror's end or reopening, which can be on any row. The invariants of the working,
+ * waiting and asking rows outside the part were not checked.
+ */
 export type SweepReport = {
   checked: number; corrected: { item: ItemKey; waitKind: WaitKind | null }[]; violations: Violation[];
-  /** Where the next sweep job goes on (the cursor this run left), or null when the next one starts at the first item. */
-  resumeAfter?: ItemKey | null;
-  /** The pass this run ended at the last item: when the pass began at the first item and when it ended. */
-  full?: { since: string; at: string };
-  /** Items re-run in this run (`checked` also counts a resumed job's earlier runs), and their time by phase. */
-  rerun?: number; phases?: SweepPhases;
+  start: ItemKey | null; resumeAfter: ItemKey | null;
+  /** The items asking when the sweep began, read with its work: what the standing answers after it look at (src/item/standing.ts). */
+  asking: ItemKey[];
 };
+
 /**
- * How far the re-runs got: the last item re-run (in repo, number order), when its pass began at the first item (`since`), and the
- * job's report until then. `began`: the item after which the job began (absent: the first item); a job that began there goes on
- * from the first item once it passed the last, up to that item. `wrapped`: it did.
+ * Item order as itemsInStates reads the rows (repo, then number). Repos compare by code unit: item_state.repo sorts by code point
+ * on both databases (SQLite's BINARY, Postgres' COLLATE "C"), which is the same order for the ASCII names GitHub allows.
  */
-export type SweepCursor = { after: ItemKey; checked: number; corrected: SweepReport["corrected"]; since?: string; began?: ItemKey | null; wrapped?: boolean };
+function compareItems(a: ItemKey, b: ItemKey): number {
+  if (a.repo !== b.repo) return a.repo < b.repo ? -1 : 1;
+  return a.number - b.number;
+}
+
+/** Whether `item` lies in the part a sweep re-ran: after its `start`, up to and including its `resumeAfter`. */
+export function reRan(item: ItemKey, r: Pick<SweepReport, "start" | "resumeAfter">): boolean {
+  return (r.start === null || compareItems(item, r.start) > 0) && (r.resumeAfter === null || compareItems(item, r.resumeAfter) <= 0);
+}
 /**
- * `from`: where the re-runs go on (src/runner/core-steps.ts sweepStep: an interrupted run of the same job with its counts, or the
- * cursor an earlier job left with none). `save` is called with the cursor after each batch of CURSOR_EVERY re-runs, so a runner
- * restart costs at most that many again, and once at the end with the cursor the next job goes on from (null: the first item).
- * `timeUp`: the job's time slice is used; asked before each batch after the first, so every job re-runs at least one. `earlier`:
- * the violations the last sweep stored; those of swept rows this run did not re-run are kept, since a re-run comes before their
- * check. `log`: one line per batch.
+ * How far a sweep's re-runs got: the last item re-run (in repo, number order) and the report until then. `start` is the item after
+ * which this sweep's re-runs began (null: at the first item).
+ */
+export type SweepCursor = { after: ItemKey; start: ItemKey | null; checked: number; corrected: SweepReport["corrected"] };
+/**
+ * A sweep's slice: `timeUp` is asked before each page of re-runs after the first and before a page's further joint writes
+ * (StepContext.timeUp), so every sweep re-runs at least one item; `after` is the previous sweep's `resumeAfter`, the item after which
+ * the re-runs start.
+ * `from`: the cursor an interrupted run of the same sweep saved; its re-runs go on after it. `save` is called with the cursor after
+ * a page's steps once CURSOR_EVERY re-runs went by since the last save, while pages are left, so a runner restart costs those again.
  */
 export type SweepOptions = {
-  from?: SweepCursor | null; save?: (c: SweepCursor | null) => Promise<void>; timeUp?: () => Promise<boolean>; earlier?: readonly Violation[]; log?: (line: string) => void;
+  timeUp?: () => Promise<boolean>; after?: ItemKey | null;
+  from?: SweepCursor | null; save?: (c: SweepCursor) => Promise<void>;
 };
 
-/** Re-runs per batch: one preload of their facts, one time check and one save of the cursor each; about half a minute of a sweep on a large instance. */
-export const CURSOR_EVERY = 25;
-
-const PAGE = 200;
+/** Re-runs between two saves of the cursor: two pages, a few round trips each. */
+export const CURSOR_EVERY = 2 * FACTS_CHUNK;
 
 /** What the sweep reads and runs; each absent entry is the real one. */
 export type SweepDeps = {
   itemsInStates: typeof itemData.itemsInStates;
-  loadItemRow: typeof itemData.loadItemRow;
   loadItemRows: typeof itemData.loadItemRows;
   ensureItemRows: typeof itemData.ensureItemRows;
   openQuestionsOf: typeof itemData.openQuestionsOf;
   liveTasksMany: typeof taskData.liveTasksMany;
   liveRuns: typeof taskData.liveRuns;
-  /** One item's re-run; `facts`: those its batch preloaded (recheckItem), `deps`: the reducer's seams the sweep times. */
-  recheckItem: (db: Db, item: ItemKey, at: string, o?: { facts?: Facts; deps?: Partial<ReduceDeps> }) => ReturnType<typeof recheckItem>;
-  /** A batch's facts in one wave of reads, outside any transaction, after the sensitive-content reads its steps would prefetch. */
-  preloadFacts: (db: Db, items: ItemKey[], at: string) => Promise<Map<string, Facts>>;
-  mergeCallLive: typeof mergeCallLive;
-  /** Lifts the merge breakers whose causes ended (src/item/merge-breaker.ts): a fix or revert the reducer did not see. */
-  liftMergeBreakers: (db: Db) => Promise<string[]>;
+  /** The facts of a page of items, loaded once for their round (null: no facts statement). */
+  preloadFactsMany: (db: Db, items: ItemKey[], now: string, o: NonNullable<Parameters<typeof preloadFactsMany>[3]>) => ReturnType<typeof preloadFactsMany>;
+  /**
+   * The re-runs of a page's items in rounds (src/item/batch.ts reduceRound), the first on the page's `load`; `late` takes the reads
+   * the steps leave for later, and an item `stop` left has no outcome.
+   */
+  recheckRound: (db: Db, items: readonly ItemKey[], at: string, o: { load?: PageLoad; stop?: () => Promise<boolean>; late: LateReads }) => Promise<Map<string, RoundOutcome>>;
+  mergeCallsLive: typeof mergeCallsLive;
+  /** Lifts the merge breakers left by post-merge reviews, which no longer pause merges (src/item/merge-breaker.ts). */
+  liftPostMergeTrips: (db: Db) => Promise<string[]>;
+  /** Clears the manual breaks whose expiry has passed (src/data/control/trips.ts). */
+  expireTrips: (db: Db) => Promise<{ key: string; reason: string }[]>;
   /** Open mirror items of tracked repos with no row (I1), at most `limit`. */
   openItemsWithoutRow: typeof itemData.openItemsWithoutRow;
   /** Idle and parked rows with a live task or an open question: the only ones of them whose invariants the schema does not hold. */
   restingRowsWithWork: typeof itemData.restingRowsWithWork;
   rowsOffMirror: typeof itemData.rowsOffMirror;
-  reduceItem: (db: Db, event: ItemEvent) => ReturnType<typeof reduceItem>;
+  /**
+   * Running tasks with no open run whose newest run ended before a time, or that have none; and the ids of those whose newest run
+   * ended since that time (`pendingEnd`).
+   */
+  strandedTasks: typeof taskData.strandedTasks;
+  /** Applies events of any kinds together (src/item/batch.ts); `took` gets each step's result with the events it applied. */
+  reduceEvents: (db: Db, events: readonly ItemEvent[], took: (events: readonly ItemEvent[], r: Reduced) => void) => Promise<Map<ItemEvent, unknown>>;
 };
 
 export const SWEEP_DEPS: SweepDeps = {
-  itemsInStates: itemData.itemsInStates, loadItemRow: itemData.loadItemRow, loadItemRows: itemData.loadItemRows,
+  itemsInStates: itemData.itemsInStates, loadItemRows: itemData.loadItemRows,
   ensureItemRows: itemData.ensureItemRows, openQuestionsOf: itemData.openQuestionsOf,
   liveTasksMany: taskData.liveTasksMany, liveRuns: taskData.liveRuns,
-  recheckItem: (db, item, at, o) => recheckItem(db, item, at, "sweep", o),
-  preloadFacts: async (db, items, at) => {
-    await prefetchSensitiveMany(db, items, { now: at });
-    return await loadFactsMany(db, items, at);
-  },
-  mergeCallLive, openItemsWithoutRow: itemData.openItemsWithoutRow, restingRowsWithWork: itemData.restingRowsWithWork, liftMergeBreakers: (db) => liftMergeBreakers(db), rowsOffMirror: itemData.rowsOffMirror,
-  reduceItem: (db, event) => reduceItem(db, event),
+  preloadFactsMany: (db, items, now, o) => preloadFactsMany(db, items, now, { ...o, page: true }),
+  recheckRound: (db, items, at, o) => reduceRound(db, items.map((item) => ({ item, events: [], at, kind: "sweep" })), undefined, { ownIfLoadFails: true, ...o }),
+  mergeCallsLive, openItemsWithoutRow: itemData.openItemsWithoutRow, restingRowsWithWork: itemData.restingRowsWithWork, liftPostMergeTrips: (db) => liftPostMergeTrips(db), expireTrips: (db) => expireTrips(db), rowsOffMirror: itemData.rowsOffMirror,
+  strandedTasks: taskData.strandedTasks,
+  reduceEvents: (db, events, took) => reduceEvents(db, events, undefined, { took }),
 };
 
 /**
- * Applies the end or reopening the mirror shows for a row it contradicts, in any state, then re-runs the working, waiting and
- * asking items from the cursor on, in batches, until the job's time slice is used (a state or wait either changes is a missed
- * event, `corrected`), then checks I1–I5 and I10 on every open row that can break one: the working, waiting and asking rows it
- * re-ran (the others keep the violations `earlier` gave them) and the idle or parked ones with a live task or an open question.
- * An open mirror item with no row gets one (state idle) and is reported under I1.
+ * Applies the end or reopening the mirror shows for a row it contradicts, in any state, and ends the try of every task left
+ * running with no open run for STRANDED_GRACE_MS (`task-stranded`: the retry rule queues its next try or ends the task, a
+ * correction; one whose run ended within that time is left to its own end, and its row is no I2 violation meanwhile), then
+ * re-runs every working, waiting and asking item after `o.after` (a state or wait either changes is a missed event,
+ * `corrected`) until `o.timeUp`, and checks I1–I5 and I10 on every open row that can break one (the working, waiting and
+ * asking rows this sweep re-ran, each page's after its re-runs, since a row it did not reach would show a missed event as a
+ * fault; every idle or parked one with a live task or an open question). If the rows after `o.after` are gone, the re-runs start again at the first item. An open
+ * mirror item with no row gets one (state idle) and is reported under I1.
  */
 export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: SweepOptions = {}): Promise<SweepReport> {
   const d = deps ? { ...SWEEP_DEPS, ...deps } : SWEEP_DEPS;
-  const phases: SweepPhases = { preload: 0, row: 0, facts: 0, plan: 0, lockWait: 0, rest: 0 };
-  const report: SweepReport = { checked: o.from?.checked ?? 0, corrected: [...o.from?.corrected ?? []], violations: [], rerun: 0, phases };
-  // First, so the items a lift resumes are re-run in this pass.
-  await d.liftMergeBreakers(db);
+  const report: SweepReport = { checked: o.from?.checked ?? 0, corrected: [...o.from?.corrected ?? []], violations: [], start: null, resumeAfter: null, asking: [] };
+  // First, so the items a lift resumes are re-run in this pass when they fall inside its slice (after `o.after`, before the time
+  // slice ends); the others are re-run by the sweep that reaches them.
+  await d.liftPostMergeTrips(db);
+  // A manual break whose expiry passed ends here, and the items it paused are re-run by this pass or the sweep that reaches them.
+  await d.expireTrips(db);
+
+  // One item's step that fails is reported and skipped: it must not stop the sweep for every other item. A stopped job's
+  // sweep stops (its cursor resumes it).
+  const failed = (item: ItemKey, what: string, e: unknown): void => {
+    if (e instanceof JobEndedError || currentScope()?.ended) throw e;
+    const why = e instanceof Error ? e.message : String(e);
+    console.error(`sweep: ${what} of ${itemId(item)} failed: ${why}`);
+    report.violations.push({ item, invariant: "reduce", detail: `${what} failed: ${why}` });
+  };
+
+  // What the sweep works on, in one wave: the rows the mirror contradicts, the tasks left running with no run, the items to re-run,
+  // the resting rows to check, the open items with no row (I1) and the asking ones.
+  const swept = (): Promise<ItemKey[]> => d.itemsInStates(db, SWEPT_STATES);
+  const [offMirror, { stranded, pendingEnd }, found, restingFound, missing, asking] = await db.together(() => Promise.all([
+    d.rowsOffMirror(db), d.strandedTasks(db, new Date(Date.parse(now) - STRANDED_GRACE_MS).toISOString()), swept(), d.restingRowsWithWork(db), d.openItemsWithoutRow(db, I1_CHUNK), d.itemsInStates(db, ["asking"]),
+  ]));
+  report.asking = asking;
+
+  // I1: open items of tracked repos with no row, by one anti-join per chunk; each chunk's rows are created before the next read.
+  for (let round = 0, chunk = missing; chunk.length; chunk = await d.openItemsWithoutRow(db, I1_CHUNK)) {
+    await d.ensureItemRows(db, chunk, now);
+    for (const m of chunk) report.violations.push({ item: m.item, invariant: "I1", detail: "an open item of a tracked repo had no row; created idle" });
+    if (chunk.length < I1_CHUNK || ++round >= I1_ROUNDS) break;
+  }
 
   // Rows in any state whose end or reopening on GitHub never reached the core (a lost event, a write that sent none): the
   // event the mirror shows, applied first so the re-runs below see the result.
-  for (const r of await d.rowsOffMirror(db)) {
-    const event: ItemEvent = r.github === "OPEN" ? { item: r.item, at: now, key: `reopened:${r.updatedAt ?? now}`, kind: "reopened" }
-      : r.github === "MERGED" ? { item: r.item, at: now, kind: "merged", by: r.mergedBy, sha: null } : { item: r.item, at: now, kind: "closed", by: null };
-    const done = await d.reduceItem(db, event);
-    if (done.after !== r.state) report.corrected.push({ item: r.item, waitKind: null });
-  }
-
-  const reached = await rerunFromCursor(db, d, now, o, report);
-
-  const runsByTask = new Map<number, number>();
-  for (const run of await d.liveRuns(db)) runsByTask.set(run.taskId, (runsByTask.get(run.taskId) ?? 0) + 1);
-  // A swept row this run did not re-run keeps the violations the last sweep found: checked now, it would show what its re-run
-  // may correct first. I1 is reported once, when its row is created.
-  const earlier = new Map<string, Violation[]>();
-  for (const v of o.earlier ?? []) {
-    if (v.invariant === "I1") continue;
-    const k = itemId(v.item);
-    earlier.set(k, [...earlier.get(k) ?? [], v]);
-  }
-  // The working, waiting and asking rows re-run, in pages; of the idle and parked rows only those with a live task or an open
-  // question: the schema's checks hold every other invariant of a resting row (no wait, no goal when idle, its parked fields),
-  // so the others cannot break one.
-  const checks = async function* (): AsyncGenerator<ItemKey[]> {
-    for await (const page of pages(db, d, SWEPT_STATES)) {
-      for (const k of page) if (!reached.has(itemId(k))) report.violations.push(...earlier.get(itemId(k)) ?? []);
-      const mine = page.filter((k) => reached.has(itemId(k)));
-      if (mine.length) yield mine;
+  // Tasks running with no open run, whose end the reducer never applied: no executor will end them, and their items stay working
+  // with nothing behind them (I2). Each try ends on the runner layer, so the item shows the next try's wait or its run. One that
+  // fails is left to the next sweep, and its row is reported under I2 meanwhile. A task whose run ended within the grace is left
+  // to its own end (`pendingEnd`): a row working only for such tasks is no I2 violation yet.
+  const missed = new Map<ItemEvent, State | null>([
+    ...offMirror.map((r): [ItemEvent, State] => [r.github === "OPEN" ? { item: r.item, at: now, key: `reopened:${r.updatedAt ?? now}`, kind: "reopened" }
+      : r.github === "MERGED" ? { item: r.item, at: now, kind: "merged", by: r.mergedBy, sha: null } : { item: r.item, at: now, kind: "closed", by: null }, r.state]),
+    ...stranded.map((s): [ItemEvent, null] => [{ item: s.item, at: now, kind: "task-stranded", taskId: s.taskId, runId: s.runId }, null]),
+  ]);
+  if (missed.size) {
+    const done = await d.reduceEvents(db, [...missed.keys()], (events, r) => {
+      // The event the mirror shows corrects a row it moves; the end of a stranded task, one it changes.
+      if (events.some((e) => { const state = missed.get(e); return state === null || state === undefined ? r.changed : r.after !== state; })) report.corrected.push({ item: r.item, waitKind: null });
+    });
+    for (const e of missed.keys()) {
+      if (!done.has(e)) { console.error(`sweep: the ${e.kind} event of ${itemId(e.item)} not tried; left to the next sweep`); continue; }
+      const error = done.get(e);
+      if (error === null) continue;
+      if (e.kind !== "task-stranded") failed(e.item, `the ${e.kind} event the mirror shows`, error);
+      else if (error instanceof JobEndedError || currentScope()?.ended) throw error;
+      else console.error(`sweep: task ${e.taskId} on ${itemId(e.item)}, running with no run, not corrected: ${error instanceof Error ? error.message : String(error)}`);
     }
-    const resting = await d.restingRowsWithWork(db);
-    for (let i = 0; i < resting.length; i += PAGE) yield resting.slice(i, i + PAGE);
+  }
+  const items = missed.size ? await swept() : found;
+
+  // The re-runs go page by page, a round's items each (roundSize), on one facts load of the page (preloadFactsMany, which reads GitHub and git
+  // where an item needs it, outside any transaction), with its rows, live tasks, open questions and live runs. The page is a round's
+  // (src/item/batch.ts): each item's step runs in memory on the load, and those that write do so together. The job's time slice ends
+  // the re-runs, and the next sweep starts after the last one re-run here. A runner restart (a deploy) between two saves of the
+  // cursor repeats only the re-runs since the last.
+  // The items after the resume point may have left the swept states since: a pass that finds none starts again at the first item, so
+  // every sweep re-runs at least one. A sweep an interrupted run saved goes on after its cursor, from its start.
+  const after = (k: ItemKey | null): ItemKey[] => (k ? items.filter((x) => compareItems(x, k) > 0) : items);
+  let start: ItemKey | null = o.from ? o.from.start : o.after ?? null;
+  let todo = after(o.from?.after ?? start);
+  if (start && !todo.length && !report.checked) { start = null; todo = items; }
+  report.start = start;
+  let last: ItemKey | null = null;
+  let unsaved = 0;
+  // The rows whose invariants this sweep checked, each once; and those it checks at its end, on what is read then.
+  const checked = new Set<string>();
+  const recheck = new Map<string, ItemKey>();
+  const check = (rows: readonly Checked[], live: ReadonlyMap<string, boolean>): void => {
+    for (const c of rows) {
+      const id = itemId(c.row.item);
+      if (checked.has(id)) continue;
+      checked.add(id);
+      const claimedRuns = c.tasks.reduce((n, t) => n + (c.runs.get(t.id) ?? 0), 0);
+      report.violations.push(...invariants(c.row, { tasks: c.tasks, claimedRuns, pendingEnd, mergeInFlight: live.get(id) === true, questions: c.question ? [c.question] : [] }));
+    }
   };
-  for await (const page of checks()) {
-    const [rows, tasks, questions] = await db.together(() => Promise.all([
-      d.loadItemRows(db, page),
-      d.liveTasksMany(db, page),
-      d.openQuestionsOf(db, page),
-    ]));
-    for (const item of page) {
-      const row = rows.get(itemId(item));
-      if (!row) continue;
-      const live = tasks.get(itemId(item)) ?? [];
-      const q = questions.get(itemId(item));
-      const mergeInFlight = row.mergeStarted ? await d.mergeCallLive(db, row.mergeStarted) : false;
-      const claimedRuns = live.reduce((n, t) => n + (runsByTask.get(t.id) ?? 0), 0);
-      report.violations.push(...invariants(row, { tasks: live, claimedRuns, mergeInFlight, questions: q ? [q] : [] }));
+  // The state or wait a step changed: a missed event. `before`, the row the page read; a row that moved between that read and the
+  // step (`r.before`, the state the step started from) counts by its state alone.
+  const correct = (item: ItemKey, before: ItemRow, r: Reduced): void => {
+    if (r.before !== null && r.before !== before.state) {
+      if (r.after !== r.before) report.corrected.push({ item, waitKind: null });
+      return;
     }
-  }
-
-  // I1: open items of tracked repos with no row, by one anti-join per chunk; each chunk's rows are created before the next read.
-  for (let round = 0; round < I1_ROUNDS; round++) {
-    const missing = await d.openItemsWithoutRow(db, I1_CHUNK);
-    if (!missing.length) break;
-    await d.ensureItemRows(db, missing, now);
-    for (const m of missing) report.violations.push({ item: m.item, invariant: "I1", detail: "an open item of a tracked repo had no row; created idle" });
-    if (missing.length < I1_CHUNK) break;
-  }
-  return report;
-}
-
-/**
- * The re-runs, from `o.from` on in batches of CURSOR_EVERY: each batch's facts in one preload (rerunBatch), then each item's step. Past the
- * last item the pass is whole (`report.full`); a job that began after the first item then goes on from the first, up to where
- * it began. The time check comes before each batch after the first. Returns the items re-run, by itemId.
- */
-async function rerunFromCursor(db: Db, d: SweepDeps, now: string, o: SweepOptions, report: SweepReport): Promise<Set<string>> {
-  const phases = report.phases!;
-  const reached = new Set<string>();
-  // The reducer's seams the phases time; the step's other seams are the real ones.
-  const timing: Partial<ReduceDeps> = {
-    loadFacts: async (...a) => { const s = performance.now(); try { return await REDUCE_DEPS.loadFacts(...a); } finally { phases.facts += performance.now() - s; } },
-    next: (f) => { const s = performance.now(); try { return REDUCE_DEPS.next(f); } finally { phases.plan += performance.now() - s; } },
-  };
-  const began = o.from?.began ?? null;
-  let wrapped = o.from?.wrapped ?? false;
-  let after: ItemKey | undefined = o.from?.after;
-  let since = o.from?.since ?? now;
-  // The first item after where the job began: its run from the first item ends before it (null: at the last item).
-  let home: string | null | undefined;
-  const cursor = (last: ItemKey): SweepCursor => ({ after: last, checked: report.checked, corrected: report.corrected, since, began, wrapped });
-  let batches = 0;
-  // The re-runs take most of a sweep's time: a runner restart (a deploy) between two saves repeats only the re-runs since the last.
-  for (;;) {
-    if (batches > 0 && o.timeUp && (await o.timeUp())) break;
-    if (wrapped && home === undefined) home = began ? (await d.itemsInStates(db, SWEPT_STATES, { after: began, limit: 1 })).map(itemId)[0] ?? null : null;
-    const fetched = await d.itemsInStates(db, SWEPT_STATES, { after, limit: CURSOR_EVERY });
-    const end = wrapped && home ? fetched.findIndex((k) => itemId(k) === home) : -1;
-    const batch = end >= 0 ? fetched.slice(0, end) : fetched;
-    if (batch.length) {
-      await rerunBatch(db, d, now, batch, { timing, report, reached, log: o.log });
-      batches++;
-      after = batch[batch.length - 1]!;
-      await o.save?.(cursor(after));
-    }
-    if (end >= 0) break;
-    if (fetched.length < CURSOR_EVERY) {
-      // Past the last item: the pass is whole. A job that began after the first item goes on from the first, once.
-      report.full = { since, at: now };
-      after = undefined;
-      if (began === null || wrapped) break;
-      wrapped = true;
-      since = now;
-    }
-  }
-  report.resumeAfter = after ?? null;
-  await o.save?.(after ? cursor(after) : null);
-  return reached;
-}
-
-/**
- * One batch's re-runs on its preloaded facts. Those also hold other rows (linked items, tasks, CI), which the item's own row
- * version does not cover: once a re-run changes something, or a row is no longer the one preloaded, the rest of the batch
- * loads its own facts.
- */
-async function rerunBatch(db: Db, d: SweepDeps, now: string, batch: ItemKey[], c: { timing: Partial<ReduceDeps>; report: SweepReport; reached: Set<string>; log?: (line: string) => void }): Promise<void> {
-  const { report } = c;
-  const phases = report.phases!;
-  const s = performance.now();
-  // A failed preload costs only time: each step then loads its own facts.
-  const pre = await d.preloadFacts(db, batch, now).catch((e: unknown) => {
-    c.log?.(`sweep: facts not preloaded for ${batch.length} items: ${e instanceof Error ? e.message : String(e)}`);
-    return new Map<string, Facts>();
-  });
-  phases.preload += performance.now() - s;
-  for (const item of batch) {
-    const t0 = performance.now();
-    const before = await d.loadItemRow(db, item);
-    const t1 = performance.now();
-    phases.row += t1 - t0;
-    if (!before) continue;
-    const loaded = pre.get(itemId(item));
-    // Written since the preload. Its step may then change the item in a follow-up run its result does not report.
-    if (loaded && loaded.row.version !== before.version) pre.clear();
-    const facts0 = phases.facts, plan0 = phases.plan;
-    const { value: r, locks } = await watchWriteLocks(() => d.recheckItem(db, item, now, { facts: pre.get(itemId(item)), deps: c.timing }));
-    if (r.changed) pre.clear();
-    phases.lockWait += locks.waitMs;
-    phases.rest += Math.max(0, performance.now() - t1 - (phases.facts - facts0) - (phases.plan - plan0) - locks.waitMs);
-    c.reached.add(itemId(item));
-    report.checked++;
-    report.rerun = (report.rerun ?? 0) + 1;
     const wait = stateOf(r.next, before).wait;
     if (r.after !== before.state || (before.state === "waiting" && (wait?.kind !== before.wait?.kind || wait?.ref !== before.wait?.ref))) {
       report.corrected.push({ item, waitKind: before.wait?.kind ?? null });
     }
+  };
+  const late = lateReads();
+  const size = roundSize();
+  for (let i = 0; i < todo.length; i += size) {
+    if (last && o.timeUp && (await o.timeUp())) { report.resumeAfter = last; break; }
+    const read = await readPage(db, d, todo.slice(i, i + size), now, failed);
+    const page = todo.slice(i, i + size).filter((k) => read.rows.has(itemId(k)));
+    if (!page.length) continue;
+    const run = async (some: readonly ItemKey[], stop?: () => Promise<boolean>): Promise<Map<string, RoundOutcome>> => {
+      try {
+        return await d.recheckRound(db, some, now, { late: late.add, ...(stop ? { stop } : {}), ...(read.load ? { load: read.load } : {}) });
+      } catch (e) {
+        if (e instanceof JobEndedError || currentScope()?.ended) throw e;
+        return new Map(some.map((k) => [itemId(k), { ok: false, error: e }]));
+      }
+    };
+    // The time slice also ends the round: the items it reaches no step for are left to the next sweep. A sweep that re-ran no item
+    // before goes on without the slice, so every sweep re-runs at least one.
+    const done = await run(page, o.timeUp);
+    if (!last && !done.has(itemId(page[0]!))) for (const [id, r] of await run(page.filter((k) => !done.has(itemId(k))))) done.set(id, r);
+    // One that no run tried behind others whose writes fail counts as failed, so the sweep's part ends after it and not before its start.
+    if (!last && !done.has(itemId(page[0]!))) done.set(itemId(page[0]!), { ok: false, error: new Error("not tried: too many writes failed before it") });
+    // The re-runs of this sweep end before the first item the round left: the items after it are re-run by the next sweep.
+    const cut = page.findIndex((k) => !done.has(itemId(k)));
+    const reran = cut < 0 ? page : page.slice(0, cut);
+    const kept: ItemKey[] = [];
+    for (const item of reran) {
+      const id = itemId(item), before = read.rows.get(id)!, r = done.get(id)!;
+      report.checked++;
+      last = item;
+      // A row whose step changed it or failed, and one whose merge call decides its state, are checked on what is read again; the
+      // others on what the page read, which their steps left as it was.
+      if (r.ok && !r.reduced.changed && !before.mergeStarted) kept.push(item);
+      else recheck.set(id, item);
+      if (!r.ok) failed(item, "the re-run", r.error);
+      else if (r.reduced.changed) correct(item, before, r.reduced);
+    }
+    check(checkedOf(kept, read), new Map());
+    if (cut >= 0) { report.resumeAfter = last; break; }
+    // The cursor is saved after the page's steps, while pages are left: a restart repeats at most the page's.
+    if (o.save && last && i + size < todo.length && (unsaved += reran.length) >= CURSOR_EVERY) {
+      unsaved = 0;
+      await o.save({ after: last, start, checked: report.checked, corrected: report.corrected });
+    }
   }
-  c.log?.(`sweep: re-ran ${batch.length} items to ${itemId(batch[batch.length - 1]!)} in ${Math.round(performance.now() - s)} ms (${report.rerun} in this job, ${report.corrected.length} corrected)`);
-}
+  // What the loads left to read after the steps (a stored review without its id, which nothing else reads for a PR nobody
+  // touches), and then a step on what was stored.
+  for (const [id, r] of await late.run(db)) if (r.ok) recheck.set(id, r.reduced.item);
 
-/** The phases' average per item re-run, in ms, for the job's note ("preload 40, row 1, …"); empty when none was re-run. */
-export function phasesText(r: SweepReport): string {
-  const n = r.rerun ?? 0;
-  if (!n || !r.phases) return "";
-  return Object.entries(r.phases).map(([k, ms]) => `${k} ${Math.round(ms / n)}`).join(", ");
+  // The rows checked at the end, on one read: those of the pages above; up to the cursor an interrupted run of this sweep saved, the
+  // rows that run re-ran; and of the idle and parked rows those with a live task or an open question: the schema's checks hold every
+  // other invariant of a resting row (no wait, no goal when idle, its parked fields), so the others cannot break one. The rows after
+  // this sweep's part wait for the sweep that reaches them, which re-runs them first, so a missed event on one is corrected there,
+  // not reported as a fault.
+  if (o.from) for (const k of items) if ((!start || compareItems(k, start) > 0) && compareItems(k, o.from.after) <= 0) recheck.set(itemId(k), k);
+  for (const k of restingFound) recheck.set(itemId(k), k);
+  for (const id of checked) recheck.delete(id);
+  if (recheck.size) {
+    try {
+      const keys = [...recheck.values()];
+      const [rows, tasks, questions, runs] = await db.together(() => Promise.all([d.loadItemRows(db, keys), d.liveTasksMany(db, keys), d.openQuestionsOf(db, keys), d.liveRuns(db)]));
+      const started = [...rows.values()].filter((r) => r.mergeStarted);
+      const live = started.length ? await d.mergeCallsLive(db, started.map((r) => r.mergeStarted!)) : [];
+      check(checkedOf(keys, { rows, tasks, questions, runs: runsOf(runs) }), new Map(started.map((r, i) => [itemId(r.item), live[i] === true])));
+    } catch (e) {
+      failed([...recheck.values()][0]!, `the check of ${recheck.size} items`, e);
+    }
+  }
+  return report;
 }
 
 /** Rows the I1 check creates per read, and reads per sweep: the rest are created by the next sweep. */
 const I1_CHUNK = 500;
 const I1_ROUNDS = 20;
 
-async function* pages(db: Db, d: SweepDeps, states: readonly State[]): AsyncGenerator<ItemKey[]> {
-  let after: ItemKey | undefined;
-  for (;;) {
-    const page = await d.itemsInStates(db, states, { after, limit: PAGE });
-    if (!page.length) return;
-    yield page;
-    if (page.length < PAGE) return;
-    after = page[page.length - 1];
+/** A row to check with what is live on it: its live tasks, open question and the live runs of each task. */
+type Checked = { row: ItemRow; tasks: Task[]; question: Question | undefined; runs: ReadonlyMap<number, number> };
+/** What a page of re-runs read before them: its rows with what is live on them, and its facts load (none when it failed or gave no rows). */
+type PageRead = {
+  load?: PageLoad; rows: ReadonlyMap<string, ItemRow>; tasks: ReadonlyMap<string, Task[]>; questions: ReadonlyMap<string, Question>; runs: ReadonlyMap<number, number>;
+};
+
+/** How many live runs each task has. */
+const runsOf = (runs: readonly TaskRun[]): Map<number, number> => {
+  const byTask = new Map<number, number>();
+  for (const run of runs) byTask.set(run.taskId, (byTask.get(run.taskId) ?? 0) + 1);
+  return byTask;
+};
+
+/**
+ * Reads a page: its facts load, with the live runs beside it. Without a load that holds the rows, they are read by themselves, and
+ * the page's round loads its own facts; a page whose rows do not read either is reported once, for its first item.
+ */
+async function readPage(db: Db, d: SweepDeps, page: ItemKey[], now: string, failed: (item: ItemKey, what: string, e: unknown) => void): Promise<PageRead> {
+  const later = new Map<string, LateRead>();
+  try {
+    const at = Date.now();
+    const load = await d.preloadFactsMany(db, page, now, {
+      readLater: (k, read) => { if (!later.has(k)) later.set(k, read); },
+      deps: { with: { carry: { runs: taskData.liveRunsQuery(db) }, fresh: [] } },
+    });
+    const g = load?.pre.g;
+    if (g) {
+      // Read in the facts statement, where there is one.
+      const carried = g.withRead?.rows.runs;
+      const runs = runsOf(carried != null ? taskData.liveRunsOf(carried) : await d.liveRuns(db));
+      return { load: { ...load, at, later }, rows: g.rows, tasks: g.live, questions: g.openQuestions, runs };
+    }
+  } catch (e) {
+    if (e instanceof JobEndedError || currentScope()?.ended) throw e;
+    console.error(`sweep: the facts of ${page.length} items from ${itemId(page[0]!)} not loaded; their round loads them: ${e instanceof Error ? e.message : String(e)}`);
   }
+  try {
+    const [rows, tasks, questions, live] = await db.together(() => Promise.all([d.loadItemRows(db, page), d.liveTasksMany(db, page), d.openQuestionsOf(db, page), d.liveRuns(db)]));
+    return { rows, tasks, questions, runs: runsOf(live) };
+  } catch (e) {
+    failed(page[0]!, `the read of ${page.length} items`, e);
+    return { rows: new Map(), tasks: new Map(), questions: new Map(), runs: new Map() };
+  }
+}
+
+/** The rows of `items` in `read`, with what is live on them; those without a row are left out. */
+function checkedOf(items: readonly ItemKey[], read: Pick<PageRead, "rows" | "tasks" | "questions" | "runs">): Checked[] {
+  return items.flatMap((item) => {
+    const id = itemId(item);
+    const row = read.rows.get(id);
+    return row ? [{ row, tasks: read.tasks.get(id) ?? [], question: read.questions.get(id), runs: read.runs }] : [];
+  });
 }
 
 const isLive = (t: Task) => t.state === "queued" || t.state === "running";
@@ -294,9 +380,12 @@ export function mainWaitViolation(wait: Wait | null, redMainPr: boolean): string
 /**
  * I1–I5 and I10 for one row and what is live on it. Pure. I2–I5 are checked on open rows only: a post-merge review's claimed
  * run on a `merged` row is no violation (SWEPT_STATES). `mergeInFlight` is `mergeCallLive` (src/merge/adapter.ts) of the
- * row's `mergeStarted`, never the column alone: a row left working by a lost merge call is an I2 violation.
+ * row's `mergeStarted`, never the column alone: a row left working by a lost merge call is an I2 violation. `pendingEnd` holds
+ * the running tasks whose newest run ended within STRANDED_GRACE_MS: a row working only for such tasks is no violation (their
+ * own end may still apply, or a later sweep corrects them with `task-stranded`). A row working for a task left running past the
+ * grace, which the sweep tried and failed to correct, or for no running task at all, is one.
  */
-export function invariants(row: ItemRow, live: { tasks: Task[]; claimedRuns: number; mergeInFlight: boolean; questions: Question[] }): Violation[] {
+export function invariants(row: ItemRow, live: { tasks: Task[]; claimedRuns: number; pendingEnd: ReadonlySet<number>; mergeInFlight: boolean; questions: Question[] }): Violation[] {
   const out: Violation[] = [];
   const add = (invariant: Violation["invariant"], detail: string) => out.push({ item: row.item, invariant, detail });
   const tasks = live.tasks.filter(isLive);
@@ -307,9 +396,13 @@ export function invariants(row: ItemRow, live: { tasks: Task[]; claimedRuns: num
 
   // I2: working exactly while a claimed run or a merge call in flight decides it (next() check 4).
   const p = pushing[0];
-  const runningReadOnly = tasks.some((t) => !t.pushes && t.state === "running");
+  // A chat runs beside the merge of a PR in the merge queue, which waits on (next.ts mergeBesideChat).
+  const queued = queuedHead(row) !== null;
+  const runningReadOnly = tasks.some((t) => !t.pushes && t.state === "running" && !(queued && isChat(t)));
   const runs = p ? p.state === "running" : runningReadOnly;
-  if (row.state === "working" && !(live.claimedRuns > 0 || live.mergeInFlight)) add("I2", "working with no claimed run and no merge call in flight");
+  const running = tasks.filter((t) => t.state === "running");
+  const endPending = running.length > 0 && running.every((t) => live.pendingEnd.has(t.id));
+  if (row.state === "working" && !(live.claimedRuns > 0 || live.mergeInFlight || endPending)) add("I2", "working with no claimed run and no merge call in flight");
   if (row.state === "waiting" && live.mergeInFlight) add("I2", "waiting while a merge call is in flight");
   if (row.state === "waiting" && runs && live.claimedRuns > 0) add("I2", `waiting while task ${p?.id ?? tasks.find((t) => t.state === "running")?.id} runs`);
 
@@ -328,10 +421,12 @@ export function invariants(row: ItemRow, live: { tasks: Task[]; claimedRuns: num
   }
 
   // I4: asking exactly with one open question. A proposal (the router's reading of an unclear message) is an offer beside the
-  // workflow, open in any state but parked, merged or closed, so it counts for neither.
+  // workflow, open in any state but parked, merged or closed, so it counts for neither. While a pushing task a person asked for
+  // is live, the item works or waits beside its one open question (src/item/next.ts besideQuestion).
   const open = live.questions.filter((q) => q.state === "open" && !proposalOf(q));
+  const beside = (row.state === "working" || row.state === "waiting") && open.length === 1 && pushing.some(askedByPerson);
   if (row.state === "asking" && open.length !== 1) add("I4", `asking with ${open.length} open questions`);
-  if (row.state !== "asking" && open.length) add("I4", `question ${open.map((q) => q.id).join(", ")} open in state ${row.state}`);
+  if (row.state !== "asking" && open.length && !beside) add("I4", `question ${open.map((q) => q.id).join(", ")} open in state ${row.state}`);
 
   // I5: parked exactly with its kind, by whom and when; idle with no goal, no task and no question.
   if ((row.state === "parked") !== (row.parked !== null)) add("I5", row.state === "parked" ? "parked with no kind" : `parked data in state ${row.state}`);

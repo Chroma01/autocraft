@@ -6,6 +6,7 @@ import type { Facts } from "../item/contract.ts";
 import { availableEntries, entryNamed, type RegistryEntry, type Take } from "../skills/registry.ts";
 import { applicable } from "./apply.ts";
 import type { Command } from "./contract.ts";
+import { keyOfWritten } from "../owners.ts";
 import { COMMAND_TEXT_MAX, WEIGHT_MAX, WEIGHT_MIN, WEIGHT_WORDS, type WeightWord } from "./parsed.ts";
 import { readClose } from "./parse.ts";
 
@@ -14,10 +15,10 @@ export type SkillArgs = { instructions?: string; parts?: readonly number[]; appr
 export type SkillCommands = { ok: true; entry: RegistryEntry; commands: Command[]; text: string } | { ok: false; line: string };
 
 /** The entries that take a merge approval on top of what they do: the approval turns them into their `and merge` sequence. */
-const MERGEABLE = new Set(["review", "fix-up", "fix", "implement", "review and implement", "plan", "review and plan"]);
+const MERGEABLE = new Set(["review", "fix-up", "fix", "implement", "review and implement", "investigate and implement", "plan", "review and plan"]);
 
-/** The names run_skill accepts: the runnable entries, in registry order. */
-export const runnableSkillNames = (): string[] => availableEntries().map((e) => e.name);
+/** The names run_skill accepts: the runnable entries, in registry order, without `after`, which never runs alone. */
+export const runnableSkillNames = (): string[] => availableEntries().filter((e) => e.id !== "after").map((e) => e.name);
 
 /** The commands `name` runs with `a` on an item of `repo`, or why it cannot run. */
 export function skillCommands(name: string, a: SkillArgs, repo: string): SkillCommands {
@@ -55,6 +56,12 @@ export function skillCommands(name: string, a: SkillArgs, repo: string): SkillCo
     case "implement": case "implement and merge": case "review and implement":
       out.push({ word: "implement", thenMerge: approved, ...(e.id === "review and implement" ? { reviewFirst: true as const } : {}), ...(words ? { instructions: words } : {}) });
       break;
+    case "investigate":
+      out.push({ word: "review", investigate: true });
+      break;
+    case "investigate and implement": case "investigate and implement and merge":
+      out.push({ word: "implement", thenMerge: approved, reviewFirst: true, investigate: true, ...(words ? { instructions: words } : {}) });
+      break;
     case "drop":
       if (!parts) return no(t("drop needs the numbers of the parts to leave out."));
       for (const n of parts) out.push({ word: "drop", part: n });
@@ -66,7 +73,7 @@ export function skillCommands(name: string, a: SkillArgs, repo: string): SkillCo
       if (!words) { out.push({ word: "close" }); break; }
       const reason = readClose(`close ${words}`);
       if (!reason) return no(t("A close reason is completed, not planned, or duplicate of <item>."));
-      out.push({ word: "close", reason: reason.as === "duplicate" ? { as: "duplicate", of: { repo: reason.of.repo?.split("/").pop() ?? repo, number: reason.of.number } } : { as: reason.as } });
+      out.push({ word: "close", reason: reason.as === "duplicate" ? { as: "duplicate", of: { repo: reason.of.repo ? keyOfWritten(reason.of.repo) : repo, number: reason.of.number } } : { as: reason.as } });
       break;
     }
     case "weight": {
@@ -84,9 +91,12 @@ export function skillCommands(name: string, a: SkillArgs, repo: string): SkillCo
       doWords();
       break;
     case "ignore":
-      if (!words) return no(t("ignore needs the pull request to stop waiting for."));
+      if (!words) return no(t("ignore needs the item to stop waiting for."));
       out.push({ word: "ignore", target: words });
       break;
+    // `after` only holds the goal work of the same command, so it is never a skill run alone.
+    case "after":
+      return no(t("after holds the goal work of a command until the items it names have landed: send it at the end of that command, as in implement and merge after #443."));
     case "backlog": case "hold": case "resume": case "take": case "release":
       out.push({ word: e.id });
       break;
@@ -114,7 +124,8 @@ export type SkillFit = { entry: RegistryEntry; args: string[]; example: SkillArg
 const TAKE_ARG: Record<Take, () => string> = {
   instructions: () => "instructions",
   parts: () => "parts",
-  item: () => t("instructions (the pull request)"),
+  item: () => t("instructions (the item)"),
+  items: () => t("instructions (the items to wait for)"),
   reason: () => t("instructions (the close reason)"),
   words: () => t("instructions (words for the author)"),
   weight: () => t("instructions (the weight)"),
@@ -172,7 +183,10 @@ export function entryOfCommand(c: Command): RegistryEntry | null {
   switch (c.word) {
     case "yes": case "answer": return null;
     case "merge": return entryNamed(c.fullReview ? "review and merge" : "merge");
-    case "implement": return entryNamed(c.reviewFirst ? "review and implement" : c.thenMerge ? "implement and merge" : "implement");
+    case "review": return entryNamed(c.investigate ? "investigate" : "review");
+    case "implement":
+      if (c.investigate) return entryNamed(c.thenMerge ? "investigate and implement and merge" : "investigate and implement");
+      return entryNamed(c.reviewFirst ? "review and implement" : c.thenMerge ? "implement and merge" : "implement");
     case "plan": return entryNamed(c.thenMerge ? "review and plan and merge" : c.reviewFirst ? "review and plan" : "plan");
     case "fix": return entryNamed(c.parts ? "fix" : "fix-up");
     case "do": return entryNamed(c.form === "push" ? "do" : "ask");

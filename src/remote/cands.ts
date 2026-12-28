@@ -1,5 +1,5 @@
 // The queued calls in claim order, from the runners module's queue reading: follow-ups by age, then the rest in the model
-// queue's order (sortQueue: class with gating and long-waiting small calls raised, running calls of the repo, aged level,
+// queue's order (sortQueue: class with gating and long-waiting small calls raised, weight tier, running calls of the repo, aged level,
 // running calls of the step, age). Pure; computed once per queue reading.
 import type { QueuedCall, QueueSnapshot } from "../data/runners/index.ts";
 import { sortQueue } from "../agents/call.ts";

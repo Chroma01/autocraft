@@ -13,7 +13,7 @@ import type { RefKey } from "../mirror/types.ts";
 export type Ref = RefKey;
 export type HiddenRepos = string[] & { visible?: string[] };
 /** Which rows a viewer may see: hidden repos are filtered out, and only staff read logs and patches. */
-export type ViewScope = { hiddenRepos: HiddenRepos; staff: boolean };
+export type ViewScope = { hiddenRepos: HiddenRepos; /** Repos whose private steps a reader without `staff` sees too. */ privateIn?: string[]; staff: boolean };
 /** A list of ids, or an id subquery from a module's `fragments.ts`. */
 export type IdSource = number[] | SelectQueryBuilder<any, any, { id: number }>;
 export type RefSource = KeySource;
@@ -33,6 +33,15 @@ export const WARM_STEP = "warm";
 export const BUILD_CHECK_STEP = "ci-build-test";
 /** The step of AutoCraft CI's build tasks (src/autoci): a repo's CI on a PR or default-branch head. */
 export const AUTOCRAFT_CI_STEP = "autocraft-ci";
+/** The merge train's check of a car's tip (src/train/car-check.ts). */
+export const CAR_CHECK_STEP = "car-check";
+/** The same check's look at the commit that the car stands on: what was wrong there already is not the car's. */
+export const CAR_BASE_STEP = "car-check-base";
+/** Behind all work that a person waits for, as the builds of pull requests are: the train goes on without the check. */
+export const CAR_PRIORITY = -5;
+/** The gate's lint of a commit that conflict resolutions are made onto, without any of them (src/task/build-check.ts baseLint). It belongs to no item. */
+export const LINT_BASE_STEP = "gate-lint-base";
+export const CAR_STEPS: readonly string[] = [CAR_CHECK_STEP, CAR_BASE_STEP, LINT_BASE_STEP];
 /** An environment is online when it called within this long. */
 export const ONLINE_MS = 60_000;
 /** A private task's wait while no confidential environment can take it. */
@@ -132,9 +141,14 @@ export class TaskAccessError extends Error {
 /** `settings` is the stored JSON, parsed, for the caller's `settingsOf`; `slots` is the smaller of the operator's and the reported count. */
 export type EnvRecord = Omit<BuildEnv, "settings"> & {
   keyHash: string; settings: unknown; health: EnvHealth | null; confidentialOnlineAt: string | null; operatorSlots: number; reportedSlots: number | null;
+  /** The workspace pool size the launcher last derived from cluster capacity; null: the `workspaceSlots` setting (src/build/envs.ts workspaceSlotsOf). */
+  reportedWorkspaceSlots: number | null;
   confidentialSince: string | null; updatedBy: string | null; updatedAt: string | null; createdAt: string;
 };
-export type EnvHealth = { state: string; text: string; since: string; /** src/build/envs.ts EnvHeadWait. */ headWait?: { cpuM: number; memBytes: number; fits: number } };
+export type EnvHealth = {
+  state: string; text: string; since: string; /** src/build/envs.ts EnvHeadWait. */ headWait?: { cpuM: number; memBytes: number; fits: number };
+  /** src/build/volumes.ts VolumeStall. */ volumes?: { provisioner: string; claims: number; since: string; namespace: string };
+};
 export type HealthPatch = { state: string; text: string };
 export type EnvPatch = { id: string; label?: string; kind?: string; enabled?: boolean; confidential?: boolean; settings?: unknown; keyHash?: string; slots?: number };
 export type ClaimPick = { id: number; head?: string; base?: string; plan?: TaskStep[] };
@@ -143,9 +157,21 @@ export type ClaimInputs = {
   env: EnvRecord | null; running: number; candidates: TaskRecord[]; otherEnvs: EnvRecord[]; sizings: Map<string, RepoSizing>; warm: Map<string, WarmFacts>;
   startedRefs: Set<Ref>; batches: Map<number, BatchByTask>; repinMovers: Map<number, number[]>; tracked: Map<string, TrackedRepo>;
   pendingUpdate: UpdateSpec | null;
+  /** With the claim's look for them: the open tasks whose worker stopped answering (loadStaleTasks), to lose before a pick. */
+  stale?: number[];
 };
-export type EnvPassState = { envs: EnvRecord[]; tasks: Map<string, EnvTasks>; reservations: { node: string; cpuM: number; memBytes: number }[] };
-export type LogTail = { text: string; bytes: number; truncated: boolean };
+/** The toolchain image whose warm facts a warm writer's claim reads (loadClaimInputs). */
+export type WarmImage = { version: string; rev: number; image: string | null };
+/**
+ * `runs`: every pod run, placed on a node or not, with its current pod and what it reserved (limits null on runs of before
+ * they were stored), so the quota can count the share a run holds beyond its current pod (src/build/launcher.ts readView).
+ */
+export type EnvPassState = {
+  envs: EnvRecord[]; tasks: Map<string, EnvTasks>; reservations: { node: string; cpuM: number; memBytes: number }[];
+  runs: { envId: string; pod: string | null; cpuM: number; memBytes: number; limCpuM: number | null; limMemBytes: number | null }[];
+};
+/** `step`: the step of the newest chunk read (null without one). */
+export type LogTail = { text: string; bytes: number; truncated: boolean; step: string | null };
 
 export type StepMemory = { requestBytes: number; limitBytes: number };
 export type WarmTarget = "none" | "tmpfs" | "pvc";
@@ -157,6 +183,8 @@ export type RepoSizing = {
   history: (StepMemory & { builds: number }) | null;
   /** Per plan step name, the millicores its measured runs typically used (sizes.ts cpuHistory); a step without enough runs is absent. */
   cpu: Record<string, number>;
+  /** Per plan step name, the CPU-seconds its measured passing runs typically took (sizes.ts cpuHistory). */
+  cpuSeconds: Record<string, number>;
   warmTarget: WarmTarget; warmSource: WarmSource; autoWarmTarget: WarmTarget; warmBytes: number | null; updatedAt: string | null; reason: string | null;
   /** Whether the build nodes reflink a warm copy into a pod's volume (loadWarmReflink). */
   reflink: boolean;
@@ -164,7 +192,10 @@ export type RepoSizing = {
 /** One kind of change per row: `memory` (`memorySource` "oom" is a floor and is not audited), `warmTarget` (null: automatic), `reset` (memory back to automatic) or `clear` (the row removed). */
 export type SizePatch = { repo: string; memory?: StepMemory; memorySource?: "operator" | "oom"; warmTarget?: WarmTarget | null; reset?: boolean; clear?: boolean; reason?: string };
 /** What the warm gates read per repo: the default-branch head, whether a finished warm build at it counts, open warm tasks (queued, claimed or running), those claimed or running, the newest warm claim, and the task a forced rebuild queued. */
-export type WarmFacts = { head: string | null; attempted: boolean; open: number; active: number; newestClaimedAt: string | null; forcedTask: number | null };
+/** `lockChanged`: the head's Cargo.lock differs from the one of the repo's newest warm build, done or in flight (a WarmLockMark of this head). */
+export type WarmFacts = { head: string | null; attempted: boolean; open: number; active: number; newestClaimedAt: string | null; forcedTask: number | null; lockChanged: boolean };
+/** Whether `head`'s Cargo.lock files differ from those of the repo's newest warm build that is done, claimed or running. */
+export type WarmLockMark = { head: string; changed: boolean };
 /** A warm build to queue: the plan is the producer's (it depends on the writer environment), `version` and `rev` are the AutoCraft version and producer revision it is queued under. */
 export type WarmQueueRow = { repo: string; head: string; image: string; plan: TaskStep[]; version: string; rev: number; force: boolean; jobId: number | null };
 export type StoredCaches = { version: 1; readAt: number | null; nodes: unknown[]; placement: unknown; placementNote: string | null; mirror: { allowlist: string[] | null; error: string | null; readAt: number } | null };
@@ -180,22 +211,27 @@ export type WarmNote = { warm: string | null; warmCommit: string | null };
 export type WorkspaceRequest = { repo: string; baseSha: string; envId: string; app?: string | null; limits?: { deadlineSec?: number }; owner: string | null; ciCheckout: boolean; toolchain: string };
 export type WorkspaceMove = { id: number; from: WorkspaceStateName[]; to: WorkspaceStateName; set?: Partial<Omit<WorkspaceRow, "id">> };
 export type WorkspaceSource = { ids: number[] } | { env: string; states: WorkspaceStateName[] } | { remoteCallIds: number[] } | { idsFrom: SelectQueryBuilder<any, any, { id: number }> };
-/** `running`: calls in `running` state within their deadline. `background`: the done shell, shell_status and shell_kill calls since the pod was created, with the bookkeeping of `result.acct`. */
+/**
+ * `running`: calls in `running` state within their deadline. `background`: the done shell, shell_status and shell_kill calls since the pod
+ * was created, with the bookkeeping of `result.acct` (`later` 1: the command's build pod is made later, while it waits in line).
+ */
 export type CallActivity = {
   running: { id: number; tool: string; deadlineAt: string }[];
-  background: { id: number; tool: string; startedAt: string | null; finishedAt: string | null; bg: number | null; limit: number | null; ref: number | null; ended: number | null }[];
+  background: { id: number; tool: string; startedAt: string | null; finishedAt: string | null; bg: number | null; limit: number | null; ref: number | null; ended: number | null; later: number | null }[];
 };
 /** `queuedSince`: per workspace whose bound calls are all queued, when the latest of them went into the queue (ms). */
 export type WorkspacePass = { rows: WorkspaceRow[]; calls: Map<number, CallActivity>; bound: Map<number, "queued" | "leased">; queuedSince: Map<number, number> };
 /** A call bound to a workspace while it is queued or leased; `queuedSince` (ms) while it is queued. */
-export type BoundCall = { id: number; state: "queued" | "leased"; alone: boolean; queuedSince: number | null };
+/** A live call bound to a workspace; `leasedSince` (ms): when a Task Runner leased it, for a leased one. */
+export type BoundCall = { id: number; state: "queued" | "leased"; alone: boolean; queuedSince: number | null; leasedSince?: number | null };
 /** `agent_login`, `progress` and `parent_id` are set only by the MCP Connector's workspace tools. */
 export type NewWorkspaceCall = Omit<WorkspaceCallRow, "id" | "agent_login" | "progress" | "parent_id" | "held_by"> & { agent_login?: string | null; progress?: string | null; parent_id?: number | null; held_by?: string | null };
-export type ToolCallQuery = { tool?: string; n?: number; id?: number; ids?: number[] };
+/** `parentId`: the rows a build ran (src/build/agent-workspaces.ts). */
+export type ToolCallQuery = { tool?: string; n?: number; id?: number; ids?: number[]; parentId?: number };
 /** A tool call's bookkeeping: its `acct` numbers (from the result) and the background flag and time limit of its arguments. */
 export type CallAccounting = {
   id: number; n: number | null; run_id: number | null; tool: string; state: string; started_at: string | null; ms: number | null; bytes: number | null; bg: number | null; lim: number | null; ref: number | null;
-  ended: number | null; images: number | null; background: 0 | 1; timeout: number | null;
+  ended: number | null; images: number | null; background: 0 | 1; timeout: number | null; later: number | null;
 };
 export type CallListRow = {
   id: number; n: number | null; tool: string; args: string; state: string; created_at: string; started_at: string | null; finished_at: string | null;

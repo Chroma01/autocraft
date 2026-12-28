@@ -1,4 +1,4 @@
-// Home, the merge queue and the Work queue on the new core: each renders the one response of its /api/v2 read (design 8.3), with the same state line as every page.
+// Home, the Work queue, the Merge train page and Agents on the new core: each renders the one response of its /api/v2 read (design 8.3), with the same state line as every page.
 import { Link } from "react-router-dom";
 import { t } from "../../../../../src/i18n/index.ts";
 import { useQuery } from "../../../api/client";
@@ -8,13 +8,14 @@ import { EmptyState } from "../../../ui/atoms/EmptyState";
 import { Pending } from "../../../ui/atoms/Pending";
 import { TimeAgo } from "../../../ui/atoms/TimeAgo";
 import { cn } from "../../../ui/cn";
-import { costText } from "../../../lib/format";
+import { clock, costText } from "../../../lib/format";
 import { ItemRef } from "../../../ui/molecules/ItemRef";
 import { RowList } from "../../../ui/molecules/RowList";
 import { Section } from "../../../ui/molecules/Section";
 import { Page } from "../../../ui/organisms/Page";
-import { MergeTrain } from "./MergeTrain";
+import { MergeTrains } from "./MergeTrain";
 import { labelText, StateLine } from "./StateLine";
+import { repoLabel } from "../../../lib/links";
 
 const ref = (k: ItemKey) => `${k.repo}#${k.number}`;
 const ItemLink = ({ k, title }: { k: ItemKey; title?: string }) => <ItemRef repo={k.repo} number={k.number} title={title} github={false} className="w-auto flex-none" />;
@@ -31,10 +32,14 @@ export function HomeV2View(_: ViewProps) {
     : connected === 1 ? t("1 Task Runner running {n} calls", { n: calls }) : t("{count} Task Runners running {n} calls", { count: connected, n: calls });
   return (
     <Page narrow title={t("Home")}>
-      <Link to="/runner" className="flex min-h-11 items-center gap-2.5 rounded-xl border border-line bg-raised px-3.5 py-2.5 text-sm hover:bg-ink/[0.04]">
+      {/* The status line opens the Overview; with no Task Runner connected, setting one up keeps its own link to the Connect page. */}
+      <div className="relative flex min-h-11 items-center gap-2.5 rounded-xl border border-line bg-raised px-3.5 py-2.5 text-sm hover:bg-ink/[0.04]">
         <span aria-hidden className={cn("size-2.5 shrink-0 rounded-full", connected ? "bg-ok" : "bg-bad")} />
-        <span className="min-w-0 flex-1">{runnerLine}{connected === 0 && <span className="font-semibold text-accent-ink"> · {t("Set up a Task Runner")}</span>}</span>
-      </Link>
+        <span className="min-w-0 flex-1">
+          <Link to="/overview" className="rounded before:absolute before:inset-0 before:rounded-xl">{runnerLine}</Link>
+          {connected === 0 && <> · <Link to="/connect" className="relative z-10 rounded font-semibold text-accent-ink hover:underline">{t("Set up a Task Runner")}</Link></>}
+        </span>
+      </div>
       <Section title={t("Needs your answer")}>
         {d.inbox.length === 0 ? <Empty text={t("Nothing waits for you.")} /> : (
           <Rows>{d.inbox.map((r) => (
@@ -64,7 +69,7 @@ export function HomeV2View(_: ViewProps) {
         {d.repos.length === 0 ? <Empty text={t("No tracked repositories.")} /> : (
           <Rows>{d.repos.map((r) => (
             <li key={r.repo} className="flex flex-wrap items-center gap-x-4 gap-y-1 px-3 py-2.5 text-sm">
-              <Link className="font-medium underline" to={`/items?q=${encodeURIComponent(r.repo)}`}>{r.repo}</Link>
+              <Link className="font-medium underline" to={`/items?q=${encodeURIComponent(r.repo)}`}>{repoLabel(r.repo)}</Link>
               <span className="text-ink/70">{t("{n} queued", { n: r.queued })} · {t("{n} working", { n: r.working })} · {t("{n} asking", { n: r.asking })} · {t("{n} waiting", { n: r.waiting })}</span>
             </li>
           ))}</Rows>
@@ -84,22 +89,39 @@ export function HomeV2View(_: ViewProps) {
   );
 }
 
+/** The tasks running and waiting; the merge trains are on the Merge train page, which one line links to. */
 export function QueueV2View(_: ViewProps) {
-  const { data: d, error } = useQuery("v2:queue", (a) => a.v2.queue());
-  const agents = useQuery("v2:agents", (a) => a.v2.agents()).data;
+  const { data: agents, error } = useQuery("v2:agents", (a) => a.v2.agents());
+  const { data: queue, error: queueError } = useQuery("v2:queue", (a) => a.v2.queue());
+  if (!agents) return <Pending error={error} />;
+  const live = [...agents.running, ...agents.queued];
+  const prs = queue?.repos.reduce((n, r) => n + r.entries.length, 0) ?? 0;
+  const ats = queue?.repos.flatMap((r) => r.cars.flatMap((c) => (c.lands ? [c.lands.at] : []))) ?? [];
+  const next = ats.length ? ats.reduce((a, b) => (b < a ? b : a)) : null;
+  return (
+    <Page narrow title={t("Work queue")}>
+      <Section title={t("Tasks")} count={live.length}>{live.length ? <TaskRows tasks={live} /> : <Empty text={t("Nothing is running or waiting.")} />}</Section>
+      {!queue && queueError && <p role="alert" className="text-sm text-bad">{t("Could not read the merge train: {error}", { error: queueError.message })}</p>}
+      {prs > 0 && (
+        <p className="text-sm text-ink/70">
+          {prs === 1 ? t("1 PR queued to merge") : t("{n} PRs queued to merge", { n: prs })}
+          {next && <span className="num">{` · ${t("next lands ~{time}", { time: clock(next) })}`}</span>}
+          {" · "}<Link to="/merge-train" className="text-accent-ink hover:underline">{t("Merge train")}</Link>
+        </p>
+      )}
+    </Page>
+  );
+}
+
+/** When the queued PRs land: each repo's merge train, with filters. */
+export function MergeTrainV2View(_: ViewProps) {
+  const { data: d, error, refetch } = useQuery("v2:queue", (a) => a.v2.queue());
   if (!d) return <Pending error={error} />;
-  const live = [...(agents?.running ?? []), ...(agents?.queued ?? [])];
   const queued = d.repos.filter((r) => r.entries.length > 0);
   const idle = d.repos.filter((r) => r.entries.length === 0).map((r) => r.repo);
   return (
-    <Page narrow title={t("Work queue")}>
-      {live.length > 0 && <Section title={t("Tasks")}><TaskRows tasks={live} /></Section>}
-      {queued.map((r) => (
-        <Section key={r.repo} title={`${t("Merge queue")}: ${r.repo}`} count={r.entries.length}>
-          <MergeTrain r={r} />
-        </Section>
-      ))}
-      {queued.length === 0 && <Empty text={t("Nothing is queued to merge.")} />}
+    <Page narrow title={t("Merge train")}>
+      <MergeTrains repos={d.repos} onAdded={refetch} />
       {queued.length > 0 && idle.length > 0 && <p className="text-sm text-ink/60">{t("Nothing queued in {repos}", { repos: idle.join(", ") })}</p>}
     </Page>
   );

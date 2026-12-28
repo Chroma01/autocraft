@@ -1,13 +1,11 @@
-// What one merge car shows when opened: the line saying what it waits on, its times, its checks (required first) and its timeline.
-// The data is the queue endpoint's (src/dash/api/v2/queue.ts); nothing here is a stored note, so it cannot show an old wait.
-import { useId, useState } from "react";
+// What one merge car shows when opened: its times, its checks (required first) and its timeline, and the line saying what it waits on.
+// The data is the queue endpoint's (src/dash/api/v2/queue.ts); what it waits on is worked out there when read.
 import { CheckCircleIcon, CircleDashedIcon, CircleNotchIcon, MinusCircleIcon, XCircleIcon } from "@phosphor-icons/react";
 import { t } from "../../../../../src/i18n/index.ts";
 import type { CarFeedEntry, CarWait, QueueCarShape, QueueCheckShape } from "../../../api/v2";
 import { clock, span } from "../../../lib/format";
 import { TextLink } from "../../../ui/atoms/TextLink";
 import { cn } from "../../../ui/cn";
-import { DisclosureButton } from "../../../ui/molecules/DisclosureButton";
 
 /** The one line of what the car waits on now. */
 export function waitLine(w: CarWait): string {
@@ -20,6 +18,7 @@ export function waitLine(w: CarWait): string {
     }
     case "unreported": return t("A required check never reports on cars: {names}", { names: w.names.join(", ") });
     case "landing": return t("Every check ended; the next pass lands it");
+    case "held": return w.why === null ? t("Passed, but does not land") : t("Passed, but does not land: {why}", { why: w.why });
     case "culprit": return w.job ? t("{job} failed; finding which PR caused it", { job: w.job }) : t("A job failed; finding which PR caused it");
     case "fixing": {
       const job = w.job ?? t("A job");
@@ -96,34 +95,23 @@ export function Feed({ feed, label }: { feed: CarFeedEntry[]; label: string }) {
   );
 }
 
-const isDesktop = (): boolean => typeof window !== "undefined" && !!window.matchMedia?.("(min-width: 768px)").matches;
-
-/** The "waits on" line, then a fold with the car's times, checks and timeline. Closed on a phone, open on a desktop. */
+/** What an opened car shows: its times, checks (required first) and timeline. */
 export function CarDetail({ c, now }: { c: QueueCarShape; now: number }) {
-  const id = useId();
-  const [open, setOpen] = useState(isDesktop);
   const started = c.ciStartedAt ? Date.parse(c.ciStartedAt) : null;
   const facts: [string, string][] = [
     [t("Opened"), clock(c.openedAt)],
     ...(started !== null ? [[t("CI started"), clock(started)] as [string, string]] : []),
     ...(started !== null && c.phase === "running" ? [[t("Elapsed"), span(Math.max(0, now - started))] as [string, string]] : []),
-    ...(c.ciEndsAt && c.phase === "running" ? [[t("Expected end"), clock(c.ciEndsAt)] as [string, string]] : []),
   ];
   return (
-    <div className="mt-1">
-      <p className="text-sm text-ink/80">{waitLine(c.wait)}</p>
-      <div className="-ml-4 mt-0.5 max-w-xs">
-        <DisclosureButton open={open} onToggle={setOpen} controls={id} className="min-h-9 px-4 py-1 text-xs">{t("Checks and timeline")}</DisclosureButton>
-      </div>
-      {open && (
-        <div id={id} className="mt-1 flex flex-col gap-3 rounded-md border border-line bg-raised px-3 py-2">
-          <dl className="flex flex-wrap gap-x-5 gap-y-1 text-sm">
-            {facts.map(([k, v]) => <div key={k} className="flex gap-1.5"><dt className="text-ink/60">{k}</dt><dd className="num">{v}</dd></div>)}
-          </dl>
-          <Checks checks={c.checks} now={now} />
-          <Feed feed={c.feed} label={t("Timeline of car {n}", { n: c.index })} />
-        </div>
-      )}
+    <div className="flex flex-col gap-3">
+      <dl className="flex flex-wrap gap-x-5 gap-y-1 text-xs">
+        {facts.map(([k, v]) => <div key={k} className="flex gap-1.5"><dt className="text-ink/60">{k}</dt><dd className="num">{v}</dd></div>)}
+        {c.pr !== null && c.prUrl && <div className="flex gap-1.5"><dt className="text-ink/60">{t("Integration PR")}</dt><dd><TextLink href={c.prUrl} className="code" aria-label={t("Integration PR #{n} on GitHub", { n: c.pr })}>#{c.pr}</TextLink></dd></div>}
+      </dl>
+      {c.wait.kind === "held" && <p className="break-words text-sm">{waitLine(c.wait)}</p>}
+      <Checks checks={c.checks} now={now} />
+      <Feed feed={c.feed} label={t("Timeline of car {n}", { n: c.index })} />
     </div>
   );
 }

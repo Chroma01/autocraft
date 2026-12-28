@@ -71,7 +71,8 @@ export default {
       },
       keyframes: {
         fadeIn: { "0%": { opacity: "0" }, "100%": { opacity: "1" } },
-        rise: { "0%": { opacity: "0", transform: "translateY(4px)" }, "100%": { opacity: "1", transform: "none" } },
+        // `translate`, not `transform`: a centred dialog keeps its -translate-x/y-1/2 (a transform) while it rises.
+        rise: { "0%": { opacity: "0", translate: "0 4px" }, "100%": { opacity: "1", translate: "none" } },
       },
       animation: {
         fadeIn: "fadeIn var(--dur-base) var(--ease-out)",

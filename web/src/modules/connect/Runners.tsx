@@ -1,4 +1,4 @@
-import { CaretDownIcon, PencilSimpleIcon, TerminalWindowIcon } from "@phosphor-icons/react";
+import { CaretDownIcon, KeyIcon, PencilSimpleIcon, PlusIcon, TerminalWindowIcon } from "@phosphor-icons/react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { t } from "../../../../src/i18n/index.ts";
@@ -13,17 +13,20 @@ import { Switch } from "../../ui/atoms/Switch";
 import { TimeAgo } from "../../ui/atoms/TimeAgo";
 import { Block } from "../../ui/molecules/Block";
 import { CheckRow } from "../../ui/molecules/CheckRow";
+import { CodeBlock } from "../../ui/molecules/CodeBlock";
 import { ConfirmButton } from "../../ui/molecules/ConfirmButton";
 import { clock, day, nowMs } from "../../lib/format";
 import { useWrite } from "../../lib/hooks";
 import { cn } from "../../ui/cn";
-import { SectionTitle } from "./SectionTitle";
+import { Fold } from "./Fold";
+import { SectionTitle, touch } from "./SectionTitle";
+import { loginCommand, RunnerSetup } from "./Setup";
 
 /** A runner made this recently carries a "new" badge, so one the user did not add stands out. */
 const NEW_MS = 24 * 3600_000;
 
 const PLATFORMS: Record<string, string> = { darwin: "macOS", linux: "Linux", win32: "Windows" };
-const platform = (p: string) => PLATFORMS[p] ?? p;
+export const platform = (p: string) => PLATFORMS[p] ?? p;
 
 const readinessBadge = (h: RunnerInfo): { text: string; tone: Tone } => {
   if (!h.readiness) return { text: "No status yet", tone: "neutral" };
@@ -45,44 +48,150 @@ const readinessBadge = (h: RunnerInfo): { text: string; tone: Tone } => {
 
 const used = (w: UsageWindow | null | undefined) => (w ? `${Math.round(w.usedPercent)}%` : "–");
 
-const AGENT = "Agent access";
+export const AGENT = "Agent access";
 /** The highest Max calls at once (MAX_CALLS_MAX on the server). */
 const MAX_CALLS = 64;
-const ANSWER = "Can send commands and approve merges";
+export const ANSWER = "Can send commands";
 /** Answering works only through agent access: ticking it ticks agent access, and unticking agent access unticks it. */
-const withAgent = (s: LoginScopes, agent: boolean): LoginScopes => ({ agent, answer: agent && s.answer });
-const withAnswer = (s: LoginScopes, answer: boolean): LoginScopes => ({ agent: s.agent || answer, answer });
+export const withAgent = (s: LoginScopes, agent: boolean): LoginScopes => ({ agent, answer: agent && s.answer });
+export const withAnswer = (s: LoginScopes, answer: boolean): LoginScopes => ({ agent: s.agent || answer, answer });
 
-/** The user's Task Runners, the setup steps, and the approval of a device login (`?runner=CODE`, the link `autocraft login` prints). */
-export function Runners() {
+/** The approval of a device login (`?runner=CODE`, the link `autocraft login` and `autocraft setup` print), above the page's sections. */
+export function PendingLogin() {
   const [sp, setSp] = useSearchParams();
   const code = sp.get("runner")?.trim() || null;
-  const closeCode = () => {
+  const { data } = useQuery("runners", (a) => a.runners.list());
+  if (!code) return null;
+  const close = () => {
     const next = new URLSearchParams(sp);
     next.delete("runner");
     setSp(next, { replace: true });
   };
-  const { data, error } = useQuery("runners", (a) => a.runners.list());
-  const any = !!data?.runners.length;
-  // One page for everyone: the user's Task Runners (if any), then the same setup steps, always shown.
   return (
-    <Block dense flush className="mt-4" title={<SectionTitle icon={TerminalWindowIcon}>Task Runners</SectionTitle>}>
-      {code && <ApprovalCard key={code} code={code} answering={!!data?.answering} onDone={closeCode} />}
-      <ErrorLine error={error?.message} className="px-3 pt-2" />
-      {any && (
-        <ul>
-          {data.runners.map((r) => (
-            <RunnerRow key={r.tokenId} r={r} answering={data.answering} />
-          ))}
-        </ul>
+    <Block dense flush className="mt-4" title={<SectionTitle icon={KeyIcon}>{t("Approve a login")}</SectionTitle>}>
+      <ApprovalCard key={code} code={code} answering={!!data?.answering} onDone={close} />
+    </Block>
+  );
+}
+
+/** The user's Task Runners (credentials that run model calls), each with its status and quota, and the setup steps. */
+/** `canAdd`: the user holds credentials, so they may add a Task Runner; without it the page lists and revokes the ones they have. */
+export function TaskRunners({ canAdd }: { canAdd: boolean }) {
+  const { data, error } = useQuery("runners", (a) => a.runners.list());
+  const [adding, setAdding] = useState(false);
+  const addButton = useRef<HTMLButtonElement>(null);
+  const runners = data?.runners.filter((r) => r.taskRunner) ?? [];
+  const title = (
+    <SectionTitle icon={TerminalWindowIcon}>
+      {t("Task Runners")} <span className="font-normal text-ink/55">{t("optional")}</span>
+    </SectionTitle>
+  );
+  const aside = canAdd && data && !adding && (
+    <Button ref={addButton} size="sm" icon={PlusIcon} onClick={() => setAdding(true)} className={touch}>
+      {t("Add Task Runner")}
+    </Button>
+  );
+  return (
+    <Block dense flush className="mt-4" title={title} aside={aside}>
+      {adding && (
+        <AddRunner
+          answering={!!data?.answering}
+          onDone={() => {
+            setAdding(false);
+            requestAnimationFrame(() => addButton.current?.focus());
+          }}
+        />
       )}
-      {data && !any && (
-        <p className="px-3 py-3 text-sm text-ink/65">
-          No Task Runner yet.{" "}
-          <Link to="/connect/setup" className="text-accent-ink hover:underline">Open the Setup guide</Link>
-        </p>
+      <ErrorLine error={error?.message} className="px-3 pt-2" />
+      {runners.length > 0 ? (
+        <>
+          <ul>
+            {runners.map((r) => (
+              <RunnerRow key={r.tokenId} r={r} answering={!!data?.answering} canAdd={canAdd} />
+            ))}
+          </ul>
+          {canAdd && (
+            <Fold className="border-t border-line px-3 py-1" title={t("Set up another Task Runner")}>
+              <RunnerSetup className="px-0" />
+            </Fold>
+          )}
+        </>
+      ) : (
+        data &&
+        canAdd && (
+          <>
+            <h3 className="px-3 pt-3 text-sm font-medium">{t("Set up a Task Runner")}</h3>
+            <RunnerSetup />
+          </>
+        )
       )}
     </Block>
+  );
+}
+
+/**
+ * Adds a Task Runner: a name and its scopes, then its login command, with its credential, shown this once. Escape or Cancel
+ * closes the form; Done closes the command.
+ */
+function AddRunner({ answering, onDone }: { answering: boolean; onDone: () => void }) {
+  const api = useApi();
+  const write = useWrite();
+  const [label, setLabel] = useState("");
+  const [scopes, setScopes] = useState<LoginScopes>({ agent: false, answer: false });
+  const [token, setToken] = useState<string | null>(null);
+  const shown = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (token) shown.current?.focus();
+  }, [token]);
+  const add = () =>
+    void write.run("add", async () => {
+      const r = await api.runners.add(label.trim(), { agent: scopes.agent, answer: answering && scopes.answer });
+      setToken(r.token);
+    });
+  if (token)
+    return (
+      <div ref={shown} tabIndex={-1} role="group" aria-labelledby="add-runner-once" className="space-y-2 border-b border-line bg-accent/[0.04] px-3 py-2.5 focus:outline-none">
+        <div className="flex items-center gap-2">
+          <p id="add-runner-once" className="flex-1 text-sm font-medium">
+            {t("Task Runner added. Copy this credential now: it is shown only this once.")}
+          </p>
+          <Button size="sm" variant="ghost" onClick={onDone} className={touch}>
+            {t("Done")}
+          </Button>
+        </div>
+        <p className="text-xs text-ink/65">{t("Run the login command on the Task Runner's machine, after `autocraft setup`, and paste the credential when it waits for input. Anyone who holds the credential runs calls as you.")}</p>
+        <CodeBlock compact title={t("Login command")} text={loginCommand(location.origin)} />
+        <CodeBlock compact title={t("Credential")} text={token} />
+      </div>
+    );
+  return (
+    <form
+      className="space-y-2 border-b border-line bg-ink/[0.02] px-3 py-2.5"
+      aria-label={t("Add Task Runner")}
+      onSubmit={(e) => {
+        e.preventDefault();
+        add();
+      }}
+      onKeyDown={(e) => {
+        // Cancelling while the runner is being made would lose its one-time credential.
+        if (e.key === "Escape" && write.busy !== "add") onDone();
+      }}
+    >
+      <Input autoFocus value={label} onChange={(e) => setLabel(e.target.value)} maxLength={60} placeholder={t("Name, e.g. desk")} aria-label={t("Task Runner name")} className="w-full sm:max-w-xs" />
+      <div className="-mx-2">
+        <CheckRow checked={scopes.agent} onChange={(on) => setScopes(withAgent(scopes, on))} title={t(AGENT)} />
+        {answering && <CheckRow checked={scopes.answer} onChange={(on) => setScopes(withAnswer(scopes, on))} title={t(ANSWER)} />}
+      </div>
+      <div className="flex flex-wrap gap-2">
+        <Button type="submit" variant="primary" loading={write.busy === "add"}>
+          {t("Add")}
+        </Button>
+        <Button type="button" variant="ghost" onClick={onDone} disabled={write.busy === "add"}>
+          {t("Cancel")}
+        </Button>
+      </div>
+      <ErrorLine error={write.error} />
+    </form>
   );
 }
 
@@ -194,7 +303,8 @@ function RenameForm({ r, name, onDone }: { r: RunnerInfo; name: string; onDone: 
   );
 }
 
-function RunnerRow({ r, answering }: { r: RunnerInfo; answering: boolean }) {
+/** `canAdd`: the user holds credentials; without it a scope can be turned off but not on. */
+function RunnerRow({ r, answering, canAdd }: { r: RunnerInfo; answering: boolean; canAdd: boolean }) {
   const api = useApi();
   const write = useWrite();
   const { login } = useUser();
@@ -246,6 +356,20 @@ function RunnerRow({ r, answering }: { r: RunnerInfo; answering: boolean }) {
           <CaretDownIcon aria-hidden className={cn("text-ink/45 transition-transform duration-fast", open && "rotate-180")} />
         </span>
       </button>
+      {/* Outside the button, so they stay in view with the row closed. */}
+      <div className="flex flex-col gap-y-2 px-3 pb-3 text-sm text-ink/80 sm:flex-row sm:flex-wrap sm:gap-x-6">
+        <span className="flex items-center gap-2">
+          <Switch on={r.agent} onChange={(on) => setScopes(withAgent(r, on))} label={`${t(AGENT)}: ${name}`} busy={write.busy === "scopes"} disabled={!canAdd && !r.agent} />
+          {t(AGENT)}
+        </span>
+        {(answering || r.answer) && (
+          <span className="flex items-center gap-2">
+            <Switch on={r.answer} onChange={(on) => setScopes(withAnswer(r, on))} label={`${t(ANSWER)}: ${name}`} busy={write.busy === "scopes"} disabled={!canAdd && !r.answer} />
+            {t(ANSWER)}
+          </span>
+        )}
+      </div>
+      {!open && <ErrorLine error={write.error} className="px-3 pb-2" />}
       {/* Outside the button (whose label replaces its content for screen readers), in a live region that is always there. */}
       <p role="status" aria-live="polite" className={cn("px-3 text-xs leading-5 text-ink/65", !r.fresh && "-mt-2 pb-3")}>
         {!r.fresh && (
@@ -259,18 +383,6 @@ function RunnerRow({ r, answering }: { r: RunnerInfo; answering: boolean }) {
       {open && (
         <div className="space-y-3 border-t border-line px-3 py-3">
           {r.fresh && r.readiness !== "ready" && r.reason && <p className="text-xs text-ink/65">{r.reason}</p>}
-          <div className="flex flex-col gap-y-2 text-sm text-ink/80 sm:flex-row sm:flex-wrap sm:gap-x-6">
-            <span className="flex items-center gap-2">
-              <Switch on={r.agent} onChange={(on) => setScopes(withAgent(r, on))} label={AGENT} busy={write.busy === "scopes"} />
-              {AGENT}
-            </span>
-            {(answering || r.answer) && (
-              <span className="flex items-center gap-2">
-                <Switch on={r.answer} onChange={(on) => setScopes(withAnswer(r, on))} label={ANSWER} busy={write.busy === "scopes"} />
-                {ANSWER}
-              </span>
-            )}
-          </div>
           <MaxCallsField r={r} name={name} onSaved={setMaxSaved} />
           <div className="text-xs text-ink/55">
             {dotted([
@@ -331,14 +443,15 @@ function ApprovalCard({ code, answering, onDone }: { code: string; answering: bo
     return (
       <div ref={ref} className="flex flex-wrap items-center gap-3 border-b border-line px-3 py-3">
         <p className="flex-1 text-sm">
-          No Task Runner login is waiting under <span className="code">{code}</span>.
+          {t("No login is waiting under")} <span className="code">{code}</span>.
         </p>
         <Button variant="ghost" onClick={onDone}>Close</Button>
       </div>
     );
   const differ = data.ip !== data.yourIp;
   const name = label ?? data.label;
-  const scopes = ticks ?? { agent: data.scopes.agent, answer: answering && data.scopes.answer };
+  // Sending commands is always ticked by the approver, never carried over from what the login asked for.
+  const scopes = ticks ?? { agent: data.scopes.agent, answer: false };
   const approve = () =>
     void write.run("approve", async () => {
       await api.runners.approve(code, name.trim() && name.trim() !== data.label ? name.trim() : undefined, { agent: scopes.agent, answer: answering && scopes.answer }, differ && elsewhere);
@@ -358,7 +471,12 @@ function ApprovalCard({ code, answering, onDone }: { code: string; answering: bo
   return (
     <div ref={ref} className="space-y-2 border-b border-line bg-accent/[0.04] px-3 py-3">
       <p className="text-md font-medium">
-        Add Task Runner '{data.label}' on {data.machine.hostname} ({platform(data.machine.platform)})?
+        {data.runner
+          ? t("Add Task Runner '{label}' on {host} ({platform})?", { label: data.label, host: data.machine.hostname, platform: platform(data.machine.platform) })
+          : t("Approve CLI login '{label}' on {host} ({platform})?", { label: data.label, host: data.machine.hostname, platform: platform(data.machine.platform) })}
+      </p>
+      <p className="text-sm text-ink/70">
+        {data.runner ? t("A Task Runner runs model calls on this machine with its own model login.") : t("A CLI login runs AutoCraft's commands from this machine and runs no model calls.")}
       </p>
       <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
         {row("Version", <span className="num">{data.helperVersion}</span>)}
@@ -374,12 +492,12 @@ function ApprovalCard({ code, answering, onDone }: { code: string; answering: bo
         {row("Code expires", <span className="num">{clock(data.expiresAt)}</span>)}
         <dt className="self-center text-ink/60">Label</dt>
         <dd className="mt-1 min-w-0">
-          <Input value={name} onChange={(e) => setLabel(e.target.value)} maxLength={60} aria-label="Task Runner label" className="w-full sm:max-w-xs" />
+          <Input value={name} onChange={(e) => setLabel(e.target.value)} maxLength={60} aria-label={t("Label")} className="w-full sm:max-w-xs" />
         </dd>
       </dl>
       <div className="-mx-2">
-        <CheckRow checked={scopes.agent} onChange={(on) => setTicks(withAgent(scopes, on))} title={AGENT} />
-        {answering && <CheckRow checked={scopes.answer} onChange={(on) => setTicks(withAnswer(scopes, on))} title={ANSWER} />}
+        <CheckRow checked={scopes.agent} onChange={(on) => setTicks(withAgent(scopes, on))} title={t(AGENT)} />
+        {answering && <CheckRow checked={scopes.answer} onChange={(on) => setTicks(withAnswer(scopes, on))} title={t(ANSWER)} description={data.scopes.answer ? t("The login asked for it.") : undefined} />}
         {differ && <CheckRow checked={elsewhere} onChange={setElsewhere} title="I started this on another machine" />}
       </div>
       <div className="flex flex-wrap gap-2">

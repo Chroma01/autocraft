@@ -17,6 +17,12 @@ export const IMAGE_MAX_BYTES = 3_750_000;
 export const SESSION_IMAGES = 300;
 export const READ_LINE_CHARS = 2000;
 export const FILE_MAX_BYTES = 2 * 1024 * 1024;
+/**
+ * Bytes a shell call's stdin holds at most, and so a workspace_open patch: its setup runs `git apply` with the patch on stdin
+ * (agent-workspaces.ts). Room for the diff of a long-lived branch (one of 2.3 MB was refused at 1 MiB). The in-pod helper's
+ * IN_LIMIT (deploy/container/ws) is the same.
+ */
+export const STDIN_MAX_BYTES = 5 * 1024 * 1024;
 export const GLOB_LIMIT = 500;
 
 /** Apps one session runs at once (the helper counts them in the pod). */
@@ -46,15 +52,16 @@ const app = (what: string): Field => ({ type: "integer", description: `${what}: 
 
 const SPECS = {
   shell: {
-    description: "Runs a bash command in the workspace (bash -c, in /work/src by default). Returns the exit code, the time it took and stdout and stderr merged; past 30 KiB, the first 4 KiB and last 26 KiB with the log path. With background, returns {\"id\"} at once: read it with shell_status, end it with shell_kill. The workspace has no network.",
+    description: "Runs a bash command in the workspace (bash -c, in /work/src by default). Returns the exit code, the time it took and stdout and stderr merged; past 30 KiB, the first 4 KiB and last 26 KiB with the log path. With background, returns {\"id\"} at once: read it with shell_status, end it with shell_kill. The workspace has no network. Builds, tests and lints run in a build pod of their own on the same files (the command may wait for build room and then go on in the background, as the result says); one that must reach something running in the workspace (an app on its display, a server on its localhost) takes in_workspace.",
     readOnly: false,
     required: ["command"],
     fields: {
       command: { type: "string", description: "The bash command.", maxBytes: 64 * 1024 },
       cwd: path("Directory to run in"),
       timeout_sec: { type: "integer", description: "Time limit in seconds (default 120). A background command's limit is the session's remaining shell time.", min: 1, max: 600 },
-      stdin: { type: "string", description: "Text given to the command on stdin.", maxBytes: 1024 * 1024 },
+      stdin: { type: "string", description: "Text given to the command on stdin.", maxBytes: STDIN_MAX_BYTES },
       background: { type: "boolean", description: "Start the command and return its id without waiting (default false)." },
+      in_workspace: { type: "boolean", description: "Run a build, test or lint command in the workspace itself instead of a build pod, for one that reaches an app or server the workspace runs (default false)." },
     },
   },
   shell_status: {
@@ -156,6 +163,14 @@ const SPECS = {
 export type WorkspaceToolName = keyof typeof SPECS;
 export const TOOL_NAMES = Object.keys(SPECS) as WorkspaceToolName[];
 export const isToolName = (n: string): n is WorkspaceToolName => Object.hasOwn(SPECS, n);
+
+/**
+ * The workspace tools of every review session (any task.review.* prompt, turnTools in src/task/session.ts): it reads the code and
+ * never builds, tests, lints or runs it; CI does that (the repository's GitHub CI, or AutoCraft's own build and test where it has none). No shell: the workspace's git holds one commit with no history, so
+ * read, grep and glob cover all a review reads (the diff included, at /work/inputs). The dashboard refuses any other workspace
+ * tool for such a call (src/remote/tools.ts callTaskTool), whatever the session sends.
+ */
+export const REVIEW_TOOLS: readonly WorkspaceToolName[] = ["read", "grep", "glob"];
 
 /** The MCP tool definitions, as tools/list returns them. */
 export const TOOL_DEFINITIONS: readonly unknown[] = TOOL_NAMES.map((name) => {

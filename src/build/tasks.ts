@@ -5,20 +5,23 @@ import { createHash } from "node:crypto";
 import { currentJobId } from "../agents/call.ts";
 import type { BuildSummary, BuildTask, BuildTaskDetail, Capabilities, Requires, SandboxEnv, TaskFilter, TaskPage, TaskResult, TaskStep } from "../../web/src/api/types.ts";
 import {
-  appendTaskLogs, cancelTasks, claimTasks, cloneTasks as cloneTaskRows, createTaskOnce as createTaskRowOnce, createTasks, loadInputTasks, loadJobStepTasks, moveTaskToJob, failQueuedTasks, finishTask as saveFinish, loadCancelIds, loadClaimInputs, loadConfidentialReadyAt, loadEnvs, loadLogTails, loadMemorySummary, loadTaskDetail, loadTaskPage,
+  appendTaskLogs, cancelTasks, claimTasks, cloneTasks as cloneTaskRows, createTaskOnce as createTaskRowOnce, createTasks, loadInputTasks, loadJobStepTasks, moveTaskToJob, failQueuedTasks, finishTask as saveFinish, loadCancelIds, loadClaimInputs, loadConfidentialReadyAt, loadLogTails, loadMemorySummary, loadTaskDetail, loadTaskPage,
   loadTaskStates, loadTasks, loadWorkerTask, pruneTaskBatch, QueueFullError, reapStaleTasks, startTasks, StatusError, TaskAccessError, touchTasks, loseTasks,
   LOG_TAIL_BYTES, LOST_AFTER_MS, loadTaskSummary, MAX_CHUNK_BYTES, warmKeyOfRepo,
 } from "../data/build/index.ts";
-import type { ClaimInputs, ClaimPick, NewTask, TaskRecord, TaskState, Warm } from "../data/build/index.ts";
+import type { ClaimInputs, EnvRecord, NewTask, TaskRecord, TaskState, Warm } from "../data/build/index.ts";
 import { WARM_TOOLCHAINS } from "../data/build/index.ts";
 import { readConfig, type Config } from "../data/control/index.ts";
+import { loadRepos } from "../data/mirror/index.ts";
 import { removeArtifactDirs } from "./artifacts.ts";
 import { BuildError, envSettings } from "./envs.ts";
 import { toolchainImage } from "./pods.ts";
-import { chooseTasks, claimConfigKeys, satisfies, type ClaimFit } from "./choose.ts";
-import { knownOwners, slugOf } from "../owners.ts";
+import { chooseTasks, claimConfigKeys, satisfies, type ChooseOptions, type Chosen, type ClaimFit, type FitTask } from "./choose.ts";
+import { knownOwners, knownSlugs, slugOf } from "../owners.ts";
 import { checkoutsOf, NO_GATE, type GateConfig } from "../worker/ext-checkouts.ts";
+import { parseSourceOverLimit, SOURCE_MISSING, SOURCE_REFUSED } from "../worker/tarball.ts";
 import { gateConfig } from "./gate-settings.ts";
+import { sourceLimit, sourceLimits } from "./source-limit.ts";
 import { autocraftVersion, warmMinInterval, WARM_PRODUCER_REV } from "./warm-queue.ts";
 import type { Db } from "../db/index.ts";
 
@@ -26,7 +29,7 @@ export {
   ARTIFACT_KEEP_MS, CONFIDENTIAL_WAIT, KEEP_MS, LOG_TAIL_BYTES, LOST_AFTER_MS, MAX_ATTEMPTS, MAX_CHUNK_BYTES, MAX_LOG_BYTES, MAX_QUEUED, PRIVATE_STEPS, TERMINAL, WARM_STEP,
 } from "../data/build/index.ts";
 export type { MemRow, NewTask, Warm } from "../data/build/index.ts";
-export type { ClaimFit };
+export type { ClaimFit, FitTask };
 export { satisfies };
 
 const SHA_RE = /^[0-9a-f]{40}$/;
@@ -83,9 +86,11 @@ export function parseRequires(v: unknown): Requires {
 /** The longest argument a step may have: a Node fetch carries its source check (SOURCE_CHECK_JS) inline. */
 const CMD_ARG_MAX = 32_768;
 
+const PARALLEL_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+
 export function parsePlan(v: unknown): TaskStep[] {
   if (!Array.isArray(v) || v.length < 1 || v.length > 20) throw new BuildError(400, "plan must list 1 to 20 steps");
-  return v.map((s, i): TaskStep => {
+  const plan = v.map((s, i): TaskStep => {
     const o = s as Record<string, unknown> | null;
     const where = `plan[${i}]`;
     if (!o || typeof o !== "object") throw new BuildError(400, `${where} must be an object`);
@@ -106,8 +111,29 @@ export function parsePlan(v: unknown): TaskStep[] {
       if (typeof o.postgres !== "boolean") throw new BuildError(400, `${where}.postgres must be a boolean`);
       if (o.postgres) step.postgres = true;
     }
+    if (o.cpuFromRequest !== undefined) {
+      if (typeof o.cpuFromRequest !== "boolean") throw new BuildError(400, `${where}.cpuFromRequest must be a boolean`);
+      if (o.cpuFromRequest) step.cpuFromRequest = true;
+    }
+    if (o.cpuBurst !== undefined) {
+      if (typeof o.cpuBurst !== "boolean") throw new BuildError(400, `${where}.cpuBurst must be a boolean`);
+      if (o.cpuBurst) step.cpuBurst = true;
+    }
+    if (o.parallel !== undefined) {
+      if (typeof o.parallel !== "string" || !PARALLEL_RE.test(o.parallel)) throw new BuildError(400, `${where}.parallel must be a short key (a-z, 0-9, -)`);
+      step.parallel = o.parallel;
+    }
     return step;
   });
+  // A parallel run is consecutive offline steps: the steps of one pod's regular containers (src/build/pods.ts stepPod).
+  plan.forEach((s, i) => {
+    if (s.parallel === undefined) return;
+    if (s.network !== "none") throw new BuildError(400, `plan[${i}].parallel is only for offline steps (network none)`);
+    if (i > 0 && plan[i - 1]!.parallel !== s.parallel && plan.slice(0, i - 1).some((x) => x.parallel === s.parallel)) {
+      throw new BuildError(400, `plan[${i}].parallel: the steps of a parallel run must be consecutive`);
+    }
+  });
+  return plan;
 }
 
 /** Checks a task a pipeline step or the CLI queues; the source is fetched by sha, so it must be a full commit id. */
@@ -199,7 +225,13 @@ export async function cloneTask(db: Db, id: number): Promise<number> {
   return (await cloneTasks(db, [id])).get(id)!;
 }
 
-export type ClaimedTask = { id: number; repo: string; headSha: string; baseSha: string | null; requires: Requires; plan: TaskStep[]; sourceUrl: string; owners: Record<string, string>; gateConfig: GateConfig; patch?: string; warm?: Warm };
+/**
+ * `sourceMaxBytes`: the repo's source size limit (src/build/source-limit.ts), which the worker's unpack of the source keeps to;
+ * `sourceSetting`: the setting it comes from, which a refusal over it names. `source: "clone"`: the repo is not public, so the
+ * worker reads the source from AutoCraft's clone with its key (src/build/clone-source.ts) instead of downloading `sourceUrl`,
+ * which is still sent for a worker of an earlier release.
+ */
+export type ClaimedTask = { id: number; repo: string; headSha: string; baseSha: string | null; requires: Requires; plan: TaskStep[]; sourceUrl: string; source?: "clone"; sourceMaxBytes: number; sourceSetting: string; slugs: Record<string, string>; owners: Record<string, string>; gateConfig: GateConfig; patch?: string; warm?: Warm };
 export type ClaimResult = { tasks: ClaimedTask[]; cancel: number[] };
 
 /**
@@ -214,26 +246,70 @@ export async function cancelIds(db: Db, envId: string): Promise<number[]> {
 const sourceUrl = (repo: string, head: string): string => `https://codeload.github.com/${slugOf(repo)}/tar.gz/${head}`;
 
 /**
+ * How a build task of a repo with this stored visibility gets its source: `clone`, from AutoCraft's clone (src/build/clone-source.ts),
+ * unless the repo is stored as public, whose source the anonymous download reads; GitHub answers that download with a 404 for every
+ * commit of a repo that is not public. A repo with no stored visibility takes the clone, which reads any repo.
+ */
+export const cloneSourceOf = (visibility: string | null | undefined): "clone" | undefined => (visibility?.toLowerCase() === "public" ? undefined : "clone");
+
+/** Of `repos`, those whose build tasks take a clone source (cloneSourceOf), in one read. */
+export async function cloneSourceRepos(db: Db, repos: readonly string[]): Promise<Set<string>> {
+  const names = [...new Set(repos)];
+  if (!names.length) return new Set();
+  const rows = await loadRepos(db, { names, all: true });
+  return new Set(names.filter((r) => cloneSourceOf(rows.get(r)?.visibility) === "clone"));
+}
+
+/**
+ * A build task's source (the commit at `headSha`, which its patch is applied on) refused for good, and what the build layer said.
+ * `missing`: GitHub has no such commit (SOURCE_MISSING): the anonymous download of a public repo's found none, or AutoCraft's clone
+ * of a repo that is not public could not fetch it (src/build/clone-source.ts); otherwise the tree broke the unpack rules or limits. `size`: the tree was over its unpack limit (sourceOverLimitText),
+ * with the lower bound of its size the unpack counted, the limit and the setting that gives it. `main`: the task's `baseSha`, the
+ * default branch's head when the task was queued.
+ */
+export type SourceRefusal = { commit: string; detail: string; missing: boolean; size?: SourceOverLimitSize; main?: string };
+/** A tree over its unpack limit: more than `bytes` (always above `limitBytes`), against the limit `setting` gives. */
+export type SourceOverLimitSize = { bytes: number; limitBytes: number; setting: string };
+
+/**
+ * Why the build layer refused a task's source for good (its summary begins SOURCE_REFUSED: GitHub has no such commit, or its tree
+ * breaks the unpack rules), when the task ended before any step ran; null for any other end. A failed or cut-short download is
+ * no refusal. The source is the commit alone: a patch the task could not apply is reported apart.
+ */
+export function sourceRefusalOf(t: Pick<TaskRecord, "headSha" | "results" | "summary"> & Partial<Pick<TaskRecord, "baseSha">>): SourceRefusal | null {
+  if (t.results.length || !t.summary?.startsWith(SOURCE_REFUSED)) return null;
+  const detail = t.summary.slice(SOURCE_REFUSED.length).trim();
+  const size = parseSourceOverLimit(detail);
+  return { commit: t.headSha, detail, missing: detail.startsWith(SOURCE_MISSING), ...(size && { size }), ...(t.baseSha && { main: t.baseSha }) };
+}
+
+/**
  * What an environment with `free` slots would claim now, and the tasks no environment can run (their `fail` summaries): the
  * oldest of the highest priority whose requirements it meets, at most min(free, its slots minus the tasks it is running). A
  * disabled, paused or unreported environment gets none. Claims nothing: `claim` and the pod launcher write the picks.
- * With `fit`, its slots are only the ceiling (not the slots it reported) and `fit` decides each task.
+ * With `fit`, its slots are only the ceiling (not the slots it reported) and `fit` decides each task; `hold` and `holdAfterMs`
+ * hold room for the head that did not fit (chooseTasks), which comes back as `head`.
  */
 export async function pickTasks(
   db: Db, envId: string, free: number, nowMs: number,
-  o: { fit?: ClaimFit; warm?: { version: string; rev: number; image: string | null }; inputs?: ClaimInputs; config?: Config; warmMinIntervalMinutes?: number } = {},
-): Promise<{ inputs: ClaimInputs; picks: ClaimPick[]; failed: { id: number; summary: string }[] }> {
-  let warm = o.warm;
-  if (!o.inputs && warm === undefined) {
-    // A warm writer's claim reads the warm facts of its toolchain image.
-    const env = (await loadEnvs(db, { ids: [envId] }))[0];
+  o: {
+    fit?: ClaimFit; hold?: ChooseOptions["hold"]; holdAfterMs?: number; warm?: { version: string; rev: number; image: string | null }; inputs?: ClaimInputs; config?: Config;
+    warmMinIntervalMinutes?: number;
+    /** Also look for the tasks whose worker stopped answering (ClaimInputs.stale). */
+    stale?: boolean;
+  } = {},
+): Promise<{ inputs: ClaimInputs } & Chosen> {
+  // A warm writer's claim reads the warm facts of its toolchain image, decided from the environment the inputs read.
+  const warmOf = (env: EnvRecord | null) => {
     const s = env?.kind === "kubernetes" ? envSettings(env) : null;
-    if (s?.warmWriter) warm = { version: autocraftVersion(), rev: WARM_PRODUCER_REV, image: toolchainImage(s, [...WARM_TOOLCHAINS]) };
-  }
-  const read = o.inputs ?? await loadClaimInputs(db, envId, nowMs, warm);
-  const config = o.config ?? await readConfig(db, claimConfigKeys(read));
-  const warmMinIntervalMinutes = o.warmMinIntervalMinutes ?? await warmMinInterval(db);
-  const out = await chooseTasks(read, { free, nowMs, fit: o.fit, config, warmMinIntervalMinutes });
+    return s?.warmWriter ? { version: autocraftVersion(), rev: WARM_PRODUCER_REV, image: toolchainImage(s, [...WARM_TOOLCHAINS]) } : undefined;
+  };
+  const read = o.inputs ?? await loadClaimInputs(db, envId, nowMs, o.warm ?? warmOf, { ...(o.stale && { stale: true }) });
+  const [config, warmMinIntervalMinutes] = await db.together(() => Promise.all([
+    o.config ?? readConfig(db, claimConfigKeys(read)),
+    o.warmMinIntervalMinutes ?? warmMinInterval(db),
+  ]));
+  const out = await chooseTasks(read, { free, nowMs, fit: o.fit, hold: o.hold, holdAfterMs: o.holdAfterMs, config, warmMinIntervalMinutes });
   return { inputs: read, ...out };
 }
 
@@ -242,28 +318,41 @@ export async function pickTasks(
  * two environments never get the same task.
  */
 export async function claim(db: Db, envId: string, free: number, nowMs: number = Date.now(), fit?: ClaimFit): Promise<ClaimResult> {
-  await reapLost(db, nowMs);
-  const { picks, failed } = await pickTasks(db, envId, free, nowMs, { fit });
+  // The tasks whose worker stopped answering are lost first (reapLost), read with the claim's inputs; the pick is made again after.
+  let chosen = await pickTasks(db, envId, free, nowMs, { fit, stale: true });
+  if (chosen.inputs.stale?.length) {
+    await reapLost(db, nowMs, chosen.inputs.stale);
+    chosen = await pickTasks(db, envId, free, nowMs, { fit });
+  }
+  const { picks, failed, inputs } = chosen;
   const at = new Date(nowMs).toISOString();
   if (failed.length) await failQueuedTasks(db, failed, at);
   const won = new Set(picks.length ? await claimTasks(db, envId, picks, at) : []);
-  const [records, gate] = won.size ? await Promise.all([loadTasks(db, [...won], { patch: true }), gateConfig(db)]) : [new Map<number, TaskRecord>(), NO_GATE];
+  const repoOf = new Map(inputs.candidates.map((t) => [t.id, t.repo]));
+  const repos = [...new Set([...won].flatMap((id) => repoOf.get(id) ?? []))];
+  // What the claimed tasks need, and the tasks to cancel, in one wave.
+  const [records, gate, limits, clone, cancel] = await db.together(() => Promise.all([
+    won.size ? loadTasks(db, [...won], { patch: true }) : Promise.resolve(new Map<number, TaskRecord>()),
+    won.size ? gateConfig(db) : Promise.resolve(NO_GATE),
+    sourceLimits(db, repos), cloneSourceRepos(db, repos), cancelIds(db, envId),
+  ]));
   const tasks = picks.flatMap((p): ClaimedTask[] => {
     const t = records.get(p.id);
     return t && won.has(p.id) ? [{
-      id: t.id, repo: t.repo, headSha: t.headSha, baseSha: t.baseSha, requires: t.requires, plan: t.plan, sourceUrl: sourceUrl(t.repo, t.headSha), owners: knownOwners(), gateConfig: gate,
+      id: t.id, repo: t.repo, headSha: t.headSha, baseSha: t.baseSha, requires: t.requires, plan: t.plan, sourceUrl: sourceUrl(t.repo, t.headSha), ...(clone.has(t.repo) && { source: "clone" as const }),
+      sourceMaxBytes: limits.get(t.repo)!.bytes, sourceSetting: limits.get(t.repo)!.setting, slugs: knownSlugs(), owners: knownOwners(), gateConfig: gate,
       ...(t.patch ? { patch: t.patch } : {}), ...(t.warmKey && t.warmRole ? { warm: { key: t.warmKey, role: t.warmRole } } : {}),
     }] : [];
   });
-  return { tasks, cancel: await cancelIds(db, envId) };
+  return { tasks, cancel };
 }
 
-const removeFiles = (r: { files: number[] }): void => removeArtifactDirs(r.files);
+const removeFiles = async (r: { files: number[] }): Promise<void> => await removeArtifactDirs(r.files);
 
 /** Tasks without a heartbeat for LOST_AFTER_MS: requeued once, then failed; a cancelled one is just cancelled. Returns how many were handled. */
 export async function reapLost(db: Db, nowMs: number = Date.now(), seen?: number[]): Promise<number> {
   const r = await reapStaleTasks(db, nowMs, seen);
-  removeFiles(r);
+  await removeFiles(r);
   return r.lost;
 }
 
@@ -272,20 +361,26 @@ export async function reapLost(db: Db, nowMs: number = Date.now(), seen?: number
  * else failed with `reason` (or cancelled with `cancelled`). Its artifacts go; a requeued task also loses its log.
  */
 export async function loseTask(db: Db, id: number, reason: string, cancelled = "Cancelled; the worker stopped answering.", nowMs: number = Date.now()): Promise<void> {
-  removeFiles(await loseTasks(db, [{ id, reason, cancelled }], nowMs));
+  await removeFiles(await loseTasks(db, [{ id, reason, cancelled }], nowMs));
 }
 
-/** What a build pod's API containers need of their task: the source to fetch, the patch, and each step's name and artifact patterns. */
+/**
+ * What a build pod's API containers need of their task: the source to fetch and the largest tree it may unpack to (the repo's source
+ * size limit, src/build/source-limit.ts) with the setting it comes from, the patch, and each step's name and artifact patterns.
+ * `source: "clone"`: the task stage reads the source from AutoCraft's clone with the pod key (src/build/clone-source.ts) and the
+ * source stage unpacks it; otherwise the source stage downloads `sourceUrl`.
+ */
 export type PodTask = {
-  id: number; repo: string; headSha: string; baseSha: string | null; sourceUrl: string; owners: Record<string, string>; gateConfig: GateConfig; patch?: string; steps: { name: string; artifacts: string[] }[];
+  id: number; repo: string; headSha: string; baseSha: string | null; sourceUrl: string; source?: "clone"; sourceMaxBytes: number; sourceSetting: string; slugs: Record<string, string>; owners: Record<string, string>; gateConfig: GateConfig; patch?: string; steps: { name: string; artifacts: string[] }[];
   /** A warm producer's task (step `warm`): its source pod also reports the CI gate's warm-command. */
   warm?: true;
 };
 
 export async function podTask(db: Db, envId: string, id: number): Promise<PodTask> {
   const [t, gate] = await Promise.all([loadWorkerTask(db, envId, id, { patch: true }).catch(mapped), gateConfig(db)]);
+  const [limit, clone] = await Promise.all([sourceLimit(db, t.repo), cloneSourceRepos(db, [t.repo])]);
   return {
-    id: t.id, repo: t.repo, headSha: t.headSha, baseSha: t.baseSha, sourceUrl: sourceUrl(t.repo, t.headSha), owners: knownOwners(), gateConfig: gate,
+    id: t.id, repo: t.repo, headSha: t.headSha, baseSha: t.baseSha, sourceUrl: sourceUrl(t.repo, t.headSha), ...(clone.has(t.repo) && { source: "clone" as const }), sourceMaxBytes: limit.bytes, sourceSetting: limit.setting, slugs: knownSlugs(), owners: knownOwners(), gateConfig: gate,
     ...(t.patch ? { patch: t.patch } : {}),
     steps: t.plan.map((s) => ({ name: s.name, artifacts: s.artifacts ?? [] })),
     ...(t.step === "warm" ? { warm: true as const } : {}),
@@ -334,7 +429,9 @@ export function parseResults(v: unknown): TaskResult[] {
     }
     const mem = o.peakMemBytes;
     const peakMemBytes = typeof mem === "number" && Number.isFinite(mem) && mem >= 0 ? Math.round(mem) : undefined;
-    return { step, exitCode: code as number | null, durationMs: Math.round(ms), timedOut: o.timedOut, ...(peakMemBytes !== undefined ? { peakMemBytes } : {}), ...(typeof o.oomKilled === "boolean" ? { oomKilled: o.oomKilled } : {}) };
+    const cpu = o.cpuMs;
+    const cpuMs = typeof cpu === "number" && Number.isFinite(cpu) && cpu > 0 ? Math.round(cpu) : undefined;
+    return { step, exitCode: code as number | null, durationMs: Math.round(ms), timedOut: o.timedOut, ...(peakMemBytes !== undefined ? { peakMemBytes } : {}), ...(cpuMs !== undefined ? { cpuMs } : {}), ...(typeof o.oomKilled === "boolean" ? { oomKilled: o.oomKilled } : {}) };
   });
 }
 
@@ -364,7 +461,7 @@ export async function finishTask(db: Db, envId: string, id: number, body: unknow
   return await saveFinish(db, envId, id, { results, summary, sandbox, failed: o.failed === true }).catch(mapped);
 }
 
-const scopeOf = (hidden: string[], staff: boolean) => ({ hiddenRepos: hidden, staff });
+const scopeOf = (hidden: string[], staff: boolean, privateIn?: string[]) => ({ hiddenRepos: hidden, staff, ...(privateIn && { privateIn }) });
 
 /** Cancels a task at once. An active one stays listed in its worker's claim and heartbeat responses for two minutes, so the worker kills it. */
 export async function cancelTask(db: Db, id: unknown, by: string): Promise<BuildTask> {
@@ -413,8 +510,8 @@ export async function privateClockStart(db: Db, queuedAt: string): Promise<numbe
 export { privateStepExpr } from "../data/build/index.ts";
 
 /** Newest first, keyset-paged by id. `hidden` repos are left out, and the security fix's tasks unless `staff`. */
-export async function listTasks(db: Db, f: TaskFilter, hidden: string[] = [], staff = true): Promise<TaskPage> {
-  return await loadTaskPage(db, f, scopeOf(hidden, staff)).catch(mapped);
+export async function listTasks(db: Db, f: TaskFilter, hidden: string[] = [], staff = true, privateIn?: string[]): Promise<TaskPage> {
+  return await loadTaskPage(db, f, scopeOf(hidden, staff, privateIn)).catch(mapped);
 }
 
 export type { BuildSummary };
@@ -428,7 +525,7 @@ export async function pruneTasks(db: Db, nowMs: number = Date.now()): Promise<nu
   let n = 0;
   for (;;) {
     const r = await pruneTaskBatch(db, { nowMs });
-    removeArtifactDirs(r.artifactIds);
+    await removeArtifactDirs(r.artifactIds);
     n += r.deleted.length;
     if (!r.artifactIds.length && !r.deleted.length) return n;
   }

@@ -9,59 +9,77 @@ import { loadStartedRefs } from "../control/started.ts";
 import { ENV_COLUMNS, hasPatchExpr, TASK_COLUMNS, toEnv, toEnvTask, toTask, type EnvDbRow, type RunningRow, type TaskDbRow } from "./rows.ts";
 import { loadSizings, loadWarmFacts } from "./sizes.ts";
 import { loadWorkerUpdate } from "./build-state.ts";
-import type { ClaimInputs, EnvPassState, EnvTask, EnvTasks, NewPodRun, PodRun, PodRunPatch, TaskRecord } from "./types.ts";
+import { loadStaleTasks } from "./tasks-write.ts";
+import type { ClaimInputs, EnvPassState, EnvRecord, EnvTask, EnvTasks, NewPodRun, PodRun, PodRunPatch, TaskRecord, WarmImage } from "./types.ts";
 import { WARM_STEP } from "./types.ts";
 
 /** The most queued tasks a claim looks at, in `priority desc, id` order. */
 export const CLAIM_CANDIDATES = 500;
 
+/** The reads behind refs and started work of the scope rule: people's work in the tasks' repos, and the tasks' merge batches and car repins. 3 statements at most. */
+const scopeReads = (db: Db, tasks: readonly TaskRecord[]) => [
+  tasks.length ? loadStartedRefs(db, { repos: [...new Set(tasks.map((t) => t.repo))], asked: true }) : Promise.resolve(new Set<string>()),
+  tasks.length ? loadBatchesByTask(db, tasks.map((t) => t.id)) : Promise.resolve(new Map() as Awaited<ReturnType<typeof loadBatchesByTask>>),
+  loadRepinMoversByTask(db, tasks.filter((t) => t.step === "merge-repin").map((t) => t.id)),
+] as const;
+
+/** What the claim's scope rule (src/build/choose.ts scopeRefusal) reads for `tasks`, as loadClaimInputs reads it for its candidates. 4 statements at most, in one wave. */
+export async function loadScopeInputs(db: Db, tasks: readonly TaskRecord[]): Promise<Pick<ClaimInputs, "tracked" | "startedRefs" | "batches" | "repinMovers">> {
+  const [tracked, startedRefs, batches, repinMovers] = await db.together(async () => await Promise.all([loadTrackedRepos(db), ...scopeReads(db, tasks)]));
+  return { tracked, startedRefs, batches, repinMovers };
+}
+
 /**
  * Everything one claim pass reads, in two waves whatever the queue length: wave 1 the environment and its running count, the queued
  * candidates (without patches: `hasPatch` tells, `loadTasks` with `patch` reads the picked ones), the other enabled environments, the
  * tracked repos and the pending worker update; wave 2 what depends on the candidates: sizings, the warm
- * facts of the warm candidates' repos (when `warm` names the writer's image), the refs started in the candidates' repos and the merge
+ * facts of the warm candidates' repos (when `warm` names the writer's image), the refs of people's work in the candidates' repos (started, or with a task a person asked for) and the merge
  * batches and car repins of the candidate tasks. Feature switches come from `config(db)`. 14 statements at most.
  */
-export async function loadClaimInputs(db: Db, envId: string, nowMs: number, warm?: { version: string; rev: number; image: string | null }): Promise<ClaimInputs> {
+export async function loadClaimInputs(db: Db, envId: string, nowMs: number, warmOf?: WarmImage | ((env: EnvRecord | null) => WarmImage | undefined), o: { stale?: boolean } = {}): Promise<ClaimInputs> {
   const q = queryDb(db);
-  const [envRows, running, queued, others, tracked, update] = await db.together(async () => await Promise.all([
+  const [envRows, running, queued, others, tracked, update, stale] = await db.together(async () => await Promise.all([
     q.all(q.k.selectFrom("build_envs as e").select(ENV_COLUMNS).where("e.id", "=", envId), { label: "build.loadClaimInputs" }),
     q.get(q.k.selectFrom("build_tasks").select((eb) => eb.fn.countAll<number>().as("n")).where("env_id", "=", envId).where("state", "in", ["claimed", "running"]), { label: "build.loadClaimInputs" }),
     q.all(q.k.selectFrom("build_tasks as t").select((eb) => [...TASK_COLUMNS, hasPatchExpr(eb)]).where("t.state", "=", "queued").orderBy("t.priority", "desc").orderBy("t.id").limit(CLAIM_CANDIDATES), { label: "build.loadClaimInputs" }),
     q.all(q.k.selectFrom("build_envs as e").select(ENV_COLUMNS).where("e.enabled", "=", 1).where("e.id", "!=", envId).orderBy("e.created_at").orderBy("e.id"), { label: "build.loadClaimInputs" }),
     loadTrackedRepos(db),
     loadWorkerUpdate(db),
+    o.stale ? loadStaleTasks(db, nowMs) : Promise.resolve(undefined),
   ]));
+  const env = envRows[0] ? toEnv(envRows[0] as EnvDbRow, [], nowMs) : null;
+  const warm = typeof warmOf === "function" ? warmOf(env) : warmOf;
   const candidates = (queued as TaskDbRow[]).map(toTask);
   const repos = [...new Set(candidates.map((t) => t.repo))];
   const warmRepos = [...new Set(candidates.filter((t) => t.step === WARM_STEP).map((t) => t.repo))];
   const [sizings, warmFacts, started, batches, repinMovers] = await db.together(async () => await Promise.all([
     repos.length ? loadSizings(db, repos) : Promise.resolve(new Map()),
     warm?.image && warmRepos.length ? loadWarmFacts(db, warmRepos, { version: warm.version, rev: warm.rev, image: warm.image }) : Promise.resolve(new Map()),
-    repos.length ? loadStartedRefs(db, { repos }) : Promise.resolve(new Set<string>()),
-    candidates.length ? loadBatchesByTask(db, candidates.map((t) => t.id)) : Promise.resolve(new Map()),
-    candidates.length ? loadRepinMoversByTask(db, candidates.filter((t) => t.step === "merge-repin").map((t) => t.id)) : Promise.resolve(new Map<number, number[]>()),
+    ...scopeReads(db, candidates),
   ]));
   return {
-    env: envRows[0] ? toEnv(envRows[0] as EnvDbRow, [], nowMs) : null, running: Number(running?.n ?? 0), candidates, otherEnvs: (others as EnvDbRow[]).map((r) => toEnv(r, [], nowMs)),
-    sizings, warm: warmFacts, startedRefs: started, batches, repinMovers, tracked, pendingUpdate: update.pending,
+    env, running: Number(running?.n ?? 0), candidates, otherEnvs: (others as EnvDbRow[]).map((r) => toEnv(r, [], nowMs)),
+    sizings, warm: warmFacts, startedRefs: started, batches, repinMovers, tracked, pendingUpdate: update.pending, ...(stale && { stale }),
   };
 }
 
 /**
  * Every environment of the kind (disabled ones too) with its claimed and running tasks, the pod runs of their tasks and those tasks,
- * and the node reservations of all runs, in one wave of 3 statements. `kubernetes` environments are the pod launcher's; `workspace`
- * reads the same environments with no runs, tasks or reservations (the workspace pass loads its own rows).
+ * and every run's current pod and reservation (placed or not, for the quota) and the node reservations of all runs, in one wave of 3 statements. The listed tasks' running steps come from the plan and results
+ * alone (no log read: the launcher and the workspace pass read the pod runs and the settings). `kubernetes`
+ * environments are the pod launcher's; `workspace` reads the same environments with no runs, tasks or reservations (the workspace pass
+ * loads its own rows).
  */
 export async function loadEnvPass(db: Db, kind: "kubernetes" | "workspace"): Promise<EnvPassState> {
   const q = queryDb(db);
   const nowMs = Date.now();
   const kube = kind === "kubernetes";
+  const openOnKube = (eb: kx.Eb) => eb.and([eb("t.state", "in", ["claimed", "running"]), eb("t.env_id", "in", eb.selectFrom("build_envs").select("id").where("kind", "=", "kubernetes") as never)]);
   const [envs, runs, tasks] = await db.together(async () => await Promise.all([
     q.all(q.k.selectFrom("build_envs as e").select(ENV_COLUMNS).where("e.kind", "=", "kubernetes").orderBy("e.id"), { label: "build.loadEnvPass" }),
     kube ? q.all(q.k.selectFrom("build_pod_runs").selectAll().orderBy("task_id"), { label: "build.loadEnvPass" }) : Promise.resolve([] as PodRun[]),
     kube ? q.all(q.k.selectFrom("build_tasks as t").select((eb) => [...TASK_COLUMNS, hasPatchExpr(eb)])
-      .where((eb) => eb.or([eb("t.id", "in", eb.selectFrom("build_pod_runs").select("task_id")), eb.and([eb("t.state", "in", ["claimed", "running"]), eb("t.env_id", "in", eb.selectFrom("build_envs").select("id").where("kind", "=", "kubernetes") as never)])]))
+      .where((eb) => eb.or([eb("t.id", "in", eb.selectFrom("build_pod_runs").select("task_id")), openOnKube(eb)]))
       .orderBy("t.id"), { label: "build.loadEnvPass" }) : Promise.resolve([] as TaskDbRow[]),
   ]));
   const records = (tasks as TaskDbRow[]).map(toTask);
@@ -74,11 +92,15 @@ export async function loadEnvPass(db: Db, kind: "kubernetes" | "workspace"): Pro
   for (const t of records) {
     if (t.envId && (t.state === "claimed" || t.state === "running")) {
       const row: RunningRow = { id: t.id, env_id: t.envId, step: t.step, repo: t.repo, number: t.number, plan: JSON.stringify(t.plan), results: JSON.stringify(t.results), started_at: t.startedAt, claimed_at: t.claimedAt };
-      (open.get(t.envId) ?? open.set(t.envId, []).get(t.envId)!).push(toEnvTask(row));
+      (open.get(t.envId) ?? open.set(t.envId, []).get(t.envId)!).push(toEnvTask(row, null, true));
     }
   }
   const reservations = (runs as PodRun[]).filter((r) => r.node !== null).map((r) => ({ node: r.node!, cpuM: Number(r.reserved_cpu_m ?? 0), memBytes: Number(r.reserved_mem_bytes ?? 0) }));
-  return { envs: (envs as EnvDbRow[]).map((e) => toEnv(e, open.get(e.id) ?? [], nowMs)), tasks: byEnv, reservations };
+  const held = (runs as PodRun[]).map((r) => ({
+    envId: r.env_id, pod: r.pod, cpuM: Number(r.reserved_cpu_m ?? 0), memBytes: Number(r.reserved_mem_bytes ?? 0),
+    limCpuM: r.reserved_lim_cpu_m === null ? null : Number(r.reserved_lim_cpu_m), limMemBytes: r.reserved_lim_mem_bytes === null ? null : Number(r.reserved_lim_mem_bytes),
+  }));
+  return { envs: (envs as EnvDbRow[]).map((e) => toEnv(e, open.get(e.id) ?? [], nowMs)), tasks: byEnv, reservations, runs: held };
 }
 
 /** Inserts a pod run (for callers that do not claim through `claimRun`) and returns it. 1 statement. */
@@ -147,4 +169,11 @@ export async function reportKubeEnv(db: Db, r: { id: string; caps: unknown; slot
       confidential_online_at: eb.case().when(eb.and([eb("confidential", "=", 1), eb("enabled", "=", 1), eb("confidential_online_at", "is", null)])).then(r.at).else(eb.ref("confidential_online_at")).end(),
     } : {}),
   })).where("id", "=", r.id));
+}
+
+/** Stores the workspace pool size the launcher derived from cluster capacity (null: the `workspaceSlots` setting); writes only a change. 1 statement. */
+export async function reportWorkspaceSlots(db: Db, id: string, slots: number | null): Promise<void> {
+  const q = queryDb(db);
+  await q.run(q.k.updateTable("build_envs").set({ reported_workspace_slots: slots })
+    .where("id", "=", id).where((eb) => slots === null ? eb("reported_workspace_slots", "is not", null) : eb.or([eb("reported_workspace_slots", "is", null), eb("reported_workspace_slots", "!=", slots)])));
 }

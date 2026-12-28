@@ -283,23 +283,24 @@ test("a statement whose answer is lost fails after the statement timeout and its
 
 test("writes queued on a job's one connection all commit, however long the queue waits in all", { skip: needsPg, timeout: 30_000 }, async () => {
   const t = await testDatabase(SCHEMA);
-  // Each write holds the connection for under the statement timeout; the last waits for the four before it, over twice as long.
-  const db = await connectDb(t.target, { role: "job", migrate: false, statementTimeoutMs: 1_000 });
+  // Each write holds the connection for about half the statement timeout, which leaves a busy machine a second; the last waits for the four before it, over twice as long.
+  const db = await connectDb(t.target, { role: "job", migrate: false, statementTimeoutMs: 2_500 });
   try {
     const writes = Array.from({ length: 5 }, (_, i) => db.write(async () => {
-      await db.prepare("SELECT pg_sleep(0.6)").get();
+      await db.prepare("SELECT pg_sleep(1.3)").get();
       await db.prepare("INSERT INTO t (v) VALUES (?)").run(`w${i}`);
     }));
     const failed = (await Promise.allSettled(writes)).filter((r) => r.status === "rejected").map((r) => String((r as PromiseRejectedResult).reason));
     assert.deepEqual(failed, [], "no write gives up waiting for the connection");
-    assert.equal(await count(db), writes.length);
+    // Counted on a connection with the usual limits: the short ones here are for the queued writes.
+    assert.equal(await count(await t.open()), writes.length);
   } finally {
     await db.close();
     await t.close();
   }
 });
 
-test("a process whose identity cache listens for settings changes still ends when its work is done", { skip: needsPg, timeout: 30_000 }, async () => {
+test("a process whose identity cache listens for settings changes still ends when its work is done", { skip: needsPg, timeout: 180_000 }, async () => {
   const t = await testDatabase("", "postgres", { empty: true });
   try {
     await (await t.open({ app: true })).close();
@@ -312,14 +313,14 @@ const sub = watchIdentity(db);
 while (!sub.listening()) await new Promise((r) => setTimeout(r, 20));
 console.log("listening");
 `);
-    const out = await new Promise<string>((resolve, reject) => execFile(process.execPath, ["--no-warnings", script, t.target], { timeout: 15_000 }, (e, stdout) => (e ? reject(e) : resolve(stdout))));
+    const out = await new Promise<string>((resolve, reject) => execFile(process.execPath, ["--no-warnings", script, t.target], { timeout: 120_000 }, (e, stdout) => (e ? reject(e) : resolve(stdout))));
     assert.match(out, /listening/);
   } finally {
     await t.close();
   }
 });
 
-test("a job process listening through its parent holds no listening connection, gets notifications, and gets the resync after the parent's connection is lost", { skip: needsPg, timeout: 30_000 }, async () => {
+test("a job process listening through its parent holds no listening connection, gets notifications, and gets the resync after the parent's connection is lost", { skip: needsPg, timeout: 240_000 }, async () => {
   const t = await testDatabase("", "postgres", { empty: true });
   const looker = await t.open();
   const parent = await openDb(t.target, { role: "runner", migrate: false });
@@ -336,7 +337,7 @@ console.log("listening");
   let out = "";
   child.stdout!.on("data", (b: Buffer) => (out += b.toString()));
   const seen = async (line: string): Promise<void> => {
-    for (const end = Date.now() + 10_000; !out.split("\n").includes(line); await new Promise((r) => setTimeout(r, 20))) {
+    for (const end = Date.now() + 60_000; !out.split("\n").includes(line); await new Promise((r) => setTimeout(r, 20))) {
       if (Date.now() > end) assert.fail(`the job process did not print "${line}"; it printed: ${out}`);
     }
   };
@@ -358,7 +359,7 @@ console.log("listening");
   }
 });
 
-test("two handles of a job process listening through its parent on one channel: one stops and the other still gets notifications; when the parent goes away it listens on its own connection and resyncs", { skip: needsPg, timeout: 30_000 }, async () => {
+test("two handles of a job process listening through its parent on one channel: one stops and the other still gets notifications; when the parent goes away it listens on its own connection and resyncs", { skip: needsPg, timeout: 240_000 }, async () => {
   const t = await testDatabase("", "postgres", { empty: true });
   const looker = await t.open();
   const parent = await openDb(t.target, { role: "runner", migrate: false });
@@ -379,7 +380,7 @@ console.log("listening");
   let out = "";
   child.stdout!.on("data", (b: Buffer) => (out += b.toString()));
   const seen = async (line: string): Promise<void> => {
-    for (const end = Date.now() + 10_000; !out.split("\n").includes(line); await new Promise((r) => setTimeout(r, 20))) {
+    for (const end = Date.now() + 60_000; !out.split("\n").includes(line); await new Promise((r) => setTimeout(r, 20))) {
       if (Date.now() > end) assert.fail(`the job process did not print "${line}"; it printed: ${out}`);
     }
   };

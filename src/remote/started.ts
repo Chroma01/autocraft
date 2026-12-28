@@ -23,7 +23,7 @@ import { canWriteOf, freeSlotsOf, freshReady, isActive, loadView, LOGIN_ROOM_SLA
 import { releaseSkip, skipsRunner, type Cand } from "./cands.ts";
 import { HARNESS_EFFORT, meetsEffort } from "./mode.ts";
 import type { HarnessId } from "./protocol.ts";
-import { slotsOf } from "./interactive-slots.ts";
+import { slotsOf, takesEverything } from "./interactive-slots.ts";
 
 /** How long after its last status an owner's Task Runner still holds their started work for the taker rule (holdsWork). */
 export const OWNER_GONE_MS = scaled(10 * 60_000);
@@ -211,13 +211,14 @@ export function poolHasRoom(v: RemoteView, c: PoolCall, o: { exceptToken?: numbe
 
 /**
  * Whether another user's Interactive slot has room for an interactive call now: a fresh, ready runner of a user other than
- * `exceptLogin` (the call's fallback login) that runs an interactive lane (HelperStatus.interactiveLane) and would claim the call
- * (claimsShared), while the user's Interactive slots exceed their interactive leases. A call `picker` picked goes to that user alone.
+ * `exceptLogin` (the call's fallback login, or the claiming user) that runs an interactive lane (HelperStatus.interactiveLane) and
+ * would claim the call (claimsShared), while the user's Interactive slots exceed their interactive leases. A call `picker` picked
+ * goes to that user alone. With `shared`, only runners whose user's settings take everything (takesEverything) count.
  */
-export function interactivePoolHasRoom(v: RemoteView, c: PoolCall, exceptLogin: string, picker: string | null = null): boolean {
+export function interactivePoolHasRoom(v: RemoteView, c: PoolCall, exceptLogin: string, picker: string | null = null, o: { shared?: boolean } = {}): boolean {
   const canWrite = canWriteOf(v.snapshot), self = exceptLogin.toLowerCase();
   const room = (login: string, role: string): number =>
     slotsOf(settingsOf(v.snapshot, login), role) - (v.snapshot.leasedByLogin.get(login.toLowerCase())?.interactive ?? 0);
   return takersIn(v).some((r) => r.login.toLowerCase() !== self && (!picker || r.login.toLowerCase() === picker) && r.row.interactiveLane === true
-    && claimsShared(v, r, c, canWrite) && room(r.login, r.role) > 0);
+    && (!o.shared || takesEverything(settingsOf(v.snapshot, r.login))) && claimsShared(v, r, c, canWrite) && room(r.login, r.role) > 0);
 }

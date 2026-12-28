@@ -1,16 +1,24 @@
 // Mock of the new core's dashboard API: a few items in different states, and a request call that answers with a confirmation line.
 import type { Api } from "../client";
+import { MOCK_HOME, MOCK_USERS } from "./fixtures";
 import { nowMs } from "../../lib/format";
 import { mockRole } from "./mockApi";
-import { parseItemQuery, PRESETS } from "../../../../src/core/item-query.ts";
-import type { CostResponse, HeadlineResponse, HomeResponse, RatesResponse, SpendTotals, ItemEntry, ItemEventsResponse, ItemResponse, ItemsResponse, ItemsRow, CarFeedEntry, QueueCarShape, QueueCheckShape, QueueEntryShape, QueueResponse, QuestionShape, RequestResult, RowFacts, ViewLabel } from "../v2";
+import { parseItemQuery, PRESETS, updatedRange } from "../../../../src/core/item-query.ts";
+import type { CostResponse, HeadlineResponse, HomeResponse, OverviewResponse, RatesResponse, SpendTotals, ItemEntry, ItemEventsResponse, ItemResponse, ItemsResponse, ItemsRow, CarFeedEntry, CarLanding, QueueCarShape, QueueCheckShape, QueueEntryShape, QueueResponse, QuestionShape, RequestResult, RowFacts, ViewLabel } from "../v2";
 
 const wait = <T,>(v: T, ms = 60) => new Promise<T>((r) => setTimeout(() => r(structuredClone(v)), ms));
 const LABELS: ViewLabel[] = ["Not started", "Working", "Waiting for author", "Waiting", "Needs answer", "On hold", "Backlog", "Merged", "Closed"];
 
 const question: QuestionShape = {
-  id: 7, kind: "decision", text: "The review found one blocking problem in src/parse.ts: the new branch never reads the trailing byte.",
+  id: 7, askedAt: "2026-11-29T01:00:00Z", kind: "decision", text: "The review found one blocking problem in src/parse.ts: the new branch never reads the trailing byte.",
   yesRuns: [{ word: "fix", parts: null }, { word: "merge", fullReview: false }], yesLine: "Fix the parser, then merge it when CI is green.", options: [],
+};
+/** The question of a planned issue's plan: words that are no command change the plan at once. */
+const planQuestion: QuestionShape = {
+  id: 9, askedAt: "2026-11-29T03:00:00Z", kind: "recommendation", text: "Plan revision 2 is ready (size S). Implement it as planned? Or reply with changes to the plan.",
+  yesRuns: [{ word: "implement", thenMerge: false }], yesLine: "Implement plan revision 2.",
+  options: [{ label: "Implement", commands: [{ word: "implement", thenMerge: false }] }, { label: "Implement and merge", commands: [{ word: "implement", thenMerge: true }] }, { label: "Backlog", commands: [{ word: "backlog" }] }, { label: "Close", commands: [{ word: "close" }] }],
+  planFeedback: true,
 };
 const base = { head: null, goal: null, fullReview: false, weight: 5, people: { startedBy: null, approvedBy: null, heldBy: null, answeredBy: null }, queue: null, task: null, delayed: false };
 const rowFacts = { priority: null, size: null, ci: null, comments: 0, reactions: 0, discord: 0, linked: null, labels: [] as string[], team: false, asksYou: false, waitsForRunner: false, duplicate: false };
@@ -22,13 +30,15 @@ const task = (id: number, kind: "review" | "implement" | "ci-fix" | "fix", runne
 const rows: ItemsRow[] = [
   row("photocraft", 12031, "pr", "Fix trailing byte in the PNG chunk reader", "mira", { state: "asking" as never, label: "Needs answer", line: "Needs an answer: fix the parser, then merge it when CI is green.", question, people: { ...base.people, startedBy: "mira" } },
     { asksYou: true, priority: "P1", size: "S", ci: "green", comments: 6, reactions: 2, discord: 3, linked: 12029, labels: ["bug", "png"], updatedAt: "2026-11-29T10:31:00Z" }),
+  row("designcraft", 1497, "issue", "CSV export has no header row", "ana", { state: "asking" as never, label: "Needs answer", goal: "review", line: "Needs an answer: implement plan revision 2.", question: planQuestion, people: { ...base.people, startedBy: "mira" } },
+    { asksYou: true, priority: "P2", comments: 2, labels: ["export"], updatedAt: "2026-11-29T10:25:00Z" }),
   row("photocraft", 12040, "pr", "Add a crop tool shortcut", "lee", { state: "working" as never, label: "Working", line: "mira's Task Runner is reviewing 3f2a1c0", task: task(3, "review", "mira") },
     { priority: "P3", size: "S", ci: "pending", comments: 1, labels: ["enhancement"], team: true, updatedAt: "2026-11-29T10:20:00Z" }),
   row("designcraft", 1484, "issue", "Palette export loses alpha", "sam", { label: "Not started", line: "Not started. Say review, implement or merge to start it." },
     { priority: "P2", comments: 4, reactions: 7, discord: 1, labels: ["bug", "export", "color", "needs-repro"], updatedAt: "2026-11-29T09:58:00Z" }),
   row("photocraft", 12025, "pr", "Rework layer blending", "jo", { state: "parked" as never, label: "Waiting", delayed: true, line: "Waiting for mira's Task Runner (offline since 11-23 14:02)", task: task(4, "review", "mira") },
     { waitsForRunner: true, priority: "P2", size: "L", ci: "green", comments: 12, reactions: 1, labels: ["rendering"], team: true, updatedAt: "2026-11-29T09:40:00Z" }),
-  row("craft-libs", 902, "pr", "Bump the image decoder to 0.25 and drop the vendored copy", "david", { state: "merging" as never, label: "Working", line: "Waiting for CI on car 2 (#131) (3 of 5 checks running); ends when the checks settle.", queue: { place: 2, of: 5, batch: 41, car: { index: 2, of: 3, minutesLeft: 10, pr: { number: 131, url: "https://github.com/storytold/craft-libs/pull/131" } } } },
+  row("craft-libs", 902, "pr", "Bump the image decoder to 0.25 and drop the vendored copy", "david", { state: "merging" as never, label: "Working", line: "Waiting for CI on car 2 (#131) (3 of 5 checks running); ends when the checks settle.", queue: { place: 2, of: 5, batch: 41, car: { index: 2, of: 3, minutesLeft: 10, pr: { number: 131, url: "https://github.com/acme/craft-libs/pull/131" } } } },
     { priority: "P1", size: "M", ci: "pending", comments: 2, linked: 897, labels: ["dependencies"], team: true, updatedAt: "2026-11-29T09:31:00Z" }),
   row("texturecraft", 861, "pr", "Normal map baking leaves seams on mirrored UVs", "rin", { state: "author" as never, label: "Waiting for author", line: "Waiting for rin: the review asks for a test scene that shows the seam." },
     { priority: "P2", size: "M", ci: "red", comments: 5, labels: ["bug", "baking"], updatedAt: "2026-11-29T09:12:00Z" }),
@@ -44,6 +54,10 @@ const rows: ItemsRow[] = [
     { priority: "P2", size: "S", ci: "red", comments: 3, linked: 11990, labels: ["export"], updatedAt: "2026-11-28T17:30:00Z" }),
   row("texturecraft", 858, "pr", "Draft: procedural noise node graph", "rin", { label: "Not started", line: "Not started. Say review, implement or merge to start it." },
     { size: "XL", draft: true, updatedAt: "2026-11-28T15:12:00Z" }),
+  row("font-preview-service", 44, "pr", "Render previews of variable fonts at their default axes", "noor", { label: "Not started", line: "Not started. Say review, implement or merge to start it." },
+    { priority: "P3", size: "S", ci: "green", comments: 1, labels: ["preview"], updatedAt: "2026-11-28T14:05:00Z" }),
+  row("craft-anything", 73, "issue", "Sandbox loses its scratch files on restart", "kai", { label: "Not started", line: "Not started. Say review, implement or merge to start it." },
+    { priority: "P3", comments: 2, labels: ["bug"], updatedAt: "2026-11-28T12:40:00Z" }),
 ];
 const GH_BODY = `The chunk reader stops one byte short when a chunk ends exactly on a buffer boundary, so the CRC check reads the next chunk's length byte.
 
@@ -78,11 +92,37 @@ const PLAN: NonNullable<ItemResponse["plan"]> = {
   },
 };
 
+const MOCK_RUNNERS: NonNullable<ItemResponse["runners"]> = [
+  { task: 7, kind: "review", since: "2026-11-29T09:10:00Z", login: "dylan", place: "shared", takes: false, why: "reserved", text: "dylan (shared Task Runner): its free slots are held for tasks starting on it; 40 slots, 14 free, 26 leased (0 background), 14 runs bound without a call; Max calls at once 20, 10 leased" },
+  { task: 7, kind: "review", since: "2026-11-29T09:10:00Z", login: "aiden", place: "shared", takes: false, why: "manual-only", text: "aiden (shared Task Runner): set to Manual only" },
+  { task: 7, kind: "review", since: "2026-11-29T09:10:00Z", login: "ben", place: "shared", takes: false, why: "version", text: "ben (shared Task Runner): its Task Runner is too old for workspace sessions: update it; laptop: helper too old for workspace sessions (1.3.2)" },
+  { task: 7, kind: "review", since: "2026-11-29T09:10:00Z", login: "mira", place: "approver", takes: false, why: "offline", text: "mira (approver's Task Runner): offline" },
+];
+
+/** An issue's investigation of its bug as the item page shows it. */
+const INVESTIGATION: NonNullable<ItemResponse["investigation"]> = {
+  taskId: 4101, head: "9c0d1e2f",
+  investigation: {
+    verdict: "confirmed",
+    reproduction: [{ command: "cargo test -p export csv_header", output: "thread 'csv_header' panicked: assertion failed: first line is the header\n  left: \"1,2\"\n right: \"a,b\"" }],
+    rootCause: { text: "The CSV writer starts at the first row and never writes the column names.", locations: [{ file: "src/export/csv.rs", line: 42, evidence: "write_rows iterates rows only; nothing writes table.columns." }] },
+    test: { path: "tests/it/export.rs", content: "#[test]\nfn csv_header() {\n    let out = export_csv(&table(&[\"a\", \"b\"], &[[1, 2]]));\n    assert_eq!(out.lines().next(), Some(\"a,b\"));\n}", command: "cargo test -p export csv_header", output: "test csv_header ... FAILED" },
+    fix: "Write the header from the column names before the first row in the CSV writer.",
+  },
+};
+
+/** Whether the signed-in mock user may act on the repo's items: an operator anywhere, others where they may run work. */
+const mayAct = (repo: string): boolean => mockRole() === "operator" || MOCK_USERS[mockRole()].runRepos.includes(repo);
+
 const detail = (r: ItemsRow): ItemResponse => ({
-  ...r, head: r.kind === "pr" ? "3f2a1c0" : null, parts: [{ n: 1, title: "Read the trailing byte", state: "planned" }, { n: 2, title: "Add a regression test", state: "planned" }] as never, link: null, canAct: mockRole() !== "viewer", heldOutside: r.item.number === 12040,
-  plan: r.kind === "issue" ? PLAN : null, planned: r.kind === "issue",
-  // One item of each composer state: a runner of the sender's own, other users' Interactive slots all in use, and none. Viewers get none.
-  talk: mockRole() === "viewer" ? null : r.item.number === 12025 ? { state: "none", changes: false } : r.item.number === 12040 ? { state: "busy", ahead: 3, changes: false } : { state: "own", changes: true },
+  ...r, head: r.kind === "pr" ? "3f2a1c0" : null, parts: [{ n: 1, title: "Read the trailing byte", state: "planned" }, { n: 2, title: "Add a regression test", state: "planned" }] as never, link: null, canAct: mayAct(r.item.repo), heldOutside: r.item.number === 12040,
+  plan: r.kind === "issue" ? PLAN : null, planned: r.kind === "issue", investigation: r.kind === "issue" ? INVESTIGATION : null,
+  breaks: r.kind === "pr" ? [{ consumer: "photocraft", uses: 12 }] : [], reassign: null,
+  wait: r.label === "Waiting" ? { text: "Waiting for a build pod: #7 of 31, all 80 busy.", order: !mayAct(r.item.repo) ? null : "Order: priority -5, waited 40 min." } : null,
+  // One item of each composer state: a runner of the sender's own, other users' Interactive slots all in use, and none. Someone who may not act on the repo gets none.
+  talk: !mayAct(r.item.repo) ? null : r.item.number === 12025 ? { state: "none", changes: false } : r.item.number === 12040 ? { state: "busy", ahead: 3, changes: false } : { state: "own", changes: true },
+  // Staff see why each Task Runner does or does not take a queued task: one item whose review waits for a runner.
+  ...(mayAct(r.item.repo) && r.item.number === 12025 && { runners: MOCK_RUNNERS }),
   duplicates: r.item.number === 12031 ? [
     { item: { repo: "photocraft", number: 11987 }, kind: "pr", title: "PNG reader drops the last byte of a chunk", state: "open", draft: false, main: true },
     { item: { repo: "photocraft", number: 12044 }, kind: "pr", title: "Fix off-by-one in chunk length", state: "closed", draft: false, main: false },
@@ -128,9 +168,19 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
     v2: {
       enabled: () => wait({ on: true }, 10),
       items: (q) => {
-        // The mock applies the label and the search's words; qualifiers are the server's (src/data/views/core-query.ts).
-        const words = q.q ? parseItemQuery(q.q).text.toLowerCase() : "";
-        const shown = rows.filter((r) => (!q.label || r.label === q.label) && (!words || `${r.item.repo}#${r.item.number} ${r.title}`.toLowerCase().includes(words)));
+        // The mock applies the label, the search's words, `updated:` and `sort:activity`; the other qualifiers are the server's (src/data/views/core-query.ts).
+        const query = q.q ? parseItemQuery(q.q) : null;
+        const words = query ? query.text.toLowerCase() : "";
+        const inRange = (at: string | null, v: string) => {
+          const { gte, lt } = updatedRange(v);
+          return at !== null && (!gte || at >= gte) && (!lt || at < lt);
+        };
+        const updated = (r: ItemsRow) => (query?.terms ?? []).every((t) => t.key !== "updated" || t.values.some((v) => inRange(r.updatedAt, v)) !== t.not);
+        const shown = rows.filter((r) => (!q.label || r.label === q.label) && (!words || `${r.item.repo}#${r.item.number} ${r.title}`.toLowerCase().includes(words)) && updated(r));
+        if (query?.sort.by === "activity") {
+          const dir = query.sort.asc ? 1 : -1;
+          shown.sort((a, b) => dir * (a.updatedAt ?? "").localeCompare(b.updatedAt ?? "") || a.item.repo.localeCompare(b.item.repo) || b.item.number - a.item.number);
+        }
         const presets = Object.fromEntries(PRESETS.map((p) => [p.id, p.id === "needs" ? rows.filter((r) => r.question).length : rows.length]));
         return wait<ItemsResponse>({ rows: shown, counts, presets, unknown: [], repos: [...new Set(rows.map((r) => r.item.repo))], next: null });
       },
@@ -155,6 +205,7 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
         return wait<ItemEventsResponse>({ item: { repo, number }, entries, older: !before && cut > 0 ? "older" : null, cost: all.reduce((s, e) => s + (e.cost ?? 0), 0) });
       },
       notesRead: () => wait({ read: 0 }),
+      reassign: (_repo, _number, body) => wait({ line: `${body.to} now has the decision.`, item: null }),
       withdraw: (_repo, _number, key) => {
         const i = LOG.findIndex((e) => e.kind === "said" && e.key === key);
         const e = LOG[i];
@@ -169,6 +220,7 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
       statsHeadline: (days) => wait(mockHeadline(days)),
       statsCost: (days) => (mockRole() === "viewer" ? Promise.reject(new Error("operators and maintainers only")) : wait(mockCost(days))),
       statsRates: (window) => wait(mockRates(window)),
+      overview: () => wait(mockOverview(mockRole() !== "viewer")),
       request: (b) => {
         const text = b.text.trim();
         // Mock: a message containing "fail" shows the failed send.
@@ -183,8 +235,9 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
   };
 }
 
-// The merge queue: craft-libs with three stacked cars (the bottom one green and landing, one running, one building), four PRs waiting
-// for company, one ejected PR and two landed cars; photocraft and designcraft have nothing queued.
+// The merge queue: craft-libs with four stacked cars (the bottom one green and landing, one running, one red, one built on the red one),
+// PRs waiting for company, one ejected PR and two landed cars; photocraft with two running cars and a PR waiting for the next one;
+// designcraft has nothing queued.
 const QUEUE_PRS: [number, string, string][] = [
   [902, "Bump the image decoder to 0.25 and drop the vendored copy", "david"], [911, "Share one glyph cache between text layers", "mira"],
   [915, "Fix the colour profile lookup on big-endian hosts", "lee"], [918, "Add a fast path for opaque blits", "jo"],
@@ -198,36 +251,56 @@ function queueMock(): QueueResponse {
   const entry = (i: number): QueueEntryShape => {
     const [number, title, author] = QUEUE_PRS[i]!;
     return { title, author, url: null, githubState: "open", draft: false, createdAt: iso(-600), updatedAt: iso(-20), item: { repo: "craft-libs", number }, place: i + 1,
-      approver: "mira", weight: 5, head: "4c1d2e0", batch: null, redMain: false, line: "In the merge queue", label: "Working", delayed: false, refused: null };
+      approver: (["ochre-fox", "mira", null, "kiri-n"] as const)[i % 4] ?? null, weight: 5, head: "4c1d2e0", batch: null, redMain: false,
+      alone: number === 927 ? ["its head 4c1d2e0 failed in car 38"] : [], line: "In the merge queue", label: "Working", delayed: false, refused: null };
   };
-  const chk = (name: string, state: QueueCheckShape["state"], startMin: number | null, endMin: number | null, role: QueueCheckShape["role"] = "required", url: string | null = `https://github.com/example/craft-libs/actions/runs/${name.length}`): QueueCheckShape =>
+  const chkIn = (repo: string) => (name: string, state: QueueCheckShape["state"], startMin: number | null, endMin: number | null, role: QueueCheckShape["role"] = "required", url: string | null = `https://github.com/example/${repo}/actions/runs/${name.length}`): QueueCheckShape =>
     ({ name, role, state, startedAt: startMin === null ? null : iso(startMin), completedAt: endMin === null ? null : iso(endMin), url });
+  const chk = chkIn("craft-libs"), photoChk = chkIn("photocraft");
   const ev = (min: number, kind: CarFeedEntry["kind"], x: Partial<CarFeedEntry> = {}): CarFeedEntry => ({ at: iso(min), kind, number: null, text: null, from: null, ...x });
-  const base = (id: number, index: number, phase: QueueCarShape["phase"], members: number[], openedMin: number, ciMin: number | null) => ({
-    id, index, of: 4, state: phase === "building" ? "checking" : "open", phase, pr: phase === "building" ? null : 4400 + id, prUrl: phase === "building" ? null : `https://github.com/example/craft-libs/pull/${4400 + id}`,
+  const lands = (fromMin: number, atMin: number, lateMin: number, via: [string, number, string] | null = null): CarLanding =>
+    ({ from: iso(fromMin), at: iso(atMin), late: iso(lateMin), last: via?.[2] ?? null, via: via && { name: via[0], at: iso(via[1]) }, cars: 20 });
+  const base = (id: number, index: number, phase: QueueCarShape["phase"], members: number[], openedMin: number, ciMin: number | null, repo = "craft-libs") => ({
+    id, index, of: 4, state: phase === "building" ? "checking" : "open", phase, pr: phase === "building" ? null : 4400 + id, prUrl: phase === "building" ? null : `https://github.com/example/${repo}/pull/${4400 + id}`,
     members, minutesLeft: null, ciEndsAt: ciMin === null ? null : iso(ciMin + 24), failedJob: null as string | null, openedAt: iso(openedMin), ciStartedAt: ciMin === null ? null : iso(ciMin),
+    alone: null as string | null,
   });
   const cars: QueueCarShape[] = [
     { ...base(41, 1, "green", [902, 911, 915], -28, -25), checks: [chk("AutoCraft CI", "passed", -25, -3, "required", "/ci/47/log"), chk("CodeQL", "passed", -25, -9), chk("Lockfile", "passed", -25, -20, "optional")],
-      wait: { kind: "green" }, waitText: "green; it lands next", feed: [ev(-28, "opened"), ev(-25, "ci-started")] },
+      wait: { kind: "green" }, waitText: "green; it lands next", feed: [ev(-28, "opened"), ev(-25, "ci-started")], lands: lands(-25, 1, 2) },
     { ...base(42, 2, "running", [918, 920], -12, -9), checks: [chk("AutoCraft CI", "running", -9, null, "required", "/ci/48/log"), chk("CodeQL", "passed", -9, -2), chk("Analyze", "passed", -9, -3), chk("Docs", "skipped", -9, -8), chk("Lockfile", "pending", null, null, "optional")],
-      wait: { kind: "checks", pending: ["AutoCraft CI"] }, waitText: "waiting for AutoCraft CI; checks: 2 of 5 passed, 2 running", feed: [ev(-12, "opened"), ev(-9, "ci-started"), ev(-6, "left", { number: 919, text: "it was closed" })] },
+      wait: { kind: "checks", pending: ["AutoCraft CI"] }, waitText: "waiting for AutoCraft CI; checks: 2 of 5 passed, 2 running", feed: [ev(-12, "opened"), ev(-9, "ci-started"), ev(-6, "left", { number: 919, text: "it was closed" })], lands: lands(-9, 14, 21, ["AutoCraft CI", 9, "gate"]) },
     { ...base(43, 3, "fixing", [923, 925], -50, -46), failedJob: "docs (scorecard)", checks: [chk("AutoCraft CI", "failed", -46, -30, "required", "/ci/46/log"), chk("CodeQL", "passed", -46, -38)],
-      wait: { kind: "fixing", job: "docs (scorecard)", task: 51234 }, waitText: "docs (scorecard) failed with no PR named in the log; a model triages it in task #51234", feed: [ev(-50, "opened"), ev(-46, "ci-started"), ev(-30, "failed", { text: "docs (scorecard)" })] },
-    { ...base(44, 4, "building", [927], -3, null), checks: [], wait: { kind: "building", note: null }, waitText: "building the car", feed: [ev(-3, "opened")] },
+      wait: { kind: "fixing", job: "docs (scorecard)", task: 51234 }, waitText: "docs (scorecard) failed with no PR named in the log; a model triages it in task #51234", feed: [ev(-50, "opened"), ev(-46, "ci-started"), ev(-30, "failed", { text: "docs (scorecard)" })], lands: null },
+    { ...base(44, 4, "building", [927], -3, null), alone: "its head 4c1d2e0 failed in car 38", checks: [], wait: { kind: "building", note: null }, waitText: "building the car", feed: [ev(-3, "opened")], lands: null },
+  ];
+  const photo = (number: number, title: string, place: number): QueueEntryShape => ({ ...entry(place), title, item: { repo: "photocraft", number }, place });
+  const photoCars: QueueCarShape[] = [
+    { ...base(61, 1, "running", [20076, 19963], -6, -4, "photocraft"), of: 2, checks: [photoChk("Workspace / build", "running", -4, null), photoChk("Workspace / test", "pending", null, null)],
+      wait: { kind: "checks", pending: ["Workspace / build", "Workspace / test"] }, waitText: "waiting for Workspace / build, Workspace / test", feed: [ev(-6, "opened"), ev(-4, "ci-started")],
+      lands: lands(-4, 21, 27, ["Workspace / build", 12, "Workspace / test"]) },
+    { ...base(62, 2, "running", [18849, 20074], -5, -3, "photocraft"), of: 2, checks: [], wait: { kind: "no-report", until: iso(12) }, waitText: "no check has reported yet", feed: [ev(-5, "opened"), ev(-3, "ci-started")],
+      lands: lands(-3, 24, 31) },
   ];
   return { repos: [
     { repo: "craft-libs", entries: QUEUE_PRS.map((_, i) => entry(i)),
       cars,
       wait: { kind: "quiet", until: iso(2) },
+      next: { leaves: iso(2), at: null, late: null, waits: "quiet", cars: 20 },
       ejected: [{ item: { repo: "craft-libs", number: 897 }, title: "Inline the row filter in the PNG encoder", at: iso(-95), reason: "Its car failed in test (ubuntu): png::filters::paeth_roundtrip, and the same car without it passed" }],
       landed: [
         { id: 40, pr: 4440, prUrl: "https://github.com/example/craft-libs/pull/4440", at: iso(-70), members: [{ item: { repo: "craft-libs", number: 889 }, title: "Cache the parsed font tables" }, { item: { repo: "craft-libs", number: 893 }, title: "Clamp the blur radius to the image size" }],
           feed: [ev(-100, "opened"), ev(-96, "ci-started"), ev(-72, "failed", { text: "test (ubuntu)" }), ev(-71, "rerun"), ev(-70, "landed")] },
         { id: 39, pr: 4439, prUrl: "https://github.com/example/craft-libs/pull/4439", at: iso(-140), members: [{ item: { repo: "craft-libs", number: 885 }, title: "Drop the unused SIMD feature flag" }], feed: [ev(-165, "opened"), ev(-160, "ci-started"), ev(-140, "landed")] },
       ] },
-    { repo: "photocraft", entries: [], cars: [], wait: null, ejected: [], landed: [] },
-    { repo: "designcraft", entries: [], cars: [], wait: null, ejected: [], landed: [] },
+    { repo: "photocraft",
+      entries: [photo(20076, "Show embedded History in File Info", 1), photo(19963, "Marquee: Ctrl+Shift inside a selection", 2), photo(18849, "View, Show, Slices starts off with fresh settings", 3),
+        photo(20074, "Limit matched locations to the destination canvas", 4), photo(20147, "Show names beside icons in collapsed panel columns", 5)],
+      cars: photoCars,
+      wait: { kind: "slots", until: null },
+      next: { leaves: iso(21), at: iso(48), late: iso(57), waits: "slots", cars: 20 },
+      ejected: [], landed: [] },
+    { repo: "designcraft", entries: [], cars: [], wait: null, next: null, ejected: [], landed: [] },
   ] };
 }
 
@@ -247,6 +320,8 @@ function mockHeadline(days: number): HeadlineResponse {
   return { now: new Date().toISOString(), days, from: new Date(start).toISOString(), perDay, merged: ours + perDay.reduce((a, d) => a + d.others, 0), mergedOurs: ours, reviewed: 14 * days, implemented: 3 * days, backlog: 25_308, backlogChange: days === 7 ? -38 : 21 };
 }
 
+const MOCK_STEPS = [["review", "Review", 0.41], ["fixup", "Fix-up", 0.27], ["implement", "Implement", 0.18], ["premerge", "Pre-merge check", 0.08], ["read", "Read a message", 0.04], ["triage", "Triage", 0.02]] as const;
+
 function mockCost(days: number): CostResponse {
   const DAY = 86_400_000;
   const start = Math.floor(Date.now() / DAY) * DAY - (days - 1) * DAY;
@@ -257,18 +332,22 @@ function mockCost(days: number): CostResponse {
       m.calls += calls;
       return { model: m.model, usd: Math.round(calls * m.usd * 100) / 100, calls };
     });
-    return { day: new Date(start + i * DAY).toISOString().slice(0, 10), usd: models.reduce((a, m) => a + m.usd, 0), calls: models.reduce((a, m) => a + m.calls, 0), models: models.filter((m) => m.usd > 0).map(({ model, usd }) => ({ model, usd })).sort((a, b) => b.usd - a.usd) };
+    const usd = models.reduce((a, m) => a + m.usd, 0);
+    // That day's spend spread over the steps, with some wobble so the stack changes from day to day.
+    const weights = MOCK_STEPS.map(([, , f], k) => f * wobble(i, k + 4));
+    const w = weights.reduce((a, x) => a + x, 0);
+    const steps = MOCK_STEPS.map(([step], k) => ({ step: step as string, usd: Math.round((usd * weights[k]!) / w * 100) / 100 })).filter((x) => x.usd > 0).sort((a, b) => b.usd - a.usd);
+    return { day: new Date(start + i * DAY).toISOString().slice(0, 10), usd, calls: models.reduce((a, m) => a + m.calls, 0), models: models.filter((m) => m.usd > 0).map(({ model, usd }) => ({ model, usd })).sort((a, b) => b.usd - a.usd), steps };
   });
   const models = perModel.map((m) => ({ model: m.model, ...spend(m.calls, m.usd, m.tok, m.model === "jev-1" ? 12 : 0) }));
   const sum = (rows: SpendTotals[]): SpendTotals => rows.reduce((a, r) => ({ calls: a.calls + r.calls, input: a.input + r.input, output: a.output + r.output, cacheRead: a.cacheRead + r.cacheRead, cacheWrite: a.cacheWrite + r.cacheWrite, usd: a.usd + r.usd, unpriced: a.unpriced + r.unpriced }), { calls: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, usd: 0, unpriced: 0 });
   const total = sum(models);
   const share = (f: number): SpendTotals => ({ calls: Math.round(total.calls * f), input: Math.round(total.input * f), output: Math.round(total.output * f), cacheRead: Math.round(total.cacheRead * f), cacheWrite: Math.round(total.cacheWrite * f), usd: Math.round(total.usd * f * 100) / 100, unpriced: 0 });
-  const steps = [["review", "Review", 0.41], ["fixup", "Fix-up", 0.27], ["implement", "Implement", 0.18], ["premerge", "Pre-merge check", 0.08], ["read", "Read a message", 0.04], ["triage", "Triage", 0.02]] as const;
   const repos = [["photocraft", 0.46], ["designcraft", 0.22], ["craft-libs", 0.17], ["wordcraft", 0.1], [null, 0.05]] as const;
   return {
     now: new Date().toISOString(), days, from: new Date(start).toISOString(), total, perDay,
     models: models.sort((a, b) => b.usd - a.usd),
-    steps: steps.map(([step, title, f]) => ({ step, title, ...share(f) })),
+    steps: MOCK_STEPS.map(([step, title, f]) => ({ step, title, ...share(f) })),
     repos: repos.map(([repo, f]) => ({ repo, ...share(f) })),
   };
 }
@@ -285,5 +364,64 @@ function mockRates(window: "24h" | "7d"): RatesResponse {
       const runs = Math.round(per * (hourly ? 1 : 24) * wobble(i, k));
       return { t: new Date(start + i * step).toISOString(), runs, items: Math.round(runs * (s === "triage" ? 4 : 1)), failed: (i + k) % 7 === 3 ? 1 : 0 };
     }) })),
+  };
+}
+
+/** The Overview page's read (src/dash/api/v2/overview.ts): a day with some merges, a queue on photocraft and one car job stuck queued. */
+function mockOverview(staff: boolean): OverviewResponse {
+  const now = nowMs();
+  const ago = (min: number) => new Date(now - min * 60_000).toISOString();
+  const q = (s: string) => `/items?q=${encodeURIComponent(s)}`;
+  const c = (n: number, link: string | null) => ({ n, link });
+  const slots = (total: number, busy: number, avg1h: number, avg24h: number) => ({ total, busy, avg1h, avg24h });
+  const hours = Array.from({ length: 24 }, (_, i) => ({ hour: new Date(now - (24 - i) * 3_600_000).toISOString(), ours: (i * 7) % 4, others: i % 5 === 0 ? 1 : 0 }));
+  const ours = hours.reduce((n, h) => n + h.ours, 0), others = hours.reduce((n, h) => n + h.others, 0);
+  return {
+    now: new Date(now).toISOString(),
+    capacity: {
+      runners: staff ? c(5, "/connect") : null,
+      slots: staff ? slots(40, 17, 14.2, 9.8) : null,
+      families: staff ? [{ harness: "claude", runners: 4, ...slots(32, 15, 12.6, 8.9) }, { harness: "codex", runners: 1, ...slots(8, 2, 1.6, 0.9) }] : null,
+      waiting: { ...c(3, "/agents"), oldest: ago(7) },
+    },
+    flow: {
+      stuckHours: 2,
+      states: [
+        { state: "working", count: c(17, q("autocraft:running")), oldest: { item: { repo: "photocraft", number: 12031 }, since: ago(95) }, stuck: c(0, q("autocraft:running unmoved:2h")) },
+        { state: "waiting", count: c(42, q("wait:ci,runner,pod,github,author,item,access,paused,backoff,infra")), oldest: { item: { repo: "designcraft", number: 1557 }, since: ago(3100) }, stuck: c(29, q("wait:ci,runner,pod,github,author,item,access,paused,backoff,infra unmoved:2h")) },
+        { state: "asking", count: c(6, q("autocraft:stopped")), oldest: { item: { repo: "photocraft", number: 11980 }, since: ago(1440) }, stuck: c(5, q("autocraft:stopped unmoved:2h")) },
+        { state: "held", count: c(2, q("autocraft:held")), oldest: { item: { repo: "craft-libs", number: 3217 }, since: ago(9000) }, stuck: c(2, q("autocraft:held unmoved:2h")) },
+      ],
+      waits: [
+        { kind: "author", count: c(25, q("wait:author")), oldest: { item: { repo: "designcraft", number: 1557 }, since: ago(3100) }, stuck: c(22, q("wait:author unmoved:2h")) },
+        { kind: "ci", count: c(11, q("wait:ci")), oldest: { item: { repo: "photocraft", number: 12010 }, since: ago(70) }, stuck: c(1, q("wait:ci unmoved:2h")) },
+        { kind: "runner", count: c(6, q("wait:runner")), oldest: { item: { repo: "photocraft", number: 12044 }, since: ago(150) }, stuck: c(6, q("wait:runner unmoved:2h")) },
+      ],
+      stuck: c(34, q("-autocraft:held,backlog unmoved:2h")),
+    },
+    throughput: {
+      hours, merged: { ours: c(ours, "/stats"), others: c(others, "/stats") },
+      repos: [{ repo: "photocraft", ours: ours - 4, others, link: "/items?repo=photocraft&q=is%3Apr%20is%3Amerged%20sort%3Aupdated" }, { repo: "designcraft", ours: 4, others: 0, link: "/items?repo=designcraft&q=is%3Apr%20is%3Amerged%20sort%3Aupdated" }],
+      approvalToMerge: { n: ours, p50: 48.5, p90: 182 },
+      finished: { reviews: 31, fixups: 12, implementations: 4, link: "/agents" },
+    },
+    train: [{
+      repo: "photocraft", link: "/merge-train?repo=photocraft", queued: 6, inCi: 2, minutesLeft: 25,
+      rebuilt: [{ reason: "outside", n: 2 }, { reason: "left", n: 1 }],
+      waitingJobs: [{ car: 812, pr: 12090, name: "build (macos-14)", since: ago(34), url: null }],
+    }],
+    jobWaitMinutes: 10,
+    queues: {
+      tasks: { queued: c(9, "/agents"), running: c(17, "/agents") },
+      jobs: { queued: 4, running: 38, ceiling: staff ? 60 : null },
+      effects: { n: 2, oldest: ago(1) },
+      writeBudget: staff ? [{ identity: "app", owner: MOCK_HOME, used: 212, limit: 500 }, { identity: "user:mira", owner: MOCK_HOME, used: 18, limit: 500 }] : null,
+      failedJobs: [{ step: "review", n: 2, link: "/pipeline?state=failed" }],
+      breakers: [],
+    },
+    service: staff ? {
+      runnerPods: { leader: true, standbys: 1 }, database: { connections: 61, max: 200 }, writerWaitP50Ms: 3, scaleAt: ago(0.2),
+      buildPods: { inUse: 5, slots: 12, link: "/envs" }, workspacePods: { inUse: 3, slots: 8, link: "/workspaces" }, runnerStarted: ago(320),
+    } : null,
   };
 }

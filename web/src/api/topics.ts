@@ -15,6 +15,10 @@ const RULES: [prefix: string, topics: Topic[]][] = [
   // The Stats page's spend and model-call rates come from agent_runs.
   ["v2:stats-", ["agents"]],
   ["v2:", ["core", "items"]],
+  // The Overview reads nearly every queue: items and tasks (core), the mirror's merges, the merge trains, jobs, breakers and limits, the
+  // Task Runners and their calls, build environments and workspaces. Its service numbers come from runner marks no topic moves,
+  // so the page also reads again on a timer.
+  ["v2:overview", ["core", "items", "queue", "jobs", "limits", "remote-helpers", "remote-calls", "agents", "envs", "tasks", "workspaces"]],
   // The merge queue also follows its train: cars, their members and merges (the `queue` topic).
   ["v2:queue", ["core", "items", "queue"]],
   // An item's log also lists AutoCraft's GitHub writes (audit rows), the mirror's comments and its timeline events (trace). While a try
@@ -35,6 +39,8 @@ const RULES: [prefix: string, topics: Topic[]][] = [
   ["discord-account", ["discord-links"]],
   ["repos", ["repos"]],
   ["repo-admin", ["repos", "sync", "settings", "build-features", "envs"]],
+  // A repo's trusted users: their table moves the access topic.
+  ["trusted:", ["access"]],
   ["contributors:", ["items", "settings"]],
   ["access", ["access"]],
   // Making and revoking a token writes an audit row.
@@ -43,9 +49,10 @@ const RULES: [prefix: string, topics: Topic[]][] = [
   ["runners", ["remote-helpers", "access"]],
   ["runner-pending:", ["access"]],
   ["audit:", ["access"]],
-  // Prompts, their revisions and the repos' guidance; the list also says who may edit, which follows access.
+  // Prompts, their revisions and the repos' guidance and review instructions; the list also says who may edit, which follows access.
   ["prompt", ["prompts", "access"]],
   ["guidance:", ["prompts", "access"]],
+  ["review-instructions:", ["prompts", "access"]],
   ["pipeline-state", ["settings", "jobs", "limits", "outside"]],
   ["outside-held", ["outside", "items", "repos"]],
   ["pipeline-jobs:", ["jobs", "usage"]],
@@ -55,6 +62,8 @@ const RULES: [prefix: string, topics: Topic[]][] = [
   ["envs-repos", ["repos"]],
   // The workspace pages read only their own tables; a settled call's output never changes.
   ["workspaces", ["workspaces"]],
+  // The build share also shows the viewer's own limits, which are on the access row.
+  ["workspaces:agent-builds", ["workspaces", "access"]],
   ["workspace:", ["workspaces"]],
   ["workspace-output:", []],
   // The person's own settings: their own changes come back with the write; the repo choices follow tracked repos and access.

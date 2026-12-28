@@ -5,23 +5,35 @@
 // recorded) without asking the session again. Inside a stage, the gate's build tasks are marked read by the stage
 // (src/task/build-check.ts), so only that stage, resumed, gets an ended task back.
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { GateInput, GateResult, SessionReport } from "./contract.ts";
+import type { StageRow } from "../data/task/index.ts";
+import { SAVED_STATE_VERSION } from "../runner/saved-state.ts";
+import { GATE_STAGE_PREFIX, type GateInput, type GateResult, type SessionReport, type TurnCounts } from "./contract.ts";
 
 /** The gate stage of the report call `callId` returned. */
-export const gateStage = (callId: string): string => `gate:${callId}`;
+export const gateStage = (callId: string): string => `${GATE_STAGE_PREFIX}${callId}`;
 
 /** What a gate stage began with: the call that returned the report, the turn it was, the try's counts then, the report and the change. */
 export type GateStageData = {
   call: string;
   turn: number;
-  counts: { refusals: number; reportAsks: number; emptyAsks: number; unusableAsks: number; lintAsks: number };
+  counts: TurnCounts;
   report: SessionReport;
   model?: string;
   input: Omit<GateInput, "task">;
 };
 
-/** A gate stage as the journal has it: its result once the gate returned, else null. */
-export type GateStageRow = { stage: string; data: GateStageData; result: GateResult | null };
+/** A gate stage as the journal has it: its result once the gate returned, else null, and the saved-state version it was written in. */
+export type GateStageRow = { stage: string; data: GateStageData; result: GateResult | null; version: number };
+
+/**
+ * A gate stage row as this build reads it (loadStage returns only rows of OLDEST_READ_VERSION or newer, and throws for a newer
+ * one): a row of the version before SAVED_STATE_VERSION upgraded to the current shape, or null when it cannot be. Kept for one
+ * release: update or drop it when SAVED_STATE_VERSION is raised. At version 1 the shapes of both versions are the same.
+ */
+export function gateStageOf(row: StageRow<unknown, unknown>): GateStageRow | null {
+  if (row.version > SAVED_STATE_VERSION) return null;
+  return { stage: row.stage, data: row.data as GateStageData, result: row.result as GateResult | null, version: row.version };
+}
 
 /** A stage's name across runs, as build tasks record the stage that read them: `<run id>/<stage>`. */
 export const stageRef = (runId: number, stage: string): string => `${runId}/${stage}`;

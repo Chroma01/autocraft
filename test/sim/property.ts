@@ -5,7 +5,7 @@
 // history ends, each open item gets the generator's moves that should end its state (the exit probe): a state none of them
 // ends is a state with no exit. Run as a script, it runs a shard of seeds and prints one JSON line per history.
 import { DatabaseSync } from "node:sqlite";
-import { STATES, WAIT_KINDS, itemId, type ItemKey, type Wait, type WaitKind } from "../../src/item/contract.ts";
+import { AUTO_RULE, STATES, WAIT_KINDS, itemId, type ItemKey, type Wait, type WaitKind } from "../../src/item/contract.ts";
 import { mainWaitViolation } from "../../src/item/sweep.ts";
 import { testDatabase } from "../test-db.ts";
 import { coreSimDeps } from "../core-sim.ts";
@@ -28,7 +28,7 @@ const PROBE_MS = 2 * HOUR;
 export type Finding = {
   seed: number;
   /**
-   * I1–I7, I10, "exit" (a state no generator move ends), "wait-exit" (a wait kind or ref no generator move can end), "reducer" (an
+   * I1–I7, I10, "ask-churn" (a withdrawn question asked again unchanged), "exit" (a state no generator move ends), "wait-exit" (a wait kind or ref no generator move can end), "reducer" (an
    * event not applied), "run", "fork-conflict" (a fork's author asked to resolve a conflict AutoCraft had not failed to resolve
    * twice), the failure classes G1, G4, G9-G12 (check.ts `classFindings`), and on the merge train "train-a" (the default branch
    * moved to a commit with no green run there and new failures against its own failing set) and "train-b" (an ejected culprit's head
@@ -68,7 +68,7 @@ const REF_FORMS: Record<WaitKind, RegExp> = {
   author: /^login:\S+$/,
   item: /^(\S+#\d+|batch:\d+)$/,
   access: /^login:\S+$/,
-  paused: /^(switch:\S+|breaker:\S+|surge|limit:\S+)$/,
+  paused: /^(switch:\S+|breaker:\S+|limit:\S+)$/,
   backoff: /^task:\d+$/,
   infra: /^(workspace|pod|cluster|runner|call|github|network|database|lint)$/,
 };
@@ -76,9 +76,9 @@ const REF_FORMS: Record<WaitKind, RegExp> = {
 type Row = {
   repo: string; number: number; kind: string; state: string; goal: string | null; wait_kind: string | null; wait_ref: string | null;
   wait_since: string | null; wait_until: string | null; wait_detail: string | null; parked_kind: string | null; parked_by: string | null;
-  parked_at: string | null; merge_started_head: string | null; red_main: string | null; updated_at: string;
+  parked_at: string | null; merge_started_head: string | null; merge_head: string | null; merge_paused: string | null; red_main: string | null; updated_at: string;
 };
-const ROW_COLS = ["repo", "number", "kind", "state", "goal", "wait_kind", "wait_ref", "wait_since", "wait_until", "wait_detail", "parked_kind", "parked_by", "parked_at", "merge_started_head", "red_main", "updated_at"] as const;
+const ROW_COLS = ["repo", "number", "kind", "state", "goal", "wait_kind", "wait_ref", "wait_since", "wait_until", "wait_detail", "parked_kind", "parked_by", "parked_at", "merge_started_head", "merge_head", "merge_paused", "red_main", "updated_at"] as const;
 
 /** The checks on one committed row: the state set, I3 (the wait's kind and ref form), I5 (parked, idle's goal) and I7. */
 export function rowViolations(r: Row): { invariant: string; detail: string }[] {
@@ -197,7 +197,7 @@ export async function runHistory(seed: number, o: { train?: boolean; trainPass?:
       const quiet = busy + tasking.filter((p) => p === s.state.process).length <= 1;
       const rows = rdb.prepare(`SELECT ${ROW_COLS.join(", ")} FROM item_state`).all() as Row[];
       const byId = new Map(rows.map((r) => [`${r.repo}#${r.number}`, r]));
-      const live = rdb.prepare("SELECT id, repo, number, pushes FROM tasks WHERE state IN ('queued', 'running')").all() as { id: number; repo: string; number: number; pushes: number }[];
+      const live = rdb.prepare("SELECT id, repo, number, kind, pushes, requested_by FROM tasks WHERE state IN ('queued', 'running')").all() as { id: number; repo: string; number: number; kind: string; pushes: number; requested_by: string | null }[];
       const claimed = new Set((rdb.prepare("SELECT task_id FROM task_runs WHERE ended_at IS NULL").all() as { task_id: number }[]).map((r) => r.task_id));
       // A proposal is an offer beside the workflow: I4 and I5 count only the questions that hold the item.
       const open = (rdb.prepare("SELECT repo, number, cause FROM questions WHERE state = 'open'").all() as { repo: string; number: number; cause: string }[])
@@ -207,7 +207,11 @@ export async function runHistory(seed: number, o: { train?: boolean; trainPass?:
         for (const x of xs) if (p(x)) m.set(`${x.repo}#${x.number}`, (m.get(`${x.repo}#${x.number}`) ?? 0) + 1);
         return m;
       };
-      const liveBy = per(live), pushingBy = per(live, (x) => x.pushes === 1), claimedBy = per(live, (x) => claimed.has(x.id)), openBy = per(open);
+      // A claimed chat runs beside the merge of a PR in the merge queue, so it makes no queued item working (I2).
+      const queued = new Set(rows.filter((r) => (r.merge_head ?? r.merge_paused) !== null).map((r) => itemId(r)));
+      const liveBy = per(live), pushingBy = per(live, (x) => x.pushes === 1), claimedBy = per(live, (x) => claimed.has(x.id) && !(x.kind === "do" && x.pushes === 0 && queued.has(itemId(x)))), openBy = per(open);
+      // A pushing task a person asked for runs beside the item's open question: the item works or waits with it (I4).
+      const askedBy = per(live, (x) => x.pushes === 1 && x.requested_by !== null && x.requested_by !== AUTO_RULE);
       for (const it of s.state.items.values()) {
         const id = itemId(it.key);
         const r = byId.get(id);
@@ -223,7 +227,8 @@ export async function runHistory(seed: number, o: { train?: boolean; trainPass?:
         }
         const cl = claimedBy.get(id) ?? 0, qs = openBy.get(id) ?? 0;
         if ((r.state === "working") !== (cl > 0 || r.merge_started_head !== null)) add({ check: "I2", item: id, detail: r.state === "working" ? "working with no claimed run and no merge call" : `${r.state} with a claimed run or a merge call` });
-        if ((r.state === "asking") !== (qs === 1)) add({ check: "I4", item: id, detail: `${r.state} with ${qs} open questions` });
+        const beside = (r.state === "working" || r.state === "waiting") && qs === 1 && (askedBy.get(id) ?? 0) > 0;
+        if ((r.state === "asking") !== (qs === 1) && !beside) add({ check: "I4", item: id, detail: `${r.state} with ${qs} open questions` });
         if (r.state === "idle" && ((liveBy.get(id) ?? 0) > 0 || qs > 0)) add({ check: "I5", item: id, detail: `idle with ${liveBy.get(id) ?? 0} live tasks and ${qs} open questions` });
         if ((pushingBy.get(id) ?? 0) > 1) add({ check: "I10", item: id, detail: `${pushingBy.get(id)} live pushing tasks` });
         if (quiet && it.state !== "open") add({ check: "I1", item: id, detail: `row ${r.state} while GitHub has the item ${it.state}` });
@@ -246,7 +251,7 @@ export async function runHistory(seed: number, o: { train?: boolean; trainPass?:
         else tasking.splice(tasking.indexOf(process), 1);
       }
     };
-    const steps: CoreSteps = { item: wrap("item"), task: wrap("task"), effects: wrap("effects"), sweep: wrap("sweep") as CoreSteps["sweep"] };
+    const steps: CoreSteps = { item: wrap("item"), task: wrap("task"), merge: wrap("merge"), effects: wrap("effects"), status: wrap("status"), sweep: wrap("sweep") as CoreSteps["sweep"] };
 
     // Each act records its move and is checked after it; steps[0] opens the items.
     const items: ItemKey[] = [];
@@ -369,13 +374,24 @@ export async function runHistory(seed: number, o: { train?: boolean; trainPass?:
     const early = rdb.prepare("SELECT count(*) AS n, min(updated_at) AS at FROM prop_log WHERE updated_at < ?").get(START) as { n: number; at: string | null };
     if (early.n) notes.push(`${early.n} row writes stamped before the simulated start (${early.at}): a wall clock in the core path`);
     for (const q of rdb.prepare("SELECT DISTINCT kind FROM questions").all() as { kind: string }[]) seen.add(`question:${q.kind}`);
-    // I4's second half: no push and no merge while a question of the item is open.
+    // I4's second half: no merge, and no push of AutoCraft's own work, while a question of the item is open. A push of a task a
+    // person asked for (`askedBy`) runs beside it.
     const qs = rdb.prepare("SELECT repo, number, asked_at, answered_at, withdrawn_at FROM questions").all() as { repo: string; number: number; asked_at: string; answered_at: string | null; withdrawn_at: string | null }[];
     for (const w of s.state.writes) {
-      if (!w.item || (w.kind !== "push" && w.kind !== "merge")) continue;
+      if (!w.item || (w.kind !== "push" && w.kind !== "merge") || (w.kind === "push" && w.askedBy !== undefined)) continue;
       const id = itemId(w.item);
       const q = qs.find((x) => `${x.repo}#${x.number}` === id && x.asked_at < w.at && (x.answered_at ?? x.withdrawn_at ?? "9999") > w.at);
       if (q) add({ check: "I4", item: id, detail: `${w.kind} at ${w.at} while a question asked at ${q.asked_at} was open` });
+    }
+    // No ask/withdraw churn: a withdrawn question is not asked again unchanged (kind, words and cause, which names the head, task
+    // and trigger it depends on).
+    {
+      const all = rdb.prepare("SELECT id, repo, number, kind, text, cause, state, asked_at FROM questions ORDER BY repo, number, id").all() as { id: number; repo: string; number: number; kind: string; text: string; cause: string; state: string; asked_at: string }[];
+      for (let i = 1; i < all.length; i++) {
+        const a = all[i - 1]!, b = all[i]!;
+        if (a.repo !== b.repo || a.number !== b.number || a.state !== "withdrawn") continue;
+        if (a.kind === b.kind && a.text === b.text && a.cause === b.cause) add({ check: "ask-churn", item: `${b.repo}#${b.number}`, detail: `question ${a.id} (${a.kind}) was withdrawn and asked again unchanged at ${b.asked_at}` });
+      }
     }
     for (const e of errors) if (e.startsWith("core:")) add({ check: "reducer", detail: e.slice(0, 400) });
     for (const [what, n] of real?.unknown ?? []) notes.push(`the merge mechanics called ${what} ${n} times, which the simulator does not answer`);

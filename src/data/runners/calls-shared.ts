@@ -1,7 +1,7 @@
 // Constants, predicates and caches shared by the call files of the runners module (not exported by index.ts).
 import { createHash } from "node:crypto";
 import type { Expression, SqlBool } from "kysely";
-import type { Db } from "../../db/index.ts";
+import type { Db, WriteOptions } from "../../db/index.ts";
 import { ciEq, greatest, ref, schemaEb, literal, type Eb } from "../../db/kx.ts";
 import { HEARTBEAT_S, PREPARE_MAX_S } from "../../remote/protocol.ts";
 import { scaled } from "../../remote/time-scale.ts";
@@ -86,7 +86,7 @@ export const DROP_COOLOFF_RESET_MS = scaled(24 * 3600_000);
 export const FAILURE_WINDOW_MS = scaled(30 * 60_000);
 
 /** Prompts that judge an item: a lower tier never answers them. */
-const JUDGING = new Set(["task.review.full", "task.review.delta", "task.review.final", "task.review.issue", "task.review.post-merge", "task.push-check", "classify.haiku", "security.verify", "security.fixcheck"]);
+const JUDGING = new Set(["task.review.full", "task.review.delta", "task.review.final", "task.review.issue", "task.investigate", "task.review.post-merge", "task.review.fix-check", "task.push-check", "task.review.resolution", "classify.haiku", "security.verify", "security.fixcheck", "merge.car-read", "merge.line-look"]);
 export const judges = (promptId: string): boolean => JUDGING.has(promptId) || promptId.startsWith("dupes.compare-");
 
 /** The named lock of one login's lease transactions (lowercase). */
@@ -108,10 +108,11 @@ export const DECLARED_CALLS_MAX = 64;
 /**
  * A write under the `calls` domains `locks`. Inside an open write transaction it joins as an undeclared write does: the outer
  * transaction's own lock decides what it waits for, and the calls' rows change by compare-and-set either way; a serializable
- * one takes the domains as it joins (WriteOptions.joinAny), for the counts read under them (a login's picks).
+ * one takes the domains as it joins (WriteOptions.joinAny), for the counts read under them (a login's picks). `pipeline`: on
+ * Postgres its BEGIN and locks go out with its first statement (WriteOptions.pipeline).
  */
-export async function callsWrite<T>(db: Db, locks: readonly string[], fn: () => Promise<T>): Promise<T> {
-  return !locks.length ? await db.write(fn) : await db.write(fn, { locks, joinAny: true });
+export async function callsWrite<T>(db: Db, locks: readonly string[], fn: () => Promise<T>, o: Pick<WriteOptions, "pipeline"> = {}): Promise<T> {
+  return !locks.length ? await db.write(fn, o) : await db.write(fn, { locks, joinAny: true, ...o });
 }
 
 export const sha256hex = (s: string): string => createHash("sha256").update(s).digest("hex");
@@ -190,6 +191,21 @@ export function takeFromQueueCache(db: Db, id: number): void {
   for (const r of calls) if (m === null || r.id > m) m = r.id;
   c.snapshot = { ...c.snapshot, calls, signature: queueSignature(calls.length, m) };
   for (const h of dropHooks) h(db);
+}
+
+/**
+ * The repos a call names for eligibility (write permission, My repos): the list stored with it (`remote_calls.repos`, a discord.*
+ * call's private repos), else the distinct repos of its items and its job's repo. A stored list that does not parse counts as none
+ * stored. Pure.
+ */
+export function callRepos(c: { repos: string | null; refs: readonly { repo: string }[]; repo: string | null }): string[] {
+  if (c.repos !== null) {
+    try {
+      const v = JSON.parse(c.repos) as unknown;
+      if (Array.isArray(v) && v.every((x) => typeof x === "string")) return [...new Set(v as string[])];
+    } catch { /* the items' repos below */ }
+  }
+  return [...new Set([...c.refs.map((i) => i.repo), ...(c.repo ? [c.repo] : [])])];
 }
 
 /** The parsed texts of queued calls by id; they never change. */

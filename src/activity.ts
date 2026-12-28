@@ -2,7 +2,7 @@
 // force-push events of issues and PRs. One query per item, read when the item's head or update time differs from
 // the last read; the item list sync and the checks poll do not carry it.
 import type { Querier } from "./mirror.ts";
-import { ownerOf } from "./owners.ts";
+import { ghRepo } from "./owners.ts";
 import type { Db } from "./db/index.ts";
 import { listActivityDue, saveActivity, type ActivityAttempt, type ActivityRead } from "./data/mirror/index.ts";
 // Local, as in mirror.ts: importing it from github/pr-checks.ts closes an import cycle through mirror.ts.
@@ -88,20 +88,28 @@ export async function syncActivity(db: Db, client: Querier, now: Date = new Date
   const at = now.toISOString();
   let reads: ActivityRead[] = [], attempts: ActivityAttempt[] = [];
   const retryAt = new Date(now.getTime() + RETRY_AFTER_MS).toISOString();
-  // What was read is stored as the pass goes. When a write fails its items are stored one by one, so an item the database rejects is
-  // recorded as a failed attempt and the rest of the pass is kept.
+  // What was read is stored as the pass goes, in one write. When the database rejects a write, its reads are halved until the
+  // rejected ones stand alone, each then recorded as a failed attempt: one bad item among n costs about 2·log2(n) writes, and the
+  // rest of the pass is kept.
+  const save = async (rs: ActivityRead[], as: ActivityAttempt[]): Promise<void> => {
+    try {
+      await saveActivity(db, { reads: rs, attempts: as });
+    } catch (e) {
+      if (!rs.length) throw e;
+      if (rs.length === 1) {
+        const r = rs[0]!;
+        await saveActivity(db, { reads: [], attempts: [...as, { repo: r.repo, number: r.number, head: r.head, updatedAt: r.updatedAt, at, error: String((e as Error)?.message ?? e).slice(0, 200), retryAt }] });
+        return;
+      }
+      const half = Math.ceil(rs.length / 2);
+      await save(rs.slice(0, half), as);
+      await save(rs.slice(half), []);
+    }
+  };
   const store = async (): Promise<void> => {
     const part = { reads, attempts };
     reads = []; attempts = [];
-    try { await saveActivity(db, part); } catch (e) {
-      if (part.reads.length === 0) throw e;
-      await saveActivity(db, { reads: [], attempts: part.attempts });
-      for (const r of part.reads) {
-        try { await saveActivity(db, { reads: [r], attempts: [] }); } catch (one) {
-          await saveActivity(db, { reads: [], attempts: [{ repo: r.repo, number: r.number, head: r.head, updatedAt: r.updatedAt, at, error: String((one as Error)?.message ?? one).slice(0, 200), retryAt }] });
-        }
-      }
-    }
+    await save(part.reads, part.attempts);
   };
   let read = 0;
   let limited: unknown = null;
@@ -110,7 +118,7 @@ export async function syncActivity(db: Db, client: Querier, now: Date = new Date
     if (read > 0 && Date.now() - started > ACTIVITY_PASS_MS) break;
     const base = { repo: it.repo, number: it.number, head: it.head, updatedAt: it.updated_at };
     try {
-      const node = ((await client.query(ACTIVITY_QUERY, { owner: ownerOf(it.repo), name: it.repo, number: it.number })) as Node).repository?.issueOrPullRequest;
+      const node = ((await client.query(ACTIVITY_QUERY, { ...ghRepo(it.repo), number: it.number })) as Node).repository?.issueOrPullRequest;
       // A deleted or transferred item has no node; the attempt is still recorded.
       if (node) reads.push(activityRead(it.repo, it.number, node, { head: it.head, updated_at: it.updated_at }, at));
       else attempts.push({ ...base, at });

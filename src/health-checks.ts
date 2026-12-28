@@ -1,18 +1,21 @@
 // Health checks computed from the database: one list read by the dashboard's warnings menu and by GET /healthz/checks.
 // Every check reads rows the runner, the sync and the build workers already write; none starts work or wakes the planner.
+import { queueWhy, type QueueWhy } from "./sched/build-queue-why.ts";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { stepTitle } from "./dash/api/step-title.ts";
 import { itemPath } from "../web/src/lib/links.ts";
-import { knownOwner } from "./owners.ts";
+import { knownSlug } from "./owners.ts";
 import { coverageSnapshot, githubIdentity } from "./github/identity.ts";
 import { readAppSecrets } from "./github/install-token.ts";
 import { FOREIGN_WARN_MS } from "./github/allowed-owners.ts";
 import { PROBE_HEADERS } from "./health.ts";
 import { CALLER_STALE_MS } from "./remote/room.ts";
 import { NO_TAKER_MS } from "./remote/takers.ts";
-import { interactiveSlotsOf } from "./remote/interactive-slots.ts";
+import { slotsOf } from "./remote/interactive-slots.ts";
+import { skipsIn, taskOfStep } from "./remote/my-tasks.ts";
 import { acceptedModels, familyOf } from "./remote/mode.ts";
 import { envVar } from "./env.ts";
+import { cfAccessConfig } from "./dash/server/cf-access.ts";
 import type { Db } from "./db/index.ts";
 import { BEAT_MS } from "./db/leader.ts";
 import { RUNNER_FAILING_MS } from "./runner/deadlines.ts";
@@ -20,11 +23,17 @@ import { capacityOf, capacityText } from "./runner/capacity.ts";
 import { connectionsText, scaleOf, scaleText, SCALE_CONNECTIONS_SHARE, SCALE_WAITERS_MS, SCALE_WAITERS_WARN } from "./runner/scale.ts";
 import { entryText, idleText, idleWarnings } from "./sched/idle.ts";
 import { STATUS_FRESH_MS } from "./data/runners/index.ts";
-import { loadHealthFacts, loadTakerRows, type CoreWait, type HealthEnv, type HealthFacts, type TakerRow } from "./data/views/health.ts";
+import { freshWorker, JOB_WORKER_FRESH_MS, parseDbSites, RUNNER_CRASH_LIMIT, topSitesText } from "./data/jobs/index.ts";
+import { loadHealthFacts, loadTakerRows, PATHS_LONG_WINDOW_MS, PATHS_WINDOW_MS, START_DEADLINE_WINDOW_MS, SYNC_RUN_WINDOW, type CoreWait, type HealthEnv, type HealthFacts, type TakerRow } from "./data/views/health.ts";
 import { delayed } from "./item/line.ts";
 import { ciMedianMsOf } from "./data/item/index.ts";
 import { itemId, type Wait } from "./item/contract.ts";
 import { SWEEP_EVERY_MS } from "./item/sweep.ts";
+import { hhmm, nodeTroubleText } from "./build/lost-nodes.ts";
+import { BACKSTOP_MS, pollRunState, SYNC_RESERVE } from "./mirror.ts";
+import { BULK_RESERVE, lanePath, LANES } from "./sync/lane-names.ts";
+import { CHORE_PREFIX, JOB_TRIPS_LIMIT, pathDef, PATHS, PROCESS_PREFIX } from "./db/path-meter.ts";
+import type { PathStatRow } from "./data/jobs/index.ts";
 
 /** Thresholds, in one place. */
 export const THRESHOLDS = {
@@ -44,6 +53,10 @@ export const THRESHOLDS = {
   syncStaleMs: 10 * 60_000,
   /** Consecutive failed sync runs that make a failure of the run itself. */
   syncFailStreak: 3,
+  /** Polls in a row that stopped at their time budget (pollRunState), not counting runs with no poll, no budget or that failed: the poll keeps falling behind. */
+  pollStoppedStreak: 3,
+  /** With tracked repos, a poll finishes at least every BACKSTOP_MS; past three of those, polls keep stopping or leaving a repo unread. */
+  pollStaleMs: 3 * BACKSTOP_MS,
   /** GitHub API points left in the hour: warn below `warn`, fail below `fail`. */
   rateWarn: 500,
   rateFail: 100,
@@ -53,6 +66,29 @@ export const THRESHOLDS = {
   /** A Discord (interactive) call is withdrawn after a few seconds without a taker; one queued this long means claims are failing. */
   interactiveWaitMs: 60_000,
   remoteTierWaitMs: { top: 30 * 60_000, mid: 20 * 60_000, small: 5 * 60_000 },
+  /** A job worker whose event-loop delay or memory has stayed at or over its limit this long (it claims nothing meanwhile). */
+  jobWorkerOverMs: 60_000,
+  /** A dispatched job no fresh job worker can read the saved state of, waiting this long. */
+  jobWorkerVersionWaitMs: 10 * 60_000,
+  /** A repo's reference shingle rebuild that has kept failing this long, or this many times in a row, turns its quote check off for real. */
+  referenceRebuildFailingMs: 30 * 60_000,
+  referenceRebuildFailures: 3,
+  /** An inbox event that has failed to apply since this long ago, still retrying or failed for good, fails health. */
+  inboxStuckFailMs: 30 * 60_000,
+  /** A path whose queue age has stayed over its target this long warns, and this long fails (src/db/path-meter.ts PATHS). */
+  pathQueueWarnMs: 5 * 60_000,
+  pathQueueFailMs: 15 * 60_000,
+  /**
+   * A sync lane that finished nothing for this long (src/sync/lanes.ts): the re-read lane ends a round every few seconds; a poll ends
+   * a page at least every few minutes, and a chore holds its lane up to 15. Under PATHS_WINDOW_MS, so a silent lane's process still shows.
+   */
+  laneSilentMs: { reread: 5 * 60_000, bulk: 18 * 60_000, chores: 18 * 60_000 },
+  /** The oldest request the re-read lane takes first, in two minutes in a row: a CI request joins those at up to 5 minutes (CI_WAIT_CAP_MS). */
+  rereadOldestMs: 5 * 60_000,
+  /** A path whose round trips per unit have stayed over its budget this long warns. */
+  pathTripsMs: 10 * 60_000,
+  /** A path's minutes count only while its latest is at most this old: a process that stopped writing is another check's. */
+  pathStaleMs: 3 * 60_000,
 } as const;
 
 export type CheckState = "ok" | "warn" | "fail";
@@ -69,10 +105,10 @@ export type Check = {
   /** The repo a check is about; viewers who cannot see the repo do not see the check. */
   repo?: string;
   /** Checks of one kind that /healthz/checks reports as one entry with counts, so no repo or environment name leaves the server. */
-  group?: "workers" | "sync-repos" | "deadlines" | "steps" | "workflows";
-  /** Set on a job stopped for running past its step's limit: the step an operator acknowledges to clear it. */
+  group?: "workers" | "sync-repos" | "deadlines" | "steps" | "workflows" | "reference-hashes" | "paths" | "job-trips" | "merge-trains";
+  /** Set on a job stopped for running past its step's limit or ended at the crash limit: the step an operator acknowledges to clear it. */
   ackStep?: string;
-  /** Set on a warning an operator clears by acknowledging it (other than deadline stops). */
+  /** Set on a warning an operator clears by acknowledging it (other than deadline stops and crash-limit ends). */
   ack?: "app-foreign-install";
   /** Items a check counts (the liveness check); reported with `of`. */
   count?: number;
@@ -81,8 +117,8 @@ export type Check = {
   /** Dashboard page that shows the cause. */
   to: string;
 };
-/** `probe`: the unauthenticated endpoint; it reads stored and cached state only (no GitHub App token work). `f` is what the checks read, loaded once. */
-export type CheckCtx = { db: Db; nowMs: number; f: HealthFacts; probe?: boolean };
+/** `textless`: the caller reads states and counts only, never a check's text (the unauthenticated endpoint), so a check that reads more only to word its text skips that read. `probe`: the unauthenticated endpoint and the monitor's own read; it reads stored and cached state only (no GitHub App token work). `f` is what the checks read, loaded once. */
+export type CheckCtx = { db: Db; nowMs: number; f: HealthFacts; probe?: boolean; textless?: boolean };
 
 const ok = (id: string, to: string, extra: Partial<Check> = {}): Check => ({ id, state: "ok", text: "", brief: "", since: null, to, ...extra });
 const minutes = (ms: number): string => (ms < 90 * 60_000 ? `${Math.max(1, Math.round(ms / 60_000))} min` : `${Math.round(ms / 3_600_000)} h`);
@@ -171,6 +207,21 @@ async function leaderChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
   return out;
 }
 
+/**
+ * Workspace tool calls that hit a start deadline in the last hour (HealthFacts.startDeadlines): their exec into the workspace pod
+ * did not start in either try (the cluster's exec), or the relay had no result by the call's deadline. Warns with the count of
+ * each; ok with none. The model was told each time, so the sessions went on.
+ */
+async function workspaceStartCheck({ f }: CheckCtx): Promise<Check[]> {
+  const { exec, relay, since } = f.startDeadlines;
+  if (!exec && !relay) return [ok("workspace-start", "/envs")];
+  const parts = [...(exec ? [`${exec} did not start their exec into the workspace pod (cluster exec)`] : []), ...(relay ? [`${relay} had no result by their deadline (relay)`] : [])];
+  return [{
+    id: "workspace-start", state: "warn", count: exec + relay, to: "/envs", since, brief: "Workspace tool calls are failing to start",
+    text: `Workspace tool calls hit a start deadline in the last ${minutes(START_DEADLINE_WINDOW_MS)}: ${parts.join("; ")}`,
+  }];
+}
+
 /** The leader's latest check of the worker API's EndpointSlice, when it has named something else for too long. */
 function wrongEndpoint(f: HealthFacts, nowMs: number): { text: string; since: string } | null {
   const e = f.endpoint;
@@ -181,6 +232,31 @@ function wrongEndpoint(f: HealthFacts, nowMs: number): { text: string; since: st
 
 const seenRecently = (e: HealthEnv, nowMs: number): boolean => e.last_seen_at !== null && nowMs - Date.parse(e.last_seen_at) <= THRESHOLDS.workerStaleMs;
 
+type StoredHealth = { state?: unknown; text?: unknown; since?: unknown; volumes?: unknown; lostNodes?: unknown; unreachableNodes?: unknown };
+const healthOf = (e: HealthEnv): StoredHealth | null => {
+  try {
+    return e.health ? (JSON.parse(e.health) as StoredHealth) : null;
+  } catch {
+    return null;
+  }
+};
+/** The stalled volume provisioner a stored health names (src/build/volumes.ts VolumeStall), or null. */
+function volumesOf(h: StoredHealth): { provisioner: string; claims: number; since: string; namespace: string } | null {
+  const v = h.volumes as Record<string, unknown> | null | undefined;
+  if (!v || typeof v !== "object" || typeof v.provisioner !== "string" || typeof v.claims !== "number" || typeof v.since !== "string" || typeof v.namespace !== "string") return null;
+  return { provisioner: v.provisioner, claims: v.claims, since: v.since, namespace: v.namespace };
+}
+
+/** The lost or the unreachable nodes a stored health names (src/build/lost-nodes.ts), or none. */
+function lostNodesOf(h: StoredHealth | null, key: "lostNodes" | "unreachableNodes" = "lostNodes"): { node: string; since: string }[] {
+  const list = h?.[key];
+  if (!Array.isArray(list)) return [];
+  return (list as unknown[]).flatMap((n) => {
+    const x = n as Record<string, unknown> | null;
+    return x && typeof x.node === "string" && typeof x.since === "string" ? [{ node: x.node, since: x.since }] : [];
+  });
+}
+
 /** A kubernetes environment: the runner's pod launcher reports for it each pass (src/build/launcher.ts). */
 function kubeCheck(e: HealthEnv, nowMs: number): Check {
   const id = `worker:${e.id}`;
@@ -189,14 +265,11 @@ function kubeCheck(e: HealthEnv, nowMs: number): Check {
     const text = Number.isNaN(at) ? `The runner has not started build pods for ${e.label} yet` : `The runner has not checked the build pods of ${e.label} for ${minutes(nowMs - at)}`;
     return { id, state: "fail", text, brief: "A build environment is not reporting", since: e.health_at ?? e.created_at, to: "/envs", group: "workers" };
   }
-  const h = ((): { state?: unknown; text?: unknown; since?: unknown } | null => {
-    try {
-      return e.health ? (JSON.parse(e.health) as { state?: unknown }) : null;
-    } catch {
-      return null;
-    }
-  })();
-  if (!h || (h.state !== "warn" && h.state !== "fail") || typeof h.text !== "string") return ok(id, "/envs", { group: "workers" });
+  const h = healthOf(e);
+  // A stalled volume provisioner is the `build-volumes` check's, so the header shows it once.
+  // So are lost and unreachable nodes the `nodes` check's.
+  const lost = lostNodesOf(h).map((n) => n.node), unreachable = lostNodesOf(h, "unreachableNodes").map((n) => n.node);
+  if (!h || (h.state !== "warn" && h.state !== "fail") || typeof h.text !== "string" || volumesOf(h) || ((lost.length || unreachable.length) && h.text === nodeTroubleText(lost, unreachable))) return ok(id, "/envs", { group: "workers" });
   return { id, state: h.state, text: `${e.label}: ${clip(h.text, 300)}`, brief: "A build environment has a problem", since: typeof h.since === "string" ? h.since : null, to: "/envs", group: "workers" };
 }
 
@@ -210,14 +283,106 @@ async function workerChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
   });
 }
 
-async function queueCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
+/**
+ * `build-volumes`: fails while a kubernetes environment's fresh health (src/build/launcher.ts) says its volume claims have waited
+ * on the volume provisioner for over VOLUME_STALL_MS (src/build/volumes.ts), so no build or workspace pod can start; `since` is
+ * when the oldest claim was made. Ok otherwise; a stale health is the `worker:<env id>` check's.
+ */
+async function volumesCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
+  const out: Check[] = [];
+  for (const e of f.envs) {
+    if (e.kind !== "kubernetes" || !e.health_at || nowMs - Date.parse(e.health_at) > THRESHOLDS.workerStaleMs) continue;
+    const h = healthOf(e);
+    const v = h?.state === "fail" ? volumesOf(h) : null;
+    if (!v) continue;
+    const claims = v.claims === 1 ? "1 volume claim" : `${v.claims} volume claims`;
+    const text = `${claims} in ${v.namespace} ${v.claims === 1 ? "has" : "have"} waited on the volume provisioner ${v.provisioner}, the oldest for ${minutes(nowMs - Date.parse(v.since))}; it is not creating volumes, so build and workspace pods cannot start`;
+    out.push({ id: "build-volumes", state: "fail", text: clip(text, 300), brief: "Build and workspace volumes are not being created", since: v.since, count: v.claims, to: "/envs" });
+  }
+  // One entry: the oldest stall names the outage.
+  out.sort((a, b) => (a.since ?? "").localeCompare(b.since ?? ""));
+  return out.length ? [out[0]!] : [ok("build-volumes", "/envs")];
+}
+
+/**
+ * `nodes`: warns while a kubernetes environment's fresh health (src/build/launcher.ts) names lost nodes: nodes not Ready for over
+ * NODE_LOST_MS (src/build/lost-nodes.ts), whose build and workspace pods and volumes the launchers move to the other nodes; or
+ * unreachable nodes: Ready nodes whose kubelet the API server cannot reach, which new build tasks and workspace volumes avoid.
+ * `since` is when the first of them stopped being Ready or became unreachable.
+ */
+async function nodesCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
+  const lost = new Map<string, string>(), unreachable = new Map<string, string>();
+  const add = (to: Map<string, string>, n: { node: string; since: string }) => {
+    if (!to.has(n.node) || n.since < to.get(n.node)!) to.set(n.node, n.since);
+  };
+  for (const e of f.envs) {
+    if (e.kind !== "kubernetes" || !e.health_at || nowMs - Date.parse(e.health_at) > THRESHOLDS.workerStaleMs) continue;
+    const h = healthOf(e);
+    for (const n of lostNodesOf(h)) add(lost, n);
+    for (const n of lostNodesOf(h, "unreachableNodes")) add(unreachable, n);
+  }
+  for (const n of lost.keys()) unreachable.delete(n);
+  if (!lost.size && !unreachable.size) return [ok("nodes", "/envs")];
+  const named = (m: Map<string, string>) => [...m].sort((a, b) => a[1].localeCompare(b[1]));
+  const names = (list: [string, string][]) => list.map(([n, since]) => `${n} (since ${hhmm(since)}, ${minutes(nowMs - Date.parse(since))})`).join(", ");
+  const down = named(lost), cut = named(unreachable);
+  const text = [
+    down.length ? `${down.length === 1 ? "Node" : "Nodes"} ${names(down)} ${down.length === 1 ? "is" : "are"} not ready; AutoCraft moved the build and workspace pods and volumes on ${down.length === 1 ? "it" : "them"} to the other nodes` : "",
+    cut.length ? `${cut.length === 1 ? "Node" : "Nodes"} ${names(cut)} ${cut.length === 1 ? "is" : "are"} unreachable from the cluster's API server, so commands and logs in pods there fail; AutoCraft starts new build tasks and new workspace volumes on the other nodes` : "",
+  ].filter(Boolean).join(". ");
+  const brief = down.length ? (down.length === 1 ? "A cluster node is down" : "Cluster nodes are down") : cut.length === 1 ? "A cluster node is unreachable" : "Cluster nodes are unreachable";
+  const since = [...down, ...cut].map((x) => x[1]).sort()[0]!;
+  return [{ id: "nodes", state: "warn", text: clip(text, 300), brief, since, count: down.length + cut.length, to: "/envs" }];
+}
+
+/**
+ * `build-queue`: build tasks queued longer than THRESHOLDS.taskQueuedMs. Staff read them sorted by why they wait
+ * (src/sched/build-queue-why.ts): a job that already ended, no environment that takes them (with the claim's reason), or room:
+ * build pods or workers all busy, or free while no claim came. Viewers get the count only: the reasons name repos and items.
+ * Warn while an environment reports, fail while none does. The sorting is a claim read, so a caller that reads no text (the
+ * unauthenticated endpoint) skips it; the monitor and the dashboard read it, reused for QUEUE_WHY_KEEP_MS.
+ */
+async function queueCheck({ db, nowMs, f, textless }: CheckCtx): Promise<Check[]> {
   // Private tasks that no confidential environment can take are the confidential-env check's.
-  const r = f.confidentialReadyAt === null ? f.queued.withoutPrivate : f.queued.all;
+  const excludePrivate = f.confidentialReadyAt === null;
+  const r = excludePrivate ? f.queued.withoutPrivate : f.queued.all;
   if (!r.n) return [ok("build-queue", "/envs")];
-  // Workers that are up but busy leave tasks waiting: that is slow, not broken.
   const anyUp = f.envs.some((e) => seenRecently(e, nowMs));
-  const text = `${r.n} build task${r.n === 1 ? " has" : "s have"} waited over ${minutes(THRESHOLDS.taskQueuedMs)} for a worker or build pod capacity`;
-  return [{ id: "build-queue", state: anyUp ? "warn" : "fail", text, brief: text, since: r.oldest, to: "/envs" }];
+  const head = `${r.n} build task${r.n === 1 ? " has" : "s have"} waited over ${minutes(THRESHOLDS.taskQueuedMs)}`;
+  const brief = `${head} for a worker or build pod capacity`;
+  const why = textless ? undefined : await queueWhyKept(db, { nowMs, olderThan: new Date(nowMs - THRESHOLDS.taskQueuedMs).toISOString(), excludePrivate, n: r.n });
+  const text = why === undefined ? brief : `${head}: ${why ? queueWhyText(why) : "why they wait could not be read"}`;
+  return [{ id: "build-queue", state: anyUp ? "warn" : "fail", text: clip(text, 400), brief, since: r.oldest, to: "/envs" }];
+}
+
+/** How long a sorting of the waiting build tasks is reused. */
+const QUEUE_WHY_KEEP_MS = 60_000;
+const keptQueueWhy = new WeakMap<Db, { key: string; at: number; why: Promise<QueueWhy | null> }>();
+
+/** queueWhy, null when it could not be read, reused for QUEUE_WHY_KEEP_MS while the same tasks wait. */
+function queueWhyKept(db: Db, o: { nowMs: number; olderThan: string; excludePrivate: boolean; n: number }): Promise<QueueWhy | null> {
+  const key = `${o.excludePrivate}:${o.n}`;
+  const kept = keptQueueWhy.get(db);
+  if (kept && kept.key === key && o.nowMs - kept.at >= 0 && o.nowMs - kept.at < QUEUE_WHY_KEEP_MS) return kept.why;
+  const why = queueWhy(db, o).catch((e: unknown) => {
+    console.error(`health: build queue not sorted: ${(e as Error)?.message ?? e}`);
+    return null;
+  });
+  keptQueueWhy.set(db, { key, at: o.nowMs, why });
+  return why;
+}
+
+/** The parts of a QueueWhy in words, largest first. */
+export function queueWhyText(w: QueueWhy): string {
+  const parts: { n: number; text: string }[] = [];
+  const s = (n: number): string => (n === 1 ? "s" : "");
+  if (w.orphans) parts.push({ n: w.orphans, text: `${w.orphans} belong${s(w.orphans)} to a job that already ended` });
+  for (const [reason, n] of w.refused) parts.push({ n, text: `${n} no environment takes (${reason})` });
+  if (w.claimFree) parts.push({ n: w.claimFree, text: `${w.claimFree} wait${s(w.claimFree)} for a claim although ${w.freeSlots} build slot${w.freeSlots === 1 ? " is" : "s are"} free on environments that take them` });
+  const busy = w.claimable - w.claimFree;
+  if (busy) parts.push({ n: busy, text: `${busy} wait${s(busy)} for build pod capacity (every environment that takes them is busy)` });
+  if (w.unread) parts.push({ n: w.unread, text: `${w.unread} past the tasks the claim reads` });
+  return parts.sort((a, b) => b.n - a.n).map((p) => p.text).join("; ");
 }
 
 /** Security fixes and scan tests wait, with no other sign, until a confidential build environment has reported. */
@@ -247,11 +412,45 @@ async function syncCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
     const text = `No successful sync in ${minutes(nowMs - last)}`;
     return [{ id: "sync", state: "fail", text, brief: text, since: good!.ended_at, to: "/pipeline" }];
   }
-  return [ok("sync", "/pipeline")];
+  return [pollBehind(nowMs, f) ?? ok("sync", "/pipeline")];
+}
+
+const clock = (at: string): string => `${new Date(at).toISOString().slice(11, 16)} UTC`;
+
+/**
+ * The sync's warning when its polls keep falling behind: the last pollStoppedStreak runs that polled under a time budget
+ * all stopped at it (src/mirror.ts pollRunState; no-poll, unbudgeted and failed runs are passed over), or, with tracked repos,
+ * polled_at (the last finished poll; the oldest run kept while it was never written) is older than pollStaleMs. Null when
+ * neither holds. A run that failed (it has no mode) is passed over as well: it neither extends nor breaks a streak.
+ * The runs are the newest SYNC_RUN_WINDOW: a streak that fills them is reported as "At least N".
+ */
+function pollBehind(nowMs: number, f: HealthFacts): Check | null {
+  const polls = f.syncRuns.flatMap((r) => {
+    const s = pollRunState(r.mode);
+    return s ? [{ s, at: r.started_at }] : [];
+  });
+  const finished = polls.findIndex((p) => p.s === "finished");
+  const stopped = finished === -1 ? polls.length : finished;
+  const parts: string[] = [];
+  let since: string | null = null;
+  if (stopped >= THRESHOLDS.pollStoppedStreak) {
+    since = polls[stopped - 1]!.at;
+    // A streak that reaches the oldest row of a full window may be longer: the count and its start are then lower bounds.
+    const cut = finished === -1 && f.syncRuns.length >= SYNC_RUN_WINDOW;
+    parts.push(`${cut ? "At least " : ""}${stopped} polls in a row stopped at the time budget, since ${clock(since)}${cut ? " or earlier" : ""}`);
+  }
+  // A polled_at never written (every poll since the first run left a repo unread or failed) counts from the oldest run kept.
+  const polled = f.syncState.polled_at ?? f.firstSyncRunAt, at = polled ? Date.parse(polled) : NaN;
+  if (f.tracked.size && !Number.isNaN(at) && nowMs - at > THRESHOLDS.pollStaleMs) {
+    since ??= polled;
+    parts.push(`No poll has finished in ${minutes(nowMs - at)} (since ${clock(polled!)})`);
+  }
+  if (!parts.length) return null;
+  return { id: "sync", state: "warn", text: parts.join("; "), brief: "Sync polls keep falling behind", since, to: "/pipeline" };
 }
 
 /** `owner/name` for a check's text; a repo without a known owner still gets its check, never a throw that fails every check. */
-const shownSlug = (repo: string): string => `${knownOwner(repo) ?? "(owner unknown)"}/${repo}`;
+const shownSlug = (repo: string): string => knownSlug(repo) ?? `(owner unknown)/${repo}`;
 
 async function syncRepoChecks({ f }: CheckCtx): Promise<Check[]> {
   const errors = f.repoErrors;
@@ -279,13 +478,22 @@ async function rateCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
   return [{ id: "github-rate", state: left < THRESHOLDS.rateFail ? "fail" : "warn", text, brief: "GitHub rate limit is nearly used up", since: null, to: "/pipeline" }];
 }
 
-/** One warning per step whose job the runner stopped for running past its limit, until an operator acknowledges it or a later job of the step succeeds. */
+/**
+ * One warning per step whose job the runner stopped for running past its limit, or that ended at the crash limit (RUNNER_CRASH_LIMIT),
+ * until an operator acknowledges it or a later job of the step succeeds.
+ */
 async function deadlineChecks({ f }: CheckCtx): Promise<Check[]> {
-  return f.deadlines.map((d) => ({
-    id: `deadline:${d.step}`, state: "warn", group: "deadlines", ackStep: d.step, to: `/pipeline/${d.jobId}`, since: d.endedAt,
-    text: `${stepTitle(d.step)} was stopped (job ${d.jobId}: ${d.error})${d.count > 1 ? `, ${d.count} times in a row` : ""}`,
-    brief: `${stepTitle(d.step)} was stopped for running too long`,
-  }));
+  return f.deadlines.map((d): Check => {
+    const times = d.count > 1 ? `, ${d.count} times in a row` : "";
+    const crash = d.error === RUNNER_CRASH_LIMIT;
+    return {
+      id: `deadline:${d.step}`, state: "warn", group: "deadlines", ackStep: d.step, to: `/pipeline/${d.jobId}`, since: d.endedAt,
+      text: crash
+        ? `${stepTitle(d.step)} failed: job ${d.jobId} ended uncleanly (a crash, a lost lease or database connection) more often than a job may resume from${times}; the warning stays until acknowledged or a later success${d.step === "eval" ? ", and no new eval is queued until then" : ""}`
+        : `${stepTitle(d.step)} was stopped (job ${d.jobId}: ${d.error})${times}`,
+      brief: crash ? `${stepTitle(d.step)} hit the runner's crash limit` : `${stepTitle(d.step)} was stopped for running too long`,
+    };
+  });
 }
 
 /** A wait as the item core reads it, from its stored columns. */
@@ -306,11 +514,11 @@ const countsText = (keys: string[]): string => {
 const FULL_SWEEP_MS = 60 * 60_000;
 
 /**
- * The item core (design 2.6, 10.6): the last sweep's corrections (each a missed event, by the wait kind the item had) and broken
- * invariants, the waits past their kind's bound (Delayed) by kind, and the items waiting on an unhealthy layer of AutoCraft by
- * layer. A broken invariant, no sweep for three of its periods while the core is on, or no pass over every swept item that ended
- * within FULL_SWEEP_MS, fails; the others warn. Of the CI waits
- * only those on a default branch with no red-main PR are bounded here (by the repo's CI median): no event of AutoCraft's ends them.
+ * The item core (design 2.6, 10.6): the last sweep's corrections (each a missed event, by the wait kind the item had), the broken
+ * invariants known from the latest sweep of each part, the waits past their kind's bound (Delayed) by kind, and the items waiting
+ * on an unhealthy layer of AutoCraft by layer. A broken invariant, no sweep for three of its periods while the core is on, or no
+ * pass over every swept item that ended within FULL_SWEEP_MS, fails; the others warn. Of the CI waits only those on a default
+ * branch with no red-main PR are bounded here (by the repo's CI median): no event of AutoCraft's ends them.
  */
 async function coreCheck({ db, nowMs, f }: CheckCtx): Promise<Check[]> {
   const { on, sweep, waits } = f.core;
@@ -465,13 +673,6 @@ async function authorIdsCheck({ f }: CheckCtx): Promise<Check[]> {
     brief: "Some contributors' whitelist history cannot be read" }];
 }
 
-/** The outside-author surge breaker (src/outside.ts) while it is tripped; an operator resumes it on the Pipeline page. */
-async function outsideSurgeCheck({ f }: CheckCtx): Promise<Check[]> {
-  const t = f.surge.trip;
-  if (!t?.active) return [ok("outside-surge", "/pipeline")];
-  return [{ id: "outside-surge", state: "warn", text: `New items from outside authors are held: ${t.reason}`, brief: "New items from outside authors are held", since: t.trippedAt, count: f.surge.held, to: "/pipeline" }];
-}
-
 /** Model calls have waited for a helper and none has claimed anything in that time. */
 async function remoteCallsCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
   const r = f.runner;
@@ -534,19 +735,26 @@ async function remoteNoTakerCheck({ f }: CheckCtx): Promise<Check[]> {
 
 const READINESS_WORDS: Record<string, string> = { "quota-held": "holding for its reserve", paused: "paused", "cooled-off": "cooling off", "sandbox-failed": "failing its sandbox check", "version-refused": "too old to run calls", "harness-missing": "missing its model tool", failing: "failing", "login-refresh": "waiting for its Claude login to refresh" };
 
-/** Whether a Task Runner can take Discord calls now, from the operators' runner rows, and when not, why. */
+/**
+ * Whether a Task Runner can take Discord calls now, from the runner rows of maintainers and operators, and when not, why. A runner
+ * counts when its user has Interactive slots (slotsOf) and settings that let it take a Discord call: not Manual only, Other ticked
+ * in My tasks (a Discord call's task), every item (a Discord call is about no item, or one nobody started).
+ */
 async function takersOf(db: Db, rows: TakerRow[], nowMs: number): Promise<{ ready: boolean; why: string | null }> {
   const accepted = await acceptedModels(db);
-  const withSlots = rows.filter((r) => interactiveSlotsOf(r.slots ?? undefined, r.role as never) > 0);
+  const withSlots = rows.filter((r) => slotsOf(r.settings, r.role) > 0);
+  const setting = (r: TakerRow): string | null => r.settings.manualOnly ? "set to Manual only"
+    : skipsIn(r.settings.skipTasks).has(taskOfStep("discord-signal")) ? "set to skip Other tasks"
+    : r.settings.taskItems !== "all" ? "set to take only some items" : null;
   const offersSmall = (models: string | null): boolean => {
     try { const m = JSON.parse(models ?? "{}") as Record<string, unknown>; return typeof m.small === "string" && familyOf(m.small, accepted.small) !== null; } catch { return false; }
   };
-  const state = (r: TakerRow): string => r.reported_at === null || Number(r.reported_at) < nowMs - STATUS_FRESH_MS ? "not connected"
+  const state = (r: TakerRow): string => setting(r) ?? (r.reported_at === null || Number(r.reported_at) < nowMs - STATUS_FRESH_MS ? "not connected"
     : r.cooled ? READINESS_WORDS["cooled-off"]! : r.readiness !== "ready" ? (READINESS_WORDS[r.readiness ?? ""] ?? "not ready") + (r.readiness === "quota-held" && r.until ? ` until ${r.until.slice(11, 16)} UTC` : "")
-    : !offersSmall(r.models) ? "offering no small-tier model" : "ready";
+    : !offersSmall(r.models) ? "offering no small-tier model" : "ready");
   const states = withSlots.map(state);
   if (states.includes("ready")) return { ready: true, why: null };
-  const why = !withSlots.length ? "no operator's Task Runner has Interactive slots"
+  const why = !withSlots.length ? "no Task Runner has Interactive slots"
     : `${withSlots.length} Task Runner${withSlots.length === 1 ? " has" : "s have"} Interactive slots, ${states.length === 1 ? "and it is" : "but they are"} ${[...new Set(states)].join(" / ")}`;
   return { ready: false, why };
 }
@@ -558,8 +766,8 @@ export async function interactiveTakers(db: Db, nowMs: number): Promise<{ applie
 }
 
 /**
- * With Discord configured, Discord calls run only in operators' Interactive slots (src/remote/interactive-slots.ts)
- * on a Task Runner that is ready and offers the small tier. Warns when none can take them now, or when a Discord call has waited
+ * With Discord configured, Discord calls run in the Interactive slots (src/remote/interactive-slots.ts) of any maintainer's or
+ * operator's Task Runner whose settings take them (takersOf), when it is ready and offers the small tier. Warns when none can take them now, or when a Discord call has waited
  * past THRESHOLDS.interactiveWaitMs (claims failing although a taker looks ready). The text names no login.
  */
 async function interactiveNoTakerCheck({ db, nowMs, f }: CheckCtx): Promise<Check[]> {
@@ -588,16 +796,41 @@ async function coreFaultsCheck({ db, nowMs, f }: CheckCtx): Promise<Check[]> {
   return out.length ? out : [ok("core-faults", "/pipeline", { group: "steps" })];
 }
 
-/** A repo's merge pass or CI read in the core's effects job that failed, until that pass succeeds there (src/runner/core-pass-faults.ts). */
-async function corePassChecks({ db, f }: CheckCtx): Promise<Check[]> {
+/** A repo's merge pass or CI read, or its clone's compaction, that failed, until that pass succeeds there (src/runner/core-pass-faults.ts). */
+async function corePassChecks({ db, nowMs, f }: CheckCtx): Promise<Check[]> {
   if (!f.core.on) return [];
-  const faults = await (await import("./runner/core-pass-faults.ts")).loadPassFaults(db);
+  const faults = await (await import("./runner/core-pass-faults.ts")).loadPassFaults(db, undefined, nowMs);
   const out: Check[] = faults.map((x) => ({
-    id: `core-pass:${x.pass}:${x.repo}`, state: "warn", group: "steps", repo: x.repo, since: x.at, to: "/pipeline",
-    text: `${x.pass === "merge" ? "The merge pass" : "The CI read"} on ${x.repo} failed at ${x.at.slice(11, 16)} UTC: ${clip(x.error, 200)}`,
-    brief: x.pass === "merge" ? "A merge pass failed" : "Reading CI failed",
+    id: `core-pass:${x.pass}:${x.repo}${x.host === undefined ? "" : `:${x.host}`}`, state: "warn", group: "steps", repo: x.repo, since: x.at, to: "/pipeline",
+    text: `${x.pass === "merge" ? "The merge pass" : x.pass === "ci" ? "The CI read" : "Compacting the cached clone"} on ${x.repo}${x.host === undefined ? "" : ` (host ${x.host})`} failed at ${x.at.slice(11, 16)} UTC: ${clip(x.error, 200)}`,
+    brief: x.pass === "merge" ? "A merge pass failed" : x.pass === "ci" ? "Reading CI failed" : "Compacting a cached clone failed",
   }) satisfies Check);
   return out.length ? out : [ok("core-passes", "/pipeline", { group: "steps" })];
+}
+
+/**
+ * Events the reducer failed to apply (src/item/events.ts), waiting for their retry or failed for good, while the core is on: their
+ * item does not move until one applies or the sweep finds it. One check per repo (and one for re-checks), so a viewer sees those of
+ * the repos they may see. Warns while any is stored; fails once the oldest was stored over THRESHOLDS.inboxStuckFailMs ago. The
+ * text names its event, its item and its error.
+ */
+async function coreInboxCheck({ db, nowMs, f }: CheckCtx): Promise<Check[]> {
+  if (!f.core.on) return [];
+  const stuck = await (await import("./data/item/index.ts")).stuckInbox(db);
+  if (!stuck.length) return [ok("core-inbox", "/pipeline", { group: "steps" })];
+  return stuck.map(({ repo, count, oldest }) => {
+    const e = oldest.event;
+    const item = e && "item" in e ? e.item : null;
+    const what = e ? `The ${e.kind} event${item ? ` on ${itemId(item)}` : " (a re-check)"}` : "An unreadable event";
+    const state = oldest.failedAt ? `failed for good after ${oldest.tries} tries, kept until new code` : `still retrying after ${oldest.tries} tr${oldest.tries === 1 ? "y" : "ies"}`;
+    const others = count > 1 ? `; ${count - 1} other event${count === 2 ? " is" : "s are"} not applied either` : "";
+    return {
+      id: repo === null ? "core-inbox" : `core-inbox:${repo}`, state: nowMs - Date.parse(oldest.createdAt) > THRESHOLDS.inboxStuckFailMs ? "fail" : "warn", group: "steps", count, since: oldest.createdAt,
+      ...(repo !== null && { repo }), to: item ? itemPath(item.repo, item.number) : "/pipeline",
+      text: `${what} has not been applied since ${oldest.createdAt.slice(11, 16)} UTC (${state}): ${clip(oldest.error ?? "no error recorded", 200)}${others}`,
+      brief: "An event was not applied to an item",
+    } satisfies Check;
+  });
 }
 
 /**
@@ -648,15 +881,270 @@ async function trainChecksCheck({ db, f }: CheckCtx): Promise<Check[]> {
     for (const n of names) e.checks.add(n);
   }
   const out: Check[] = [...byRepo].map(([repo, e]) => ({
-    id: `train-check:${repo}`, state: "warn", group: "steps", repo, since: e.since, to: "/queue",
+    id: `train-check:${repo}`, state: "warn", group: "steps", repo, since: e.since, to: "/merge-train",
     text: `The merge train in ${repo} waits: the required check${e.checks.size === 1 ? "" : "s"} ${[...e.checks].map((n) => `"${n}"`).join(", ")} never report${e.checks.size === 1 ? "s" : ""} on merge cars; the repository's workflows or rules need to run ${e.checks.size === 1 ? "it" : "them"} on the integration branches`,
     brief: "A merge train waits for a required check",
   }) satisfies Check);
-  return out.length ? out : [ok("train-checks", "/queue", { group: "steps" })];
+  return out.length ? out : [ok("train-checks", "/merge-train", { group: "steps" })];
+}
+
+/**
+ * The job workers (src/jobworker/main.ts, src/data/jobs/workers.ts): warns while job_host is `workers` and jobs are queued but no worker
+ * has beat within JOB_WORKER_FRESH_MS; when a fresh worker's event-loop delay or memory has stayed over its limit for
+ * THRESHOLDS.jobWorkerOverMs; and when a dispatched job has waited THRESHOLDS.jobWorkerVersionWaitMs while no fresh worker reads its
+ * saved-state version (a rollback, or workers of an older release). Ok otherwise, with the fresh workers and their room.
+ */
+async function jobWorkersCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
+  const w = f.jobWorkers;
+  const fresh = w.workers.filter((r) => freshWorker(r, nowMs));
+  const out: Check[] = [];
+  if (w.host === "workers" && w.queued > 0 && !fresh.length) {
+    const last = w.workers.map((r) => r.beat_at).filter((b): b is string => !!b).sort().at(-1) ?? null;
+    const brief = "No job worker is running";
+    out.push({ id: "job-workers", state: "warn", brief, since: last, count: w.queued, to: "/pipeline",
+      text: `${w.queued} job${w.queued === 1 ? " is" : "s are"} queued while job_host is workers, and no job worker has reported in the last ${Math.round(JOB_WORKER_FRESH_MS / 1000)} s` });
+  }
+  const over = fresh.filter((r) => r.over_since && nowMs - Date.parse(r.over_since) >= THRESHOLDS.jobWorkerOverMs).sort((a, b) => a.over_since!.localeCompare(b.over_since!));
+  if (over.length) {
+    const r = over[0]!;
+    out.push({ id: "job-workers", state: "warn", brief: "A job worker is overloaded", since: r.over_since, count: over.length, to: "/pipeline",
+      text: `${over.length} job worker${over.length === 1 ? " has" : "s have"} been over the event-loop delay or memory limit for ${minutes(nowMs - Date.parse(r.over_since!))} and claim nothing meanwhile (${r.id}: ${r.lag_ms ?? "-"} ms delay, ${r.rss_mb ?? "-"} MB)` });
+  }
+  const u = w.unreadable;
+  if (u && nowMs - Date.parse(u.dispatched_at) >= THRESHOLDS.jobWorkerVersionWaitMs) {
+    out.push({ id: "job-workers", state: "warn", brief: "A job waits for a newer job worker", since: u.dispatched_at, to: "/pipeline",
+      text: `Job ${u.id} has waited ${minutes(nowMs - Date.parse(u.dispatched_at))} for a job worker that reads its saved state (version ${u.saved_version}); no running worker does` });
+  }
+  // One entry per check id: the first cause names the check, and the texts of all are joined.
+  if (out.length) return [{ ...out[0]!, text: out.map((c) => c.text).join("; "), since: out.map((c) => c.since).filter((x): x is string => !!x).sort()[0] ?? null }];
+  const room = fresh.filter((r) => !r.draining).reduce((n, r) => n + (r.room ?? 0), 0);
+  return [ok("job-workers", "/pipeline", fresh.length ? { text: `${fresh.length} job worker${fresh.length === 1 ? "" : "s"}, room for ${room} jobs`, count: fresh.length } : {})];
+}
+
+/**
+ * Repos whose reference quote check is off because the rebuild of their stored shingle hashes keeps failing in a running job worker
+ * (src/reference-lint.ts referenceRebuildFailures, published with the worker's beat): one warning per repo once it has failed for
+ * THRESHOLDS.referenceRebuildFailingMs or THRESHOLDS.referenceRebuildFailures times in a row. Ok again once a rebuild succeeds.
+ */
+async function referenceHashesCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
+  // One worker's entry as a whole (its stamp is not published, so entries of two workers do not add up): of those over a
+  // threshold, the one with the most failures, then the earliest first failure.
+  const byRepo = new Map<string, { since: string; failures: number; error: string }>();
+  for (const w of f.jobWorkers.workers) {
+    if (!freshWorker(w, nowMs)) continue;
+    for (const x of w.reference_failing ?? []) {
+      if (x.failures < THRESHOLDS.referenceRebuildFailures && !(nowMs - Date.parse(x.since) >= THRESHOLDS.referenceRebuildFailingMs)) continue;
+      const e = byRepo.get(x.repo);
+      if (!e || x.failures > e.failures || (x.failures === e.failures && x.since < e.since)) byRepo.set(x.repo, { since: x.since, failures: x.failures, error: x.error });
+    }
+  }
+  const out: Check[] = [];
+  for (const [repo, e] of [...byRepo].sort(([a], [b]) => a.localeCompare(b))) {
+    const ms = nowMs - Date.parse(e.since);
+    out.push({
+      id: `reference-hashes:${repo}`, state: "warn", group: "reference-hashes", repo, since: e.since, to: "/pipeline",
+      text: `The reference quote check is off for ${repo}: the rebuild of its stored shingle hashes has failed ${e.failures} time${e.failures === 1 ? "" : "s"} in ${minutes(Math.max(0, ms))} (${clip(e.error, 200)}); replies that quote its reference pages go out unchecked until a rebuild succeeds`,
+      brief: "A repo's reference quote check is off",
+    });
+  }
+  return out.length ? out : [ok("reference-hashes", "/pipeline", { group: "reference-hashes" })];
+}
+
+/**
+ * Since when the minutes of one path (oldest first) have met `over` without a break, up to the latest, which is at most
+ * THRESHOLDS.pathStaleMs old; null when the latest does not meet it, or is older. A gap of more than one missing minute (the path
+ * did not run) breaks the run.
+ */
+export function overSince(rows: readonly PathStatRow[], over: (r: PathStatRow) => boolean, nowMs: number): string | null {
+  const ms = (m: string): number => Date.parse(`${m}:00Z`);
+  const last = rows.at(-1);
+  if (!last || nowMs - ms(last.minute) > THRESHOLDS.pathStaleMs || !over(last)) return null;
+  let start = last.minute;
+  for (let i = rows.length - 2; i >= 0; i--) {
+    const r = rows[i]!;
+    if (ms(start) - ms(r.minute) > 2 * 60_000 || !over(r)) break;
+    start = r.minute;
+  }
+  return start;
+}
+
+/**
+ * How long a run that started at `since` (a minute from overSince) has lasted, as text. The minutes of a path whose run reaches
+ * back from the latest are read PATHS_LONG_WINDOW_MS back (loadHealthFacts), so a run that starts at their start is longer than it
+ * shows: "at least".
+ */
+function runFor(since: string, nowMs: number, windowMs: number = PATHS_LONG_WINDOW_MS): string {
+  const start = Date.parse(`${since}:00Z`);
+  return `${start - (nowMs - windowMs) <= 60_000 ? "at least " : ""}${minutes(nowMs - start)}`;
+}
+
+/** A path minute's queue age: the larger of its p95 and the oldest unit it left waiting. */
+const queueAge = (r: PathStatRow): number => Math.max(r.queue_p95_ms, r.queue_oldest_ms);
+const seconds = (ms: number): string => (ms < 10_000 ? `${(ms / 1000).toFixed(1)} s` : ms < 120_000 ? `${Math.round(ms / 1000)} s` : minutes(ms));
+
+/** The minutes of each path in HealthFacts.paths, oldest first. */
+function pathRows(f: HealthFacts): Map<string, PathStatRow[]> {
+  const out = new Map<string, PathStatRow[]>();
+  for (const r of f.paths) if (pathDef(r.scope)) (out.get(r.scope) ?? out.set(r.scope, []).get(r.scope)!).push(r);
+  return out;
+}
+
+/**
+ * Each path with a queue-age target (src/db/path-meter.ts PATHS): its queue age (the larger of the p95 of the units it handled and
+ * the oldest it left waiting) has been over the target in every minute for THRESHOLDS.pathQueueWarnMs (warn) or
+ * THRESHOLDS.pathQueueFailMs (fail). Ok otherwise, with the latest minute's age as its text.
+ */
+async function pathQueueChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
+  const rows = pathRows(f);
+  return Object.entries(PATHS).filter(([, d]) => d.targetMs !== null).map(([path, d]) => {
+    const id = `path-queue:${path}`, mine = rows.get(path) ?? [], target = d.targetMs!;
+    const since = overSince(mine, (r) => queueAge(r) > target, nowMs);
+    const forMs = since === null ? 0 : nowMs - Date.parse(`${since}:00Z`);
+    const last = mine.at(-1);
+    if (since === null || forMs < THRESHOLDS.pathQueueWarnMs) {
+      return ok(id, "/pipeline", { group: "paths", ...(last && nowMs - Date.parse(`${last.minute}:00Z`) <= THRESHOLDS.pathStaleMs && { text: `${path}: queue age ${seconds(queueAge(last))} (target ${seconds(target)})` }) });
+    }
+    const worst = Math.max(...mine.filter((r) => r.minute >= since).map(queueAge));
+    return {
+      id, group: "paths", state: forMs >= THRESHOLDS.pathQueueFailMs ? "fail" : "warn", since: new Date(Date.parse(`${since}:00Z`)).toISOString(), to: "/pipeline",
+      text: `${path}: the queue age has been over its target of ${seconds(target)} for ${runFor(since, nowMs)}, up to ${seconds(worst)} (units: ${d.units})`,
+      brief: "Work waits longer than its target",
+    } satisfies Check;
+  });
+}
+
+/**
+ * The sync lanes (src/sync/lanes.ts), from the minutes of their paths: fail when one has finished nothing for its laneSilentMs (a
+ * round, a page of the poll, a chore of the chores), and when the re-read lane's oldest request stays over rereadOldestMs; warn
+ * instead while the lane waits for the GitHub rate limit's reset. A lane with no round among the minutes read counts from the first minute of the process that runs it.
+ */
+async function laneChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
+  const ms = (r: PathStatRow): number => Date.parse(`${r.minute}:00Z`);
+  const started = f.paths.find((r) => r.scope === `${PROCESS_PREFIX}periodic`);
+  const left = Number(f.syncState.rate_remaining ?? NaN), limited = Date.parse(f.syncState.rate_reset_at ?? "") > nowMs;
+  return LANES.map((lane) => {
+    const mine = f.paths.filter((r) => r.scope === lanePath(lane) || (lane === "bulk" && r.scope === "poll-page")
+      || (lane === "chores" && r.scope.startsWith(CHORE_PREFIX) && r.scope !== `${CHORE_PREFIX}main-ci`));
+    const id = `sync-lane:${lane}`, last = mine.at(-1), from = last ?? started;
+    if (!from) return ok(id, "/pipeline");
+    const waits = limited && left < (lane === "reread" ? SYNC_RESERVE : BULK_RESERVE);
+    const state = waits ? "warn" : "fail", limit = waits ? "; it waits for the GitHub rate limit's reset" : "";
+    const silent = nowMs - ms(from), since = new Date(ms(from)).toISOString();
+    if (silent > THRESHOLDS.laneSilentMs[lane]) {
+      const text = `The sync's ${lane} lane has finished nothing for ${last ? "" : "at least "}${minutes(silent)}${limit}`;
+      return { id, state, text, brief: "Changes on GitHub are read late", since, to: "/pipeline" } satisfies Check;
+    }
+    if (lane === "reread" && last && mine.length > 1 && mine.slice(-2).every((r) => r.queue_oldest_ms > THRESHOLDS.rereadOldestMs)) {
+      return { id, state, text: `The oldest change waiting to be read from GitHub is ${minutes(last.queue_oldest_ms)} old${limit}`, brief: "Changes on GitHub are read late", since: new Date(ms(last) - last.queue_oldest_ms).toISOString(), to: "/pipeline" } satisfies Check;
+    }
+    return ok(id, "/pipeline");
+  });
+}
+
+/** Each path whose minutes with units have used over its round-trip budget per unit for THRESHOLDS.pathTripsMs (warn), one line each. A run is shown no longer than PATHS_WINDOW_MS. */
+async function pathTripsChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
+  const out: Check[] = [];
+  for (const [path, mine] of pathRows(f)) {
+    const d = pathDef(path)!;
+    const perUnit = (r: PathStatRow): number => r.round_trips / r.units;
+    const since = overSince(mine.filter((r) => r.units > 0), (r) => perUnit(r) > d.budget, nowMs);
+    if (since === null || nowMs - Date.parse(`${since}:00Z`) < THRESHOLDS.pathTripsMs) continue;
+    const run = mine.filter((r) => r.minute >= since && r.units > 0);
+    const trips = run.reduce((n, r) => n + r.round_trips, 0), units = run.reduce((n, r) => n + r.units, 0);
+    out.push({
+      id: `path-trips:${path}`, group: "paths", state: "warn", since: new Date(Date.parse(`${since}:00Z`)).toISOString(), to: "/pipeline",
+      text: `${path}: ${(trips / units).toFixed(1)} database round trips per unit for ${runFor(since, nowMs, PATHS_WINDOW_MS)}, budget ${d.budget}`,
+      brief: "A path costs more database round trips than it should",
+    });
+  }
+  return out.length ? out : [ok("path-trips", "/pipeline", { group: "paths" })];
+}
+
+/** Each step with a job over JOB_TRIPS_LIMIT database round trips among those that ended in the last hour (fail): no job may cost more, whatever it handles. */
+async function jobTripsChecks({ f }: CheckCtx): Promise<Check[]> {
+  if (!f.jobTrips.length) return [ok("job-trips", "/pipeline", { group: "job-trips" })];
+  return f.jobTrips.map((r): Check => {
+    const top = topSitesText(parseDbSites(r.sites));
+    return {
+      id: `job-trips:${r.step}`, group: "job-trips", state: "fail", since: r.since, count: r.over, to: `/pipeline/${r.worstJob}`,
+      text: `${stepTitle(r.step)}: ${r.over} of ${r.jobs} job${r.jobs === 1 ? "" : "s"} of the last hour cost over ${JOB_TRIPS_LIMIT} database round trips (median ${r.median}, worst ${r.worst} in job ${r.worstJob}${top && `: ${top}`})`,
+      brief: `${stepTitle(r.step)} jobs cost more database round trips than allowed`,
+    };
+  });
+}
+
+/** The old train ends its cars within a pass or two. */
+const SWITCH_MS = 10 * 60_000;
+
+/**
+ * Each repo's merge train, old or new: no car landed for two car runs while approved PRs wait, or the oldest has waited for four
+ * (fail); a switch to the new one that the old one's cars hold up (fail); of the new one also each notice to the maintainers that is not over (warn), and an invariant that did not hold, which
+ * stops its landings (fail).
+ */
+async function mergeTrainChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
+  const out = f.trains.flatMap((t): Check[] => {
+    const slug = shownSlug(t.repo);
+    const check = (what: string, state: CheckState, since: number | null, text: string, brief: string): Check =>
+      ({ id: `merge-train:${what}:${t.repo}`, group: "merge-trains", state, since: since === null ? null : new Date(since).toISOString(), repo: t.repo, to: "/merge-train", text: `${slug}: ${text}`, brief: `${slug}: ${brief}` });
+    // Neither train runs while the item core is off, which is somebody's choice.
+    const oldest = f.core.on && t.waiting ? t.oldest : null;
+    const stalled = oldest === null ? null : Math.max(oldest, t.landed ?? 0);
+    return [
+      ...(t.violation === null ? [] : [check("stopped", "fail", null, `the merge train stopped landing because its rows contradict each other: ${clip(t.violation, 200)}. Setting its merge engine again starts it`, "the merge train stopped")]),
+      ...(stalled !== null && nowMs - stalled >= 2 * t.runMs ? [check("stalled", "fail", stalled, `no car landed for ${minutes(nowMs - stalled)} while ${t.waiting} approved PR${t.waiting === 1 ? " waits" : "s wait"}`, "nothing lands")] : []),
+      ...(oldest !== null && nowMs - oldest >= 4 * t.runMs ? [check("oldest", "fail", oldest, `the oldest approved PR has waited ${minutes(nowMs - oldest)} to land`, "an approved PR waits too long")] : []),
+      ...(t.switchedOff ? [check("merge-off", "warn", null, `${t.switchedOff} approved PR${t.switchedOff === 1 ? "" : "s"} left the merge train because Merge is off; they come back once it is on`, "Merge is off")] : []),
+      ...(t.switching && nowMs - t.switching.since >= SWITCH_MS ? [check("switching", "fail", t.switching.since, `the old merge train has not ended ${t.switching.cars} car${t.switching.cars === 1 ? "" : "s"} ${minutes(nowMs - t.switching.since)} after the switch to the new one, so nothing lands. Setting its merge engine to old goes back`, "the switch of the merge train hangs")] : []),
+      ...t.notices.map((n) => ({ ...check("notice", "warn", n.since, clip(n.text, 300), n.key.startsWith("wait:") ? "the merge train waits for an answer" : "the merge train found a fault"), id: `merge-train:notice:${t.repo}:${n.key.replace(/\s+/g, " ").slice(0, 160)}` })),
+    ];
+  });
+  return out.length ? out : [ok("merge-trains", "/merge-train", { group: "merge-trains" })];
+}
+
+/** Webhook deliveries the delivery checks found failed in the last hour (src/github/deliveries.ts), by status (warn). */
+async function webhookFailuresCheck({ f }: CheckCtx): Promise<Check[]> {
+  const n = f.webhookFailed.reduce((k, r) => k + r.n, 0);
+  if (!n) return [ok("webhook-failures", "/pipeline")];
+  return [{
+    id: "webhook-failures", state: "warn", since: null, count: n, to: "/pipeline", brief: "Webhook deliveries failed",
+    text: `${n} webhook deliver${n === 1 ? "y" : "ies"} failed in the last hour (${f.webhookFailed.map((r) => `${r.n}× ${r.status}`).join(", ")}); each is asked for again up to three attempts, and the next sync run polls`,
+  }];
+}
+
+/**
+ * The p99 of the time from GitHub's creation of an item to its `opened` event in the core, over the items opened in the last hour:
+ * ok with it as the text, warn when it passes the new-items path's target.
+ */
+/** What new items should take to reach the core when nothing fails: the webhook's re-read. The check warns only over the target. */
+const NEW_ITEM_GOAL_MS = 10_000;
+
+async function newItemLatencyCheck({ f }: CheckCtx): Promise<Check[]> {
+  const xs = [...f.newItemLatencies].sort((a, b) => a - b);
+  if (!xs.length) return [ok("new-item-latency", "/pipeline")];
+  const at = (q: number): number => xs[Math.min(xs.length - 1, Math.max(0, Math.ceil(q * xs.length) - 1))]!;
+  const p99 = at(0.99);
+  const target = PATHS["new-items"]!.targetMs!;
+  const text = `New items reached the core ${seconds(p99)} after GitHub created them (p99 of ${xs.length} in the last hour; median ${seconds(at(0.5))}, goal ${seconds(NEW_ITEM_GOAL_MS)})`;
+  return [p99 > target
+    ? { id: "new-item-latency", state: "warn", since: null, count: xs.length, to: "/pipeline", brief: "New items reach AutoCraft late", text: `${text}, over the target of ${seconds(target)}` }
+    : ok("new-item-latency", "/pipeline", { text, count: xs.length })];
+}
+
+/** The sweep of Cloudflare service tokens must keep running (any replica's) and its calls must not fail; absent without Cloudflare Access. */
+const SERVICE_TOKEN_SWEEP_STALE_MS = 3 * 3_600_000;
+async function serviceTokenSweepCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
+  if (!cfAccessConfig()) return [];
+  const m = f.serviceTokenSweep;
+  if (!m) return [ok("service-token-sweep", "/admin/health")];
+  const brief = "Cloudflare service tokens are not being cleaned up";
+  if (m.failed > 0) return [{ id: "service-token-sweep", state: "warn", since: m.at, count: m.failed, to: "/admin/health", brief, text: `The last sweep of Cloudflare service tokens had ${m.failed} failed call${m.failed === 1 ? "" : "s"}: ${clip(m.lastError ?? "", 200)}` }];
+  const okAt = m.okAt ? Date.parse(m.okAt) : NaN;
+  if (!(nowMs - okAt <= SERVICE_TOKEN_SWEEP_STALE_MS)) return [{ id: "service-token-sweep", state: "warn", since: m.okAt, to: "/admin/health", brief, text: "No sweep of Cloudflare service tokens has finished without a failure in the last 3 hours" }];
+  return [ok("service-token-sweep", "/admin/health")];
 }
 
 /** Every check, in the order the lists show them. */
-const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck];
+const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, jobWorkersCheck, referenceHashesCheck, leaderChecks, workerChecks, volumesCheck, nodesCheck, workspaceStartCheck, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, coreInboxCheck, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck, pathQueueChecks, laneChecks, pathTripsChecks, jobTripsChecks, mergeTrainChecks, webhookFailuresCheck, newItemLatencyCheck, serviceTokenSweepCheck];
 
 /** What `loadHealthFacts` needs from the thresholds and the environment. */
 export const healthOptions = () => ({
@@ -665,12 +1153,12 @@ export const healthOptions = () => ({
 });
 
 /** Every check over facts already loaded; the checks that probe GitHub or the identity run here, after the load. */
-export async function checksOf(db: Db, f: HealthFacts, o: { nowMs: number; probe?: boolean }): Promise<Check[]> {
-  return (await Promise.all(SOURCES.map((c) => c({ db, nowMs: o.nowMs, probe: o.probe, f })))).flat();
+export async function checksOf(db: Db, f: HealthFacts, o: { nowMs: number; probe?: boolean; textless?: boolean }): Promise<Check[]> {
+  return (await Promise.all(SOURCES.map((c) => c({ db, nowMs: o.nowMs, probe: o.probe, textless: o.textless, f })))).flat();
 }
 
-export async function computeChecks(db: Db, nowMs: number = Date.now(), probe = false): Promise<Check[]> {
-  return await checksOf(db, await loadHealthFacts(db, nowMs, healthOptions()), { nowMs, probe });
+export async function computeChecks(db: Db, nowMs: number = Date.now(), probe = false, textless = false): Promise<Check[]> {
+  return await checksOf(db, await loadHealthFacts(db, nowMs, healthOptions()), { nowMs, probe, textless });
 }
 
 /** The answer of GET /healthz/checks for staff: states, times and counts only; no repo, environment, account or error text. */
@@ -712,7 +1200,7 @@ export async function serveChecks(req: IncomingMessage, res: ServerResponse, db:
   if (!cached || cached.db !== db || Date.now() - cached.at >= ttlMs) {
     let body: ReturnType<typeof publicChecks>;
     try {
-      body = publicChecks(await computeChecks(db, nowMs, true));
+      body = publicChecks(await computeChecks(db, nowMs, true, true));
     } catch {
       body = { status: "fail", checks: [{ id: "database", state: "fail", since: null }] };
     }

@@ -37,7 +37,15 @@ test("a resumed run withdraws the earlier call it replaces, adopts the unchanged
   assert.deepEqual({ ...(await row(grown)) }, { state: "failed", error: RESUME_REPLACED });
   assert.equal((await row(wider)).state, "queued", "a call that names an item outside the new one is left for the job's end");
   assert.equal((await row(same)).state, "queued");
+  // The adoption inside a write that rolls back (a deadlock, run again) is undone with it: the write's next try adopts the call again.
+  await assert.rejects(db.write(async () => {
+    assert.equal(await call(run2, [5], t1), same);
+    throw new Error("rolled back");
+  }), /rolled back/);
   assert.equal(await call(run2, [5], t1), same, "the unchanged call is adopted");
+  const open = await db.all(db.k.selectFrom("remote_calls").select("id").where("job_id", "=", jobId).where("state", "in", ["queued", "leased"])
+    .where("items", "=", JSON.stringify([{ repo: "deckcraft", number: 5 }])));
+  assert.deepEqual(open.map((r) => Number(r.id)), [same], "no second call is queued for the same prompt and items");
 
   // Another restart; the job waits in the queue, and its calls' caller is gone.
   await db.run(db.k.updateTable("jobs").set({ state: "queued", resumes: 2, started_at: null }).where("id", "=", jobId));

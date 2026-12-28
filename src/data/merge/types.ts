@@ -12,6 +12,16 @@ export const BATCH_STATES = ["checking", "open", "merged", "failed", "split", "s
 export type BatchState = (typeof BATCH_STATES)[number];
 /** States of a batch that is still being worked on. */
 export const ACTIVE_BATCH: BatchState[] = ["checking", "open"];
+
+/**
+ * Why a train rebuild superseded a car: the default branch moved outside the queue (`outside`), a PR left the train or the queue
+ * (`left`), a PR was ejected from a red car (`ejected`), no check reported on the car (`silent`) or the car below it ended (`below`).
+ */
+export const REBUILD_REASONS = ["outside", "left", "ejected", "silent", "below"] as const;
+export type RebuildReason = (typeof REBUILD_REASONS)[number];
+/** Why a car was superseded without a rebuild: it did not land (`unlanded`) or the train's cut-over ended it (`cutover`). The Overview leaves these out of its rebuild count. */
+export const CLOSE_REASONS = ["unlanded", "cutover"] as const;
+export type CloseReason = (typeof CLOSE_REASONS)[number];
 /** Summary of a batch whose PR a person closed. */
 export const CLOSED_BY_PERSON = "the batch PR was closed by a person";
 /** Summary of a batch that failed because a maintainer requested changes on its PR. */
@@ -66,7 +76,12 @@ export type AttemptInput = {
 };
 export type WaitingRun = { id: number; name: string; event: string };
 export type RunApproval = { head: string; runs: WaitingRun[]; approved: number[]; reread: boolean; failed: Record<string, number>; crossRepo: boolean; checkedAt: string; approvedAt: string | null };
-export type BatchMembership = { batchId: number; state: string; branch: string; prNumber: number | null };
+/**
+ * `head`: the head the car holds the PR at. `keeps`: the car's CI started and it holds no work of AutoCraft's for a PR's landing (a
+ * conflict resolution of the PR, a car CI fix), which the PR's post-merge review covers: such a car lands that version whatever is
+ * pushed later.
+ */
+export type BatchMembership = { batchId: number; head: string; state: string; branch: string; prNumber: number | null; keeps?: true };
 export type BatchPageView = { batch: BatchView; parent: BatchState | null; children: { id: number; createdAt: string }[] };
 export type BatchListRow = BatchView & { areas: string[] };
 export type { HiddenRepos };

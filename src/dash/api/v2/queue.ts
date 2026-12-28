@@ -6,8 +6,9 @@ import { itemId, WEIGHT_DEFAULT, type ItemKey } from "../../../item/contract.ts"
 import { views } from "../../../item/view.ts";
 import { queueOf } from "../../../merge/adapter.ts";
 import { loadEjections, loadLandedCars, loadTrain } from "../../../data/merge/index.ts";
-import { carFeeds, checksSummary, waitText } from "../../../merge/car-feed.ts";
-import { carLines, closeWaitNow } from "../../../merge/queue-view.ts";
+import { carFeeds, checksSummary, waitText, type CarWait } from "../../../merge/car-feed.ts";
+import { carLinesWithCi, closeWaitNow } from "../../../merge/queue-view.ts";
+import { loadLandingHistory, planLandings } from "../../../merge/landing.ts";
 import type { CarCheck } from "../../../merge/train/types.ts";
 import type { Req } from "../../types.ts";
 import { visibleRepos } from "../visible.ts";
@@ -39,7 +40,7 @@ export async function get(db: Db, req: Req): Promise<QueueResponse> {
     const queue = await queueOf(db, repo);
     // Car members stay queued until they land, so a repo with an empty queue has no car to show.
     if (!queue.entries.length) {
-      out.push({ repo, entries: [], cars: [], wait: null, ejected: [], landed: [] });
+      out.push({ repo, entries: [], cars: [], wait: null, next: null, ejected: [], landed: [] });
       continue;
     }
     const keys = queue.entries.map((e) => e.item);
@@ -58,19 +59,23 @@ export async function get(db: Db, req: Req): Promise<QueueResponse> {
       entries.push({
         title, author, url, githubState, draft, createdAt, updatedAt, item: e.item, place: i + 1, line, label, delayed,
         ...(quiet
-          ? { approver: null, weight: WEIGHT_DEFAULT, head: "", batch: null, redMain: false }
-          : { approver: e.approver, weight: e.rank.weight, head: e.head, batch: v.queue?.batch ?? null, redMain: e.rank.redMain }),
-        refused: r.staff && !quiet ? row?.mergeRefused?.reason ?? null : null,
+          ? { approver: null, weight: WEIGHT_DEFAULT, head: "", batch: null, redMain: false, alone: [] }
+          : { approver: e.approver, weight: e.rank.weight, head: e.head, batch: v.queue?.batch ?? null, redMain: e.rank.redMain, alone: (e.alone ?? []).map((a) => a.text) }),
+        refused: r.inside(repo) && !quiet ? row?.mergeRefused?.reason ?? null : null,
       });
     });
     // As in its entry, a veiled PR's car is not shown: it is left out of the cars' members, and out of the ejected and landed lists.
     const quiet = new Set(queue.entries.filter((e) => veiled(r, e.item)).map((e) => e.item.number));
-    const [lines, closeWait] = await Promise.all([carLines(db, train, now), closeWaitNow(db, queue, train, now)]);
+    const [{ lines, ciMs }, closeWait, history] = await Promise.all([carLinesWithCi(db, train, now, true), closeWaitNow(db, queue, train, now), loadLandingHistory(db, repo)]);
+    const plan = planLandings({ now, ciMs, landed: history, cars: lines, wait: closeWait });
+    // Why a car does not land may be GitHub's refusal, which only staff read (`refused`), or name a veiled PR.
+    const waitShown = (w: CarWait): CarWait => (w.kind === "held" && (!r.inside(repo) || [...quiet].some((n) => w.why?.includes(`#${n}`))) ? { ...w, why: null } : w);
     const cars = lines.map((c) => ({
       id: c.id, index: c.index, of: c.of, state: c.state, phase: c.phase, pr: c.pr, prUrl: c.prUrl, members: c.members.filter((n) => !quiet.has(n)),
       minutesLeft: c.minutesLeft, ciEndsAt: c.ciEndsAt, failedJob: c.failedJob, openedAt: c.openedAt, ciStartedAt: c.ciStartedAt,
       checks: c.checks.map((k): QueueCheckShape => ({ name: k.name, role: k.role, state: checkState(k), startedAt: k.startedAt, completedAt: k.completedAt, url: k.url })),
-      wait: c.wait, waitText: `${waitText(c.wait)}; checks: ${checksSummary(c.checks)}`, feed: c.feed.filter((f) => f.number === null || !quiet.has(f.number)),
+      wait: waitShown(c.wait), waitText: `${waitText(waitShown(c.wait))}; checks: ${checksSummary(c.checks)}`, feed: c.feed.filter((f) => f.number === null || !quiet.has(f.number)),
+      lands: plan.cars.get(c.id) ?? null, alone: c.members.some((n) => quiet.has(n)) ? null : c.alone,
     }));
     const wait: QueueWaitShape | null = closeWait === null ? null
       : closeWait.close ? { kind: "now", until: null }
@@ -89,7 +94,7 @@ export async function get(db: Db, req: Req): Promise<QueueResponse> {
       feed: (landedFeeds.get(c.id) ?? []).filter((f) => f.number === null || !veiled(r, { repo, number: f.number })),
       members: c.members.filter((m) => !veiled(r, { repo, number: m.number })).map((m) => ({ item: { repo, number: m.number }, title: titleOf(m.number) })),
     }));
-    out.push({ repo, entries, cars, wait, ejected, landed });
+    out.push({ repo, entries, cars, wait, next: plan.next, ejected, landed });
   }
   return { repos: out };
 }

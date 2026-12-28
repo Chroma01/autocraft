@@ -46,6 +46,9 @@ export const JOBS_DOMAIN = "jobs:queue";
 /** The domain of every workspace slot: a claim that checks the session environment's free slots and takes one. */
 export const WORKSPACE_SLOTS = "workspace:slots";
 
+/** The domain of the agent build share (class workspace): the line of agent build pods, its grants and releases (src/build/agent-build-slots.ts). */
+export const AGENT_BUILD_SLOTS = "workspace:agent-builds";
+
 /** The domain of one workspace's bound calls (class workspace): a call queued for the workspace checks that no other holds it. */
 export const workspaceDomain = (id: number): string => `workspace:ws:${id}`;
 

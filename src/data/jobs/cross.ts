@@ -15,20 +15,23 @@ export function itemsStartedSince(db: Db, day: string) {
     .groupBy("j.step");
 }
 
-/**
- * Whether job `id` left a remote call open (queued or leased) or done with its reply unread, or a model run running: what its end
- * withdraws, clears or fails (runner/lifecycle.ts dropJobCalls). One statement; joins the caller's wave.
- */
-export async function jobLeftovers(db: Db, id: number): Promise<boolean> {
-  const q = queryDb(db);
-  const row = await q.get(q.k.selectNoFrom((eb) => {
+/** One row whose `left` is 1 when job `id` left something behind (jobLeftovers), else 0. */
+export function leftoversQuery(db: Db, id: number) {
+  return queryDb(db).k.selectNoFrom((eb) => {
     const t = kx.schemaEb(eb);
     const calls = t.selectFrom("main.remote_calls as c").select(eb.lit(1).as("one")).where("c.job_id", "=", id)
       .where((e) => e.or([e("c.state", "in", ["queued", "leased"]), e.and([e("c.state", "=", "done"), e("c.reply", "is not", null)])]));
     const runs = t.selectFrom("main.agent_runs as r").select(eb.lit(1).as("one")).where("r.job_id", "=", id).where("r.state", "=", "running");
     return eb.case().when(eb.or([eb.exists(calls), eb.exists(runs)])).then(eb.lit(1)).else(eb.lit(0)).end().as("left");
-  }), { label: "jobs.jobLeftovers" });
-  return Number(row?.left ?? 0) === 1;
+  });
+}
+
+/**
+ * Whether job `id` left a remote call open (queued or leased) or done with its reply unread, or a model run running: what its end
+ * withdraws, clears or fails (runner/lifecycle.ts dropJobCalls). One statement; joins the caller's wave.
+ */
+export async function jobLeftovers(db: Db, id: number): Promise<boolean> {
+  return Number((await queryDb(db).get(leftoversQuery(db, id), { label: "jobs.jobLeftovers" }))?.left ?? 0) === 1;
 }
 
 /** The daily-limit reset time per step. */

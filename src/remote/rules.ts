@@ -14,9 +14,13 @@ export const sameLogin = (a: string | null, b: string): boolean => a !== null &&
 /** What a helper's fast-lane slot takes: gating calls (its own sessions' follow-ups among them) and small-tier calls. */
 export const fastLaneFits = (r: { tier: Tier; parent_id: number | null; prompt_id: string }): boolean => gating(r) || r.tier === "small";
 
-/** The role rules: maintainers and operators; discord.* calls and calls that name no repo go to operators only. */
+/**
+ * The role rules: maintainers and operators. A call that names no repo goes to operators only, except a discord.* call: its repos
+ * are the private repos its data comes from (src/remote/calls.ts enqueueCall), so one over public repos alone names none and any
+ * maintainer's Task Runner may take it.
+ */
 export const roleFits = (role: string, c: { prompt_id: string; repos: readonly string[] }): boolean =>
-  (role === "operator" || role === "maintainer") && !((c.prompt_id.startsWith("discord.") || !c.repos.length) && role !== "operator");
+  (role === "operator" || role === "maintainer") && (role === "operator" || c.repos.length > 0 || c.prompt_id.startsWith("discord."));
 
 /**
  * Whether a Task Runner may take a call, authorship and picks apart: its user fits the role rules, may write to every repo the

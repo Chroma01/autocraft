@@ -2,32 +2,39 @@
 // commit and survives a lost application; the sweep applies an end or reopening the mirror shows for a row in any state;
 // a write GitHub's budget holds back counts no try; the pipeline's account follows whether AutoCraft works the item.
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { DatabaseSync } from "node:sqlite";
+import { afterEach, test } from "node:test";
 import { testDatabase } from "./test-db.ts";
 import type { Db } from "../src/db/index.ts";
-import type { ItemKey, ItemRow } from "../src/item/contract.ts";
+import type { ItemEvent, ItemKey, ItemRow } from "../src/item/contract.ts";
 import { saveSettings, SETTINGS } from "../src/data/control/index.ts";
 import { effectsOf, ensureItemRow, loadItemRow, writeItemRow } from "../src/data/item/index.ts";
 import { addInbox } from "../src/data/item/inbox.ts";
 import { reloadRepoOwners } from "../src/repos.ts";
 import { TEST_OWNER } from "./helpers/repos.ts";
 import { drainInbox, emit } from "../src/item/events.ts";
-import { CURSOR_EVERY, sweep, type SweepCursor, type SweepDeps } from "../src/item/sweep.ts";
-import { SWEPT_STATES } from "../src/item/contract.ts";
-import { itemsInStates } from "../src/data/item/index.ts";
+import { CURSOR_EVERY, invariants, STRANDED_GRACE_MS, sweep, type SweepCursor, type SweepDeps } from "../src/item/sweep.ts";
+import { useRoundSize, type RoundOutcome } from "../src/item/batch.ts";
+import { sweepStep } from "../src/runner/core-steps.ts";
+import { loadSweepMark } from "../src/data/jobs/index.ts";
 import { enqueue, runOutbox } from "../src/effects/outbox.ts";
 import { WritePacedError } from "../src/github/write.ts";
+import { Client, Transient } from "../src/mirror.ts";
+import { claimForWork } from "../src/github/claim.ts";
+import { pacedResultOf } from "../src/effects/paced.ts";
 import { assignmentEffect } from "../src/effects/assignment.ts";
 import { onPermissionsChanged } from "../src/item/permissions.ts";
 import { insertQuestion, loadQuestion } from "../src/data/item/index.ts";
-import { addGateRecord, endRun, insertRun, insertTask, moveTask } from "../src/data/task/index.ts";
+import { addGateRecord, endRun, insertRun, insertTask, loadTask, moveTask } from "../src/data/task/index.ts";
+import { REPORT_LOST } from "../src/task/contract.ts";
 import { WORKFLOWS_REASON } from "../src/github/push-error.ts";
+import { JobEndedError } from "../src/runner/job-scope.ts";
 
 const START = "2026-12-01T08:00:00.000Z";
 const at = (min: number) => new Date(Date.parse(START) + min * 60_000).toISOString();
 
-/** The core on, one tracked repo, and PRs 1..n in the mirror, each with a core row patched by `rows`. */
-async function world(t: Awaited<ReturnType<typeof testDatabase>>, rows: Record<number, { github: "OPEN" | "CLOSED" | "MERGED"; row: Partial<ItemRow> }>): Promise<Db> {
+/** The core on, one tracked repo, and PRs (or issues, `kind`) 1..n in the mirror, each with a core row patched by `rows`. */
+async function world(t: Awaited<ReturnType<typeof testDatabase>>, rows: Record<number, { github: "OPEN" | "CLOSED" | "MERGED"; row: Partial<ItemRow>; kind?: "issue"; body?: string }>): Promise<Db> {
   const db = await t.open({ app: true });
   const { queryDb } = await import("../src/db/query-db.ts");
   const q = queryDb(db);
@@ -37,6 +44,12 @@ async function world(t: Awaited<ReturnType<typeof testDatabase>>, rows: Record<n
   await reloadRepoOwners(db);
   for (const [n, r] of Object.entries(rows)) {
     const number = Number(n);
+    if (r.kind === "issue") {
+      await q.run(q.k.insertInto("main.items").values({ repo: "app", number, kind: "issue", state: r.github, title: `Issue ${n}`, author: "someone", body: r.body ?? null, created_at: START, updated_at: START }));
+      const row = await ensureItemRow(db, { repo: "app", number }, "issue", START);
+      if (Object.keys(r.row).length) assert.ok(await writeItemRow(db, { ...row, ...r.row }, row.version));
+      continue;
+    }
     await q.run(q.k.insertInto("main.items").values({ repo: "app", number, kind: "pr", state: r.github, title: `PR ${n}`, author: "someone", additions: 5, deletions: 0, head_oid: "a".repeat(40), head_ref: `b${n}`, head_repo: "someone/app", base_ref: "main", created_at: START, updated_at: START, ...(r.github === "MERGED" ? { merged_by: "maint" } : {}) }));
     const row = await ensureItemRow(db, { repo: "app", number }, "pr", START);
     if (Object.keys(r.row).length) assert.ok(await writeItemRow(db, { ...row, ...r.row }, row.version));
@@ -46,6 +59,8 @@ async function world(t: Awaited<ReturnType<typeof testDatabase>>, rows: Record<n
 
 const key = (number: number): ItemKey => ({ repo: "app", number });
 const by = { login: "maint", at: START, via: "github" as const };
+
+afterEach(() => useRoundSize(null));
 
 test("an event stored with its write is applied after the commit, and one whose application was lost is applied by the item step", async () => {
   const t = await testDatabase("", "sqlite");
@@ -71,6 +86,81 @@ test("an event stored with its write is applied after the commit, and one whose 
     assert.equal(await drainInbox(db, at(8)), 1);
     assert.equal((await loadItemRow(db, key(2)))?.state, "closed");
     assert.equal(await stored(), 0);
+  } finally {
+    await t.close();
+  }
+});
+
+test("a page's events are applied once: a stop before its inbox rows are deleted leaves them to the item step, which applies none again, and an item that fails keeps its rows for a retry while the others apply", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const db = await world(t, { 1: { github: "OPEN", row: {} }, 2: { github: "OPEN", row: {} }, 3: { github: "OPEN", row: {} } });
+    const { queryDb } = await import("../src/db/query-db.ts");
+    const { reduceBatch } = await import("../src/item/reduce.ts");
+    const q = queryDb(db);
+    const inbox = async () => (await q.all(q.k.selectFrom("main.item_event_inbox").select(["id", "tries", "event"]).orderBy("id"))).map((r) => ({ tries: Number(r.tries), item: (JSON.parse(r.event) as { item: ItemKey }).item.number }));
+    const lines = async (n: number) => (await q.all(q.k.selectFrom("main.item_events").select(["event_key", "line"]).where("repo", "=", "app").where("number", "=", n).orderBy("id"))).map((r) => `${r.event_key}: ${r.line}`);
+    const page = (n: number, round: string): ItemEvent[] => [
+      { item: key(n), at: at(1), kind: "comment", author: "someone", commentId: `${round}-${n}` },
+      { item: key(n), at: at(1), kind: "head-moved", head: `${round}${n}`.padEnd(40, "c"), own: true, pusher: null },
+    ];
+
+    // The page was stored with its write, and its process stopped after the steps committed, before the rows were deleted.
+    const events = [...page(1, "a"), ...page(2, "a")];
+    await db.write(() => addInbox(db, events, at(1), at(6)));
+    const applied = await reduceBatch(db, [{ item: key(1), events: page(1, "a") }, { item: key(2), events: page(2, "a") }]);
+    assert.deepEqual([...applied.values()], [null, null], "both items applied");
+    const recorded = { 1: await lines(1), 2: await lines(2) };
+    assert.ok(recorded[1].some((l) => l.startsWith("head:")) && recorded[2].some((l) => l.startsWith("head:")), `each push is recorded: ${recorded[1].join(", ")}`);
+    assert.equal((await inbox()).length, 4, "the rows are left");
+    assert.equal(await drainInbox(db, at(7)), 4, "the item step takes them once their lease ran out");
+    assert.deepEqual({ 1: await lines(1), 2: await lines(2) }, recorded, "and applies none of them again");
+    assert.deepEqual(await inbox(), [], "and deletes them");
+
+    // A page where one item's step fails: its rows wait on the retry series, the other items' are applied and deleted.
+    const raw = new DatabaseSync(t.file!, { timeout: 5000 });
+    raw.exec("CREATE TRIGGER fail_3 BEFORE INSERT ON item_events WHEN NEW.number = 3 BEGIN SELECT RAISE(ABORT, 'item 3 refuses its lines'); END");
+    await db.write(() => emit(db, ...page(1, "b"), ...page(3, "b")));
+    assert.deepEqual(await inbox(), [{ tries: 1, item: 3 }, { tries: 1, item: 3 }], "the failed item's rows are kept, each with its try counted");
+    assert.ok((await lines(1)).length > recorded[1].length, "the other item's events were applied");
+    assert.deepEqual(await lines(3), [], "the failed item's none");
+    raw.exec("DROP TRIGGER fail_3");
+    raw.close();
+    // Retries are timed from the clock.
+    assert.equal(await drainInbox(db, new Date(Date.now() + 86_400_000).toISOString()), 2, "the retry applies them");
+    assert.ok((await lines(3)).some((l) => l.startsWith("head:")));
+    assert.deepEqual(await inbox(), []);
+  } finally {
+    await t.close();
+  }
+});
+
+test("a page that fails for a new item leaves no row of it, so its retry still tells it as new", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const db = await world(t, { 1: { github: "OPEN", row: {} } });
+    const { queryDb } = await import("../src/db/query-db.ts");
+    const { reduceBatch } = await import("../src/item/reduce.ts");
+    const q = queryDb(db);
+    const rowCount = async () => (await q.all(q.k.selectFrom("main.item_state").select("number").where("number", "=", 1))).length;
+    const raw = new DatabaseSync(t.file!, { timeout: 5000 });
+    raw.exec("DELETE FROM item_state WHERE number = 1");
+    const opened: ItemEvent[] = [{ item: key(1), at: at(1), kind: "opened", itemKind: "pr" }];
+
+    // The step fails: the row the page made is taken back with it.
+    raw.exec("CREATE TRIGGER fail_1 BEFORE INSERT ON item_events WHEN NEW.number = 1 BEGIN SELECT RAISE(ABORT, 'item 1 refuses its lines'); END");
+    const failed = await reduceBatch(db, [{ item: key(1), events: opened }]);
+    assert.ok(failed.get("app#1") instanceof Error, "the item failed");
+    assert.equal(await rowCount(), 0, "its row was taken back");
+
+    // The retry makes the row itself, and its first line starts from no state.
+    raw.exec("DROP TRIGGER fail_1");
+    raw.close();
+    const retried = await reduceBatch(db, [{ item: key(1), events: opened }]);
+    assert.equal(retried.get("app#1"), null);
+    const first = await q.get(q.k.selectFrom("main.item_events").select(["state_before", "kind"]).where("number", "=", 1).orderBy("id").limit(1));
+    assert.equal(first?.state_before, null, "the first line starts from no state");
+    assert.equal(first?.kind, "opened");
   } finally {
     await t.close();
   }
@@ -121,6 +211,231 @@ test("the sweep finds the broken invariants of resting rows from their live work
   }
 });
 
+test("a sweep stops at its time slice after the item it is on, and the next one re-runs the items after it", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const waiting = { github: "OPEN" as const, row: { state: "working" as const, goal: "review" as const, started: by } };
+    const db = await world(t, { 1: waiting, 2: waiting, 3: waiting, 4: waiting, 5: waiting });
+    const run = async (after: ItemKey | null, slice: number) => {
+      const rechecked: number[] = [];
+      const r = await sweep(db, at(10), {
+        recheckRound: async (_db, items, _at, { stop }) => {
+          const out = new Map<string, RoundOutcome>();
+          for (const [i, item] of items.entries()) {
+            if (i > 0 && stop && (await stop())) break;
+            rechecked.push(item.number);
+            out.set(`${item.repo}#${item.number}`, { ok: true, reduced: { item, before: "working", after: "working", next: { type: "done", state: "working", why: "test" }, changed: false, line: null } });
+          }
+          return out;
+        },
+      }, { after, timeUp: async () => rechecked.length >= slice });
+      return { r, rechecked };
+    };
+
+    const first = await run(null, 2);
+    assert.deepEqual(first.rechecked, [1, 2], "stops once its slice is used");
+    assert.deepEqual(first.r.resumeAfter, key(2), "and says where it stopped");
+    assert.equal(first.r.start, null, "its part began at the first item");
+    const faulty = (r: { violations: { invariant: string; item: ItemKey }[] }) => [...new Set(r.violations.filter((v) => v.invariant === "I2").map((v) => v.item.number))].sort();
+    assert.deepEqual(faulty(first.r), [1, 2], "the invariants are checked on the rows it re-ran, not reported on the ones it did not reach");
+
+    const next = await run(first.r.resumeAfter, 99);
+    assert.deepEqual(next.rechecked, [3, 4, 5], "the next sweep goes on after it");
+    assert.deepEqual(next.r.start, first.r.resumeAfter, "and its part begins where the first one stopped");
+    assert.deepEqual(faulty(next.r), [3, 4, 5], "and checks the rows it re-ran");
+    assert.equal(next.r.resumeAfter, null, "and the one after starts at the first item again");
+
+    const past = await run(key(5), 99);
+    assert.deepEqual(past.rechecked, [1, 2, 3, 4, 5], "a resume point with no item after it starts again at the first item");
+    assert.equal(past.r.start, null, "and says its part began there");
+
+    const late = await run(null, 0);
+    assert.deepEqual(late.rechecked, [1], "a slice used from the start still re-runs one item");
+  } finally {
+    await t.close();
+  }
+});
+
+test("the sweep step saves where its re-runs stopped and runs its later passes; the next sweep step goes on from there", async () => {
+  const t = await testDatabase("", "sqlite");
+  // The slice ends between two pages of re-runs: pages of one item here.
+  useRoundSize(1);
+  try {
+    const db = await world(t, {
+      1: { github: "OPEN", row: { state: "working", goal: "review", started: by } },
+      2: { github: "OPEN", row: { state: "working", goal: "review", started: by } },
+      3: { github: "OPEN", row: { state: "working", goal: "review", started: by } },
+    });
+    let calls = 0;
+    const lines: string[] = [];
+    const stopped = await sweepStep(db, at(10), undefined, { log: (l) => lines.push(l), timeUp: async () => ++calls > 0 });
+    const mark = await loadSweepMark(db);
+    assert.equal(mark?.at, at(10), "the mark is saved though the re-runs stopped early");
+    assert.ok(mark && mark.checked < 3, "only part of the items were re-run");
+    assert.ok(mark?.resumeAfter, "with where they stopped");
+    assert.match(stopped.note ?? "", /next sweep/);
+    assert.ok(stopped.note?.includes("lost readings answered"), "the passes after the re-runs ran");
+
+    const rest = await sweepStep(db, at(20));
+    const after = await loadSweepMark(db);
+    assert.equal(after?.resumeAfter, null, "the next sweep reached the last item");
+    assert.equal((mark?.checked ?? 0) + (after?.checked ?? 0), 3, "and re-ran only the items the first one left");
+    assert.doesNotMatch(rest.note ?? "", /next sweep/);
+  } finally {
+    await t.close();
+  }
+});
+
+test("the sweep record notes the pass over every swept item that ended: from the sweep that began it at the first item to the one that reached the last", async () => {
+  const t = await testDatabase("", "sqlite");
+  useRoundSize(1);
+  try {
+    const db = await world(t, {
+      1: { github: "OPEN", row: { state: "working", goal: "review", started: by } },
+      2: { github: "OPEN", row: { state: "working", goal: "review", started: by } },
+      3: { github: "OPEN", row: { state: "working", goal: "review", started: by } },
+    });
+    await sweepStep(db, at(10), undefined, { timeUp: async () => true });
+    const began = await loadSweepMark(db);
+    assert.ok(began?.resumeAfter, "the first sweep stopped at its slice");
+    assert.equal(began.full, undefined, "no pass ended yet");
+    assert.equal(began.passSince, at(10), "the pass began at the first item");
+
+    await sweepStep(db, at(20));
+    const ended = await loadSweepMark(db);
+    assert.equal(ended?.resumeAfter, null);
+    assert.deepEqual(ended?.full, { since: at(10), at: at(20) }, "the sweep that reached the last item ended it");
+    assert.equal(ended?.passSince, undefined);
+
+    await sweepStep(db, at(30), undefined, { timeUp: async () => true });
+    const next = await loadSweepMark(db);
+    assert.deepEqual(next?.full, { since: at(10), at: at(20) }, "the last whole pass stays until another ends");
+    assert.equal(next?.passSince, at(30));
+  } finally {
+    await t.close();
+  }
+});
+
+test("the sweep record keeps the faults an earlier part found until the part covering their item checks it again, or the item leaves the swept states", async () => {
+  const t = await testDatabase("", "sqlite");
+  const t2 = await testDatabase("", "sqlite");
+  useRoundSize(1);
+  try {
+    const working = { github: "OPEN" as const, row: { state: "working" as const, goal: "review" as const, started: by } };
+    /**
+     * Items 1–3 working; item 1's review runs with no open run, its run ended past the grace, and the database refuses the sweep's
+     * correction: it stays working with no claimed run (I2). Item 4 is closed on GitHub with an idle row, which the first sweep
+     * corrects.
+     */
+    const setup = async (tdb: typeof t) => {
+      const db = await world(tdb, { 1: working, 2: working, 3: working, 4: { github: "CLOSED", row: {} } });
+      const task = await insertTask(db, { item: key(1), kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "a".repeat(40) }, at(-60));
+      assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: at(-60) }));
+      const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: at(-60) });
+      assert.ok(await endRun(db, run.id, { end: "infra", layer: "runner", error: "lost" }, { at: at(-STRANDED_GRACE_MS / 60_000) }));
+      const raw = new DatabaseSync(tdb.file!, { timeout: 5000 });
+      raw.exec("CREATE TRIGGER refuse_stranded BEFORE INSERT ON item_events WHEN NEW.kind = 'task-stranded' BEGIN SELECT RAISE(ABORT, 'refused'); END");
+      raw.close();
+      return { db, task };
+    };
+    const faultOn1 = async (db: Db) => ((await loadSweepMark(db))?.violations ?? []).some((v) => v.ref === "app#1" && v.invariant === "I2");
+    const firstPartOnly = { timeUp: async () => true };
+
+    {
+      const { db, task } = await setup(t);
+      await sweepStep(db, at(10), undefined, firstPartOnly);
+      const first = await loadSweepMark(db);
+      assert.deepEqual(first?.resumeAfter, key(1), "the first part re-runs item 1 alone");
+      assert.ok(await faultOn1(db), "and finds its fault");
+      assert.ok(first?.corrected.some((c) => c.ref === "app#4"), "and corrects item 4");
+
+      await sweepStep(db, at(20));
+      const second = await loadSweepMark(db);
+      assert.equal(second?.resumeAfter, null, "the second part reaches the last item");
+      assert.ok(await faultOn1(db), "the fault the first part found stays in the record");
+      assert.ok(!second?.corrected.some((c) => c.ref === "app#4"), "corrections are the last sweep's own");
+
+      // A run claimed for the task: the part covering item 1 finds it fixed.
+      await insertRun(db, { taskId: task.id, try: 2, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: at(25) });
+      await sweepStep(db, at(30), undefined, firstPartOnly);
+      assert.deepEqual((await loadSweepMark(db))?.resumeAfter, key(1));
+      assert.ok(!(await faultOn1(db)), "the fault is gone once its item was checked again");
+    }
+
+    {
+      const { db } = await setup(t2);
+      await sweepStep(db, at(10), undefined, firstPartOnly);
+      assert.ok(await faultOn1(db));
+      const { queryDb } = await import("../src/db/query-db.ts");
+      const q = queryDb(db);
+      await q.run(q.k.updateTable("main.items").set({ state: "CLOSED", closed_at: at(15), updated_at: at(15) }).where("repo", "=", "app").where("number", "=", 1));
+      await sweepStep(db, at(20));
+      assert.equal((await loadItemRow(db, key(1)))?.state, "closed", "the sweep applies the close the mirror shows");
+      assert.ok(!(await faultOn1(db)), "a fault on an item that left the swept states is not kept");
+    }
+  } finally {
+    await t.close();
+    await t2.close();
+  }
+});
+
+test("the sweep queues the next try of a task left running after its report was lost, with no work try counted, and leaves a run ending now to its own end", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const db = await world(t, { 1: { github: "OPEN", row: { state: "working", goal: "review", started: by } }, 2: { github: "OPEN", row: { state: "working", goal: "review", started: by } } });
+    // Each item's review ran and its run ended with a report lost to a restart; the end's event never reached the reducer.
+    const stranded = async (number: number, ended: string) => {
+      const task = await insertTask(db, { item: key(number), kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "a".repeat(40) }, at(0));
+      assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: at(0) }));
+      const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: at(0) });
+      assert.ok(await endRun(db, run.id, { end: "infra", layer: "runner", error: `${REPORT_LOST} the session of call 7 cannot be resumed` }, { at: ended }));
+      return task;
+    };
+    const lost = await stranded(1, at(1));
+    const ending = await stranded(2, at(60));
+    const now = at(1 + STRANDED_GRACE_MS / 60_000 + 30);
+
+    const r = await sweep(db, now);
+    const task = await loadTask(db, lost.id);
+    assert.equal(task?.state, "queued", "its next try is queued");
+    assert.equal(task?.tries, lost.tries, "the lost report counts as no work try");
+    const row = await loadItemRow(db, key(1));
+    assert.notEqual(row?.state, "working", `the item shows what it waits for: ${JSON.stringify(row?.wait)}`);
+    assert.ok(r.corrected.some((c) => c.item.number === 1), "a correction");
+    assert.deepEqual(r.violations.filter((v) => v.item.number === 1), [], "and no violation");
+    assert.equal((await loadTask(db, ending.id))?.state, "running", "a run that ended within the grace is left to its own end");
+    const pending = await loadItemRow(db, key(2));
+    assert.equal(pending?.state, "working", "its item still works for it");
+    assert.deepEqual(r.violations.filter((v) => v.item.number === 2), [], "and is no violation while its end may still apply");
+
+    await sweep(db, at(1 + STRANDED_GRACE_MS / 60_000 + 31));
+    const { queryDb } = await import("../src/db/query-db.ts");
+    const q = queryDb(db);
+    const corrections = await q.all(q.k.selectFrom("main.item_events").select("line").where("number", "=", 1).where("kind", "=", "task-stranded"));
+    assert.equal(corrections.length, 1, "a second sweep corrects nothing again");
+    assert.equal((await loadTask(db, lost.id))?.tries, lost.tries);
+
+    // Past the grace, the run's end never applied: the sweep corrects it like the other.
+    const late = await sweep(db, at(60 + STRANDED_GRACE_MS / 60_000 + 1));
+    assert.notEqual((await loadTask(db, ending.id))?.state, "running", "a run ending past the grace is corrected");
+    const ended = await q.all(q.k.selectFrom("main.item_events").select("line").where("number", "=", 2).where("kind", "=", "task-stranded"));
+    assert.equal(ended.length, 1, "by one task-stranded event");
+    assert.notEqual((await loadItemRow(db, key(2)))?.state, "working");
+    assert.deepEqual(late.violations.filter((v) => v.item.number === 2), [], "and no violation");
+
+    // The skip needs a live running task, all of whose runs ended within the grace.
+    assert.ok(pending);
+    const running = { ...(await loadTask(db, ending.id))!, state: "running" as const };
+    const i2 = (live: Parameters<typeof invariants>[1]) => invariants(pending, live).filter((v) => v.invariant === "I2");
+    const none = { claimedRuns: 0, mergeInFlight: false, questions: [] };
+    assert.equal(i2({ ...none, tasks: [running], pendingEnd: new Set([ending.id]) }).length, 0);
+    assert.equal(i2({ ...none, tasks: [], pendingEnd: new Set([ending.id]) }).length, 1, "a working row with no live task and no run");
+    assert.equal(i2({ ...none, tasks: [running], pendingEnd: new Set() }).length, 1, "a running task outside the grace");
+  } finally {
+    await t.close();
+  }
+});
+
 test("a write GitHub's budget holds back stays pending with no try counted, and goes out once the budget frees", async () => {
   const t = await testDatabase("", "sqlite");
   try {
@@ -143,6 +458,38 @@ test("a write GitHub's budget holds back stays pending with no try counted, and 
   } finally {
     await t.close();
   }
+});
+
+test("a write whose client is below its reserve stays pending as rate-limited with no try counted", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const db = await world(t, { 1: { github: "OPEN", row: { state: "working", goal: "review", started: by } } });
+    await enqueue(db, [{ item: key(1), as: null, key: "comment:app#1:x", kind: "comment", body: "hello" }], at(0));
+    // The effects job's client: it fails at the reserve instead of sleeping until the reset.
+    const client = new Client(1000, {}, { waits: false });
+    client.remaining = 10;
+    let requests = 0;
+    (client as unknown as { run: unknown }).run = () => { requests++; throw new Error("no request goes out below the reserve"); };
+    const paced = await runOutbox(db, at(1), { send: async () => ({ ok: true, result: await client.query("mutation { x }", {}) }) });
+    assert.equal(paced.paced, 1);
+    assert.equal(paced.failed + paced.retried, 0, "no failed try");
+    assert.equal(requests, 0);
+    const [held] = await effectsOf(db, key(1));
+    assert.equal(held?.state, "pending");
+    assert.equal(held?.tries, 0, "a write held at the reserve is no failed try");
+    assert.ok(held && held.nextAt > at(1), "sent again later");
+    assert.equal(pacedResultOf(held?.result)?.ref, "rate-limit");
+  } finally {
+    await t.close();
+  }
+});
+
+test("an assignment GitHub's rate limit holds back is an error the outbox keeps pending, where other stages still log it and go on", async () => {
+  const q = { query: async () => { throw new Transient("rate limit reserve: 10 points left, reserve 1000"); }, spent: 0, remaining: null };
+  const w = { db: null as never, login: "core" };
+  const me = { login: "bot", id: "U1" } as never;
+  assert.equal(await claimForWork(w, {} as never, q, "app", 1, "pr", me), false, "a stage's claim never stops it");
+  await assert.rejects(claimForWork(w, {} as never, q, "app", 1, "pr", me, {}, () => {}, true), /rate limit reserve/);
 });
 
 test("the pipeline's account is assigned when AutoCraft takes up work and unassigned when the item stops for a person", () => {
@@ -226,23 +573,51 @@ test("a PR text the mirror sees saying it depends on another tracked repo's PR l
   }
 });
 
+test("a head move the mirror sees that AutoCraft did not make names no pusher, and still ends the author ask", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const db = await world(t, { 1: { github: "OPEN", row: { authorAsk: { by, at: START } } } });
+    const { queryDb } = await import("../src/db/query-db.ts");
+    const q = queryDb(db);
+    const head = "d".repeat(40);
+    const { emitMirrorChanges, mirrorBefore } = await import("../src/mirror-events.ts");
+    await db.write(async () => {
+      const before = await mirrorBefore(db, [key(1)]);
+      await q.run(q.k.updateTable("main.items").set({ head_oid: head, updated_at: at(1) }).where("repo", "=", "app").where("number", "=", 1));
+      await emitMirrorChanges(db, [key(1)], before);
+    });
+    const row = await q.get(q.k.selectFrom("main.item_events").select(["actor", "data", "line"]).where("number", "=", 1).where("event_key", "=", `head:${head}`));
+    assert.ok(row, "the head move is in the item's history");
+    assert.equal(row.actor, null, "no one is named as its actor");
+    const data = JSON.parse(String(row.data)) as { pusher: string | null; own: boolean };
+    assert.equal(data.pusher, null);
+    assert.equal(data.own, false);
+    assert.ok(String(row.line).startsWith(`The branch moved to ${head.slice(0, 7)} (not pushed by AutoCraft)`), String(row.line));
+    assert.ok(!String(row.line).includes("someone"), "the PR author is not named as the pusher");
+    assert.equal((await loadItemRow(db, key(1)))?.authorAsk, null, "the move clears the author ask");
+  } finally {
+    await t.close();
+  }
+});
+
 test("a sweep a restart interrupted goes on after the last item it saved, and its report counts the earlier run", async () => {
-  const items = Array.from({ length: 60 }, (_, i) => key(i + 1));
+  const items = Array.from({ length: CURSOR_EVERY + 60 }, (_, i) => key(i + 1));
   const row = (item: ItemKey) => ({ item, state: "asking", wait: null }) as unknown as ItemRow;
   const rerun: number[] = [];
-  let stopAt = 40;
+  let stopAt = CURSOR_EVERY + 40;
   const deps: Partial<SweepDeps> = {
-    liftMergeBreakers: async () => [], rowsOffMirror: async () => [], liveRuns: async () => [], restingRowsWithWork: async () => [],
-    openItemsWithoutRow: async () => [], ensureItemRows: async () => [] as never, mergeCallLive: async () => false,
-    itemsInStates: async (_db, _states, o) => items.filter((k) => !o?.after || k.number > o.after.number).slice(0, o?.limit ?? 200),
-    loadItemRow: async (_db, item) => row(item),
+    liftPostMergeTrips: async () => [], expireTrips: async () => [], rowsOffMirror: async () => [], strandedTasks: async () => ({ stranded: [], pendingEnd: new Set() }), liveRuns: async () => [], restingRowsWithWork: async () => [],
+    preloadFactsMany: async () => null, openItemsWithoutRow: async () => [], ensureItemRows: async () => [] as never, mergeCallsLive: async (_db, s) => s.map(() => false),
+    itemsInStates: async () => items,
     loadItemRows: async (_db, page) => new Map(page.map((k) => [`${k.repo}#${k.number}`, row(k)])),
     liveTasksMany: async () => new Map(), openQuestionsOf: async () => new Map(),
-    recheckItem: async (_db, item) => {
-      if (item.number === stopAt) throw new Error("runner stopped");
-      rerun.push(item.number);
-      const missed = item.number === 3;
-      return { after: missed ? "idle" : "asking", next: missed ? { type: "done", state: "idle" } : { type: "ask" } } as never;
+    recheckRound: async (_db, page) => {
+      if (page.some((k) => k.number === stopAt)) throw new JobEndedError(1);
+      rerun.push(...page.map((k) => k.number));
+      return new Map(page.map((item) => {
+        const missed = item.number === 3;
+        return [`${item.repo}#${item.number}`, { ok: true, reduced: { item, before: "asking", after: missed ? "idle" : "asking", next: missed ? { type: "done", state: "idle" } : { type: "ask" }, changed: missed } as never }];
+      }));
     },
   };
   const db = { together: <T>(f: () => Promise<T>) => f() } as unknown as Db;
@@ -259,155 +634,62 @@ test("a sweep a restart interrupted goes on after the last item it saved, and it
   assert.deepEqual(r.corrected.map((c) => c.item.number), [3], "and keeps its corrections");
 });
 
-/** Fake sweep seams over `n` asking rows with no question (each an I4 fault once checked); `rerun` collects the items re-run in order. */
-function fakeSweep(n: number) {
-  const items = Array.from({ length: n }, (_, i) => key(i + 1));
+test("the job's time slice ends a page's round: the items it gave no step are neither faults nor re-run, and the next sweep starts at the first of them", async () => {
+  const items = Array.from({ length: 6 }, (_, i) => key(i + 1));
   const row = (item: ItemKey) => ({ item, state: "asking", wait: null, version: 1 }) as unknown as ItemRow;
-  const rerun: number[] = [];
-  const preloads: number[][] = [];
-  const given: (number | null)[] = [];
+  let late = false;
   const deps: Partial<SweepDeps> = {
-    liftMergeBreakers: async () => [], rowsOffMirror: async () => [], liveRuns: async () => [], restingRowsWithWork: async () => [],
-    openItemsWithoutRow: async () => [], ensureItemRows: async () => [] as never, mergeCallLive: async () => false,
-    itemsInStates: async (_db, _states, o) => items.filter((k) => !o?.after || k.number > o.after.number).slice(0, o?.limit ?? 200),
-    loadItemRow: async (_db, item) => row(item),
+    liftPostMergeTrips: async () => [], expireTrips: async () => [], rowsOffMirror: async () => [], strandedTasks: async () => ({ stranded: [], pendingEnd: new Set() }), liveRuns: async () => [], restingRowsWithWork: async () => [],
+    preloadFactsMany: async () => null, openItemsWithoutRow: async () => [], ensureItemRows: async () => [] as never, mergeCallsLive: async (_db, s) => s.map(() => false),
+    itemsInStates: async () => items,
     loadItemRows: async (_db, page) => new Map(page.map((k) => [`${k.repo}#${k.number}`, row(k)])),
     liveTasksMany: async () => new Map(), openQuestionsOf: async () => new Map(),
-    preloadFacts: async (_db, batch) => {
-      preloads.push(batch.map((k) => k.number));
-      return new Map(batch.map((k) => [`${k.repo}#${k.number}`, { item: k, row: row(k) } as never]));
-    },
-    recheckItem: async (_db, item, _at, o) => {
-      rerun.push(item.number);
-      given.push((o?.facts as { item?: ItemKey } | undefined)?.item?.number ?? null);
-      return { after: "asking", next: { type: "ask" } } as never;
+    // Items 1, 3 and 5 are done in memory; the slice ends after the round stepped 2.
+    recheckRound: async (_db, todo, _at, { stop }) => {
+      const out = new Map();
+      for (const item of [...todo.filter((k) => k.number % 2), ...todo.filter((k) => k.number % 2 === 0)]) {
+        if (item.number % 2 === 0 && late && stop && (await stop())) break;
+        out.set(`${item.repo}#${item.number}`, { ok: true, reduced: { item, before: "asking", after: "asking", next: { type: "ask" }, changed: false } });
+        late = item.number % 2 === 0;
+      }
+      return out;
     },
   };
   const db = { together: <T>(f: () => Promise<T>) => f() } as unknown as Db;
-  return { items, rerun, preloads, given, deps, db };
-}
-
-test("a sweep that used its time slice stops after a batch, and the next sweep job goes on after it, then from the first item up to where it began", async () => {
-  const f = fakeSweep(60);
-  const saves: (SweepCursor | null)[] = [];
-  const save = async (c: SweepCursor | null) => { saves.push(structuredClone(c)); };
-  const first = await sweep(f.db, at(10), f.deps, { timeUp: async () => true, save });
-  assert.ok(f.rerun.length > 0 && f.rerun.length < f.items.length, "at least one batch, not every item");
-  assert.equal(first.checked, f.rerun.length);
-  assert.equal(first.full, undefined, "no pass ended");
-  const cursor = saves.at(-1);
-  assert.ok(cursor && first.resumeAfter, "it leaves a cursor");
-  assert.equal(cursor.after.number, Math.max(...f.rerun));
-  assert.deepEqual(f.preloads.flat(), f.rerun, "each batch's facts are preloaded once, before its re-runs");
-  assert.deepEqual(f.given, f.rerun, "and each re-run gets its preloaded facts");
-  assert.deepEqual([...new Set(first.violations.map((v) => v.item.number))].sort((a, b) => a - b), f.rerun, "only the rows it re-ran are checked");
-
-  // A new job: its own counts, after the cursor; the faults the last sweep found on rows it does not re-run are kept.
-  const done = new Set(f.rerun);
-  f.rerun.length = 0;
-  const next = cursor.after.number + 1;
-  const earlier = [{ item: key(f.items.length), invariant: "I2" as const, detail: "earlier" }, { item: key(next), invariant: "I2" as const, detail: "earlier" }];
-  const from = { after: cursor.after, checked: 0, corrected: [], since: cursor.since, began: cursor.after };
-  const second = await sweep(f.db, at(20), f.deps, { from, timeUp: async () => true, earlier, save });
-  assert.ok(f.rerun[0]! > cursor.after.number, "it starts after the cursor, not at the first item");
-  assert.ok(f.rerun.every((x) => !done.has(x)), "nothing the first job re-ran");
-  assert.ok(second.violations.some((v) => v.detail === "earlier" && v.item.number === f.items.length), "an earlier fault of a row it did not reach is kept");
-  assert.ok(!second.violations.some((v) => v.detail === "earlier" && v.item.number === next), "one of a row it re-ran is checked afresh");
-
-  // Its time left, a job goes past the last item to the first, once, and stops where it began.
-  f.rerun.length = 0;
-  const third = await sweep(f.db, at(30), f.deps, { from, save });
-  assert.deepEqual([...f.rerun].sort((a, b) => a - b), f.items.map((k) => k.number), "every item once");
-  assert.ok(f.rerun[0]! > cursor.after.number && f.rerun.at(-1) === cursor.after.number, "from after the cursor round to it");
-  assert.equal(third.full?.since, cursor.since, "the pass the first job began ended");
-  assert.equal(third.resumeAfter?.number, cursor.after.number, "the next job goes on where this one began");
-
-  // A job from the first item that ends at the last leaves no cursor.
-  const whole = await sweep(f.db, at(40), f.deps, { save });
-  assert.ok(whole.full && whole.resumeAfter === null);
-  assert.equal(saves.at(-1), null, "the cursor is dropped");
+  const r = await sweep(db, at(10), deps, { timeUp: async () => late });
+  assert.deepEqual(r.violations.filter((v) => v.invariant === "reduce"), [], "an item the round gave no step is no fault");
+  assert.equal(r.resumeAfter?.number, 3, "the next sweep starts at item 4, the first the round left");
+  assert.equal(r.checked, 3, "items 1 to 3 were re-run");
 });
 
-test("after a re-run that changed something, or a row written since the preload, the rest of the batch loads its own facts", async () => {
-  const changed = fakeSweep(5);
-  const recheck = changed.deps.recheckItem!;
-  await sweep(changed.db, at(10), { ...changed.deps, recheckItem: async (db, item, now, o) => ({ ...await recheck(db, item, now, o), changed: item.number === 2 }) });
-  assert.deepEqual(changed.given, [1, 2, null, null, null]);
-
-  const written = fakeSweep(5);
-  const load = written.deps.loadItemRow!;
-  await sweep(written.db, at(10), { ...written.deps, loadItemRow: async (db, item) => ({ ...(await load(db, item))!, version: item.number === 3 ? 2 : 1 }) });
-  assert.deepEqual(written.given, [1, 2, null, null, null]);
-});
-
-test("a re-check with preloaded facts uses them while the row has their version, and loads its own once the row changed", async () => {
-  const t = await testDatabase("", "sqlite");
-  try {
-    const db = await world(t, { 1: { github: "OPEN", row: { state: "working", goal: "review", started: by } } });
-    const { recheckItem, REDUCE_DEPS } = await import("../src/item/reduce.ts");
-    const { loadFactsMany } = await import("../src/item/facts.ts");
-    // Settled first: a re-check that changes nothing ends on its read snapshot.
-    for (let i = 0; i < 5 && (await recheckItem(db, key(1), at(1 + i), "sweep")).changed; i++);
-    const pre = (await loadFactsMany(db, [key(1)], at(10))).get("app#1");
-    assert.ok(pre);
-    let loads = 0;
-    const deps = { loadFacts: async (...a: Parameters<typeof REDUCE_DEPS.loadFacts>) => { loads++; return await REDUCE_DEPS.loadFacts(...a); } };
-    await recheckItem(db, key(1), at(10), "sweep", { facts: pre, deps });
-    assert.equal(loads, 0, "the preloaded facts hold");
-    const row = (await loadItemRow(db, key(1)))!;
-    assert.ok(await writeItemRow(db, { ...row, updatedAt: at(11) }, row.version));
-    await recheckItem(db, key(1), at(12), "sweep", { facts: pre, deps });
-    assert.ok(loads > 0, "a row changed since the preload: the step reads its facts afresh");
-  } finally {
-    await t.close();
-  }
-});
-
-test("on the database, a sweep job stopped by its time slice leaves its cursor and the next job re-runs the items after it first", async () => {
-  const t = await testDatabase("", "sqlite");
-  try {
-    const rows: Parameters<typeof world>[1] = {};
-    for (let i = 1; i <= CURSOR_EVERY + 5; i++) rows[i] = { github: "OPEN", row: { state: "working", goal: "review", started: by } };
-    const db = await world(t, rows);
-    const { sweepStep } = await import("../src/runner/core-steps.ts");
-    const { loadSweepCursor, loadSweepMark } = await import("../src/data/jobs/index.ts");
-    // Settle the rows first: a sweep outside a job runs every item.
-    await sweepStep(db, at(1));
-    const swept = await itemsInStates(db, SWEPT_STATES);
-    assert.ok(swept.length > CURSOR_EVERY, "more swept items than one batch");
-
-    const timeUp = async () => true;
-    await sweepStep(db, at(10), undefined, { job: { id: 101, resumes: 0 }, timeUp });
-    const a = await loadSweepMark(db);
-    const cursor = await loadSweepCursor(db);
-    assert.ok(a?.resumeAfter && cursor?.jobId === 101, "job A leaves its cursor");
-    assert.ok(a.checked < swept.length);
-
-    await sweepStep(db, at(20), undefined, { job: { id: 102, resumes: 0 }, timeUp });
-    const b = await loadSweepMark(db);
-    assert.equal(b?.checked, swept.length - a.checked, "job B re-runs the rest, not job A's items again");
-    assert.ok(b?.full, "and so ends the pass job A began");
-    assert.equal(b.resumeAfter, undefined, "the next job starts at the first item");
-    assert.equal(await loadSweepCursor(db), null, "the cursor is dropped");
-  } finally {
-    await t.close();
-  }
-});
-
-test("a sweep batch's preloaded facts save the statements each re-run would read itself", async () => {
-  const t = await testDatabase("", "sqlite");
-  try {
-    const rows: Parameters<typeof world>[1] = {};
-    for (let i = 1; i <= CURSOR_EVERY; i++) rows[i] = { github: "OPEN", row: { state: "working", goal: "review", started: by } };
-    const db = await world(t, rows);
-    await sweep(db, at(1));
-    const unbatched = await db.meter(() => sweep(db, at(2), { preloadFacts: async () => new Map() }));
-    const batched = await db.meter(() => sweep(db, at(3)));
-    assert.equal(batched.value.rerun, unbatched.value.rerun, "the same items re-run");
-    assert.ok(batched.stats.statements < unbatched.stats.statements, `${batched.stats.statements} statements with the preload, ${unbatched.stats.statements} without`);
-  } finally {
-    await t.close();
-  }
+test("an item whose step throws is reported and skipped: the sweep applies the other mirror ends and re-runs every other item", async () => {
+  const items = [key(1), key(2), key(3)];
+  const row = (item: ItemKey) => ({ item, state: "asking", wait: null }) as unknown as ItemRow;
+  const rerun: number[] = [], ended: number[] = [];
+  const deps: Partial<SweepDeps> = {
+    liftPostMergeTrips: async () => [], expireTrips: async () => [], strandedTasks: async () => ({ stranded: [], pendingEnd: new Set() }), liveRuns: async () => [], restingRowsWithWork: async () => [],
+    preloadFactsMany: async () => null, openItemsWithoutRow: async () => [], ensureItemRows: async () => [] as never, mergeCallsLive: async (_db, s) => s.map(() => false),
+    rowsOffMirror: async () => [10, 11].map((n) => ({ item: key(n), state: "idle", github: "MERGED", mergedBy: null, updatedAt: null })) as never,
+    reduceEvents: async (_db, events) => new Map(events.map((e) => {
+      if (e.item.number === 10) return [e, new TypeError("Cannot read properties of undefined (reading 'length')")];
+      ended.push(e.item.number);
+      return [e, null];
+    })),
+    itemsInStates: async () => items,
+    loadItemRows: async (_db, page) => new Map(page.map((k) => [`${k.repo}#${k.number}`, row(k)])),
+    liveTasksMany: async () => new Map(), openQuestionsOf: async () => new Map(),
+    recheckRound: async (_db, page) => new Map(page.map((item): [string, RoundOutcome] => {
+      const id = `${item.repo}#${item.number}`;
+      if (item.number === 1) return [id, { ok: false, error: new Error("facts unreadable") }];
+      rerun.push(item.number);
+      return [id, { ok: true, reduced: { item, before: "asking", after: "asking", next: { type: "ask" }, changed: false } as never }];
+    })),
+  };
+  const db = { together: <T>(f: () => Promise<T>) => f() } as unknown as Db;
+  const r = await sweep(db, at(10), deps);
+  assert.deepEqual(ended, [11], "the mirror end after the failing one is applied");
+  assert.deepEqual(rerun, [2, 3], "the items after the failing one are re-run");
+  assert.deepEqual(r.violations.filter((v) => v.invariant === "reduce").map((v) => v.item.number).sort((a, b) => a - b), [1, 10], "each failure is reported");
 });
 
 test("a PR the mirror sees for the first time links the open PRs whose text already named it, by number and link, and not a longer number", async () => {
@@ -424,12 +706,95 @@ test("a PR the mirror sees for the first time links the open PRs whose text alre
     await q.run(q.k.insertInto("main.items").values({ repo: "lib", number: 7, kind: "pr", state: "OPEN", title: "PR 7", author: "someone", head_oid: "c".repeat(40), head_ref: "b7", head_repo: `${TEST_OWNER}/lib`, base_ref: "main", created_at: START, updated_at: START }));
     await ensureItemRow(db, { repo: "lib", number: 7 }, "pr", START);
 
-    const { relinkNamers } = await import("../src/deps/links.ts");
-    await db.write(() => relinkNamers(db, [{ repo: "lib", number: 7 }], at(1)));
+    const { relinkAfterMirror } = await import("../src/deps/links.ts");
+    await relinkAfterMirror(db, { relinked: [], firstSeen: [{ repo: "lib", number: 7 }], heads: [], unmerged: [], moved: [] }, at(1));
     const { loadLinks } = await import("../src/data/deps/index.ts");
     const from = (await loadLinks(db, [key(1), key(2)])).from;
     assert.deepEqual(from.get("app#1")?.map((l) => `${l.on.repo}#${l.on.number}:${l.source}`), ["lib#7:body"]);
     assert.equal(from.get("app#2")?.length ?? 0, 0, "lib#70 does not name lib#7");
+  } finally {
+    await t.close();
+  }
+});
+
+test("an issue whose text depends on an open issue waits for it: it starts once that closes as completed, asks once when it closes as not planned, and goes on when the line leaves its text", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    // 11 depends on 10, 13 on 12, 15 on 14; 16 only mentions 14 in prose.
+    const issue = (body?: string) => ({ github: "OPEN" as const, row: {}, kind: "issue" as const, ...(body ? { body } : {}) });
+    const db = await world(t, {
+      10: issue(), 11: issue("Part of the series.\n\nDepends on #10"), 12: issue(), 13: issue("## Depends on\n\n- #12\n\n## Notes\nnone"),
+      14: issue(), 15: issue("Blocked by #14, #10"), 16: issue("This is like #14, it depends on how #14 goes."),
+    });
+    const { queryDb } = await import("../src/db/query-db.ts");
+    const q = queryDb(db);
+    const { emitMirrorChanges, mirrorBefore } = await import("../src/mirror-events.ts");
+    /** A mirror write of issue `n`, as the sync makes it: the events commit with it. */
+    const mirror = async (n: number, set: { body?: string; state?: string; state_reason?: string | null }, when: string): Promise<void> => {
+      await db.write(async () => {
+        const before = await mirrorBefore(db, [key(n)]);
+        await q.run(q.k.updateTable("main.items").set({ ...set, ...(set.state === "CLOSED" ? { closed_at: when } : {}), updated_at: when }).where("repo", "=", "app").where("number", "=", n));
+        await emitMirrorChanges(db, [key(n)], before);
+      });
+    };
+    const live = async (n: number) => (await q.all(q.k.selectFrom("main.tasks").select(["kind", "state"]).where("repo", "=", "app").where("number", "=", n).where("state", "in", ["queued", "running"])));
+    // The texts were written before AutoCraft read them: an edit the mirror sees finds their links.
+    for (const n of [11, 13, 15, 16]) await mirror(n, { body: `${(await q.get(q.k.selectFrom("main.items").select("body").where("repo", "=", "app").where("number", "=", n)))!.body}\n` }, at(1));
+    const start = async (n: number, when: string) => emit(db, { item: key(n), at: when, key: `command:${n}:${when}`, kind: "command", by: { ...by, at: when }, text: "review", commands: [{ word: "review" }] });
+    for (const n of [11, 13, 15, 16]) await start(n, at(2));
+
+    for (const n of [11, 13, 15]) {
+      const row = await loadItemRow(db, key(n));
+      assert.equal(row?.state, "waiting", `#${n} waits for its dependency`);
+      assert.equal(row?.wait?.kind, "item");
+      assert.equal((row?.wait?.detail as { why?: string }).why, "blocker");
+      assert.deepEqual(await live(n), [], `#${n} runs no task while it waits`);
+    }
+    assert.ok((await live(16)).length > 0, "a mention in prose holds nothing");
+
+    // 10 closes as completed: 11 starts its review.
+    await mirror(10, { state: "CLOSED", state_reason: "COMPLETED" }, at(3));
+    assert.ok((await live(11)).length > 0, "the dependant starts once its dependency closed as completed");
+    assert.equal((await loadItemRow(db, key(15)))?.state, "waiting", "one of two dependencies landing leaves the other waited on");
+
+    // 12 closes as not planned: 13 asks its maintainers once, and starts nothing.
+    await mirror(12, { state: "CLOSED", state_reason: "NOT_PLANNED" }, at(4));
+    const r13 = await loadItemRow(db, key(13));
+    assert.equal(r13?.state, "asking");
+    const asked = await q.all(q.k.selectFrom("main.questions").select(["kind", "cause", "state"]).where("repo", "=", "app").where("number", "=", 13));
+    assert.equal(asked.length, 1, "one question");
+    assert.equal(JSON.parse(asked[0]!.cause).rule, "upstream-closed");
+    assert.deepEqual(await live(13), []);
+
+    // The line leaves 15's text: nothing holds it any more.
+    await mirror(15, { body: "No dependency now." }, at(5));
+    assert.ok((await live(15)).length > 0, "a dependency removed from the text releases the item");
+  } finally {
+    await t.close();
+  }
+});
+
+test("a search page's reviewer verdict for an item the mirror already holds reaches the core like a full write's", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    // A refusal only a person's review clears: an approval the mirror stores ends it.
+    const refused = { head: "a".repeat(40), at: START, reason: "a required review is missing", canClear: false };
+    const db = await world(t, { 1: { github: "OPEN", row: { state: "working", goal: "review", started: by, mergeRefused: refused } } });
+    assert.ok((await loadItemRow(db, key(1)))?.mergeRefused, "the refusal is held");
+    const { syncBySearch } = await import("../src/mirror.ts");
+    const { HOME_OWNER_KEY } = await import("../src/owners.ts");
+    await saveSettings(db, [{ key: HOME_OWNER_KEY, value: TEST_OWNER }], "test");
+    await reloadRepoOwners(db);
+    const { saveGates } = await import("../src/data/mirror/checks.ts");
+    const { gateRow, writerReviews } = await import("../src/merge/writer-reviews.ts");
+    const opinion = (state: string) => ({ id: "R1", author: { login: "dana" }, authorAssociation: "MEMBER", createdAt: START, submittedAt: START, state });
+    await saveGates(db, [gateRow("app", 1, writerReviews([opinion("CHANGES_REQUESTED")]), at(1))]);
+    // The item is stored at the update time the page shows, so it is held: its row is not written, but its review reading is.
+    const node = { __typename: "PullRequest", repository: { name: "app", owner: { login: TEST_OWNER } }, number: 1, title: "PR 1", updatedAt: START, state: "OPEN", mergeable: null, reviewDecision: null,
+      commits: { nodes: [] }, latestOpinionatedReviews: { totalCount: 1, nodes: [opinion("APPROVED")] } };
+    const c = { spent: 0, remaining: 5000 as number | null, async query() { return { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [node] } }; } };
+    await syncBySearch(db, c as never, ["app"], at(-60), at(60).replace(/\.\d+Z$/, "Z"), []);
+    assert.equal((await loadItemRow(db, key(1)))?.mergeRefused, null, "the core heard the approval");
   } finally {
     await t.close();
   }

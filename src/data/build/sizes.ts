@@ -3,8 +3,8 @@
 //
 // Memory, first match wins: an operator's size (as it is); the history size (the median build's peak as request, the highest peak
 // with headroom as limit, from the last AUTO_DAYS days of measured builds in Kubernetes environments); an OOM floor (kept under the
-// history size); else the environment's. CPU, per plan step: the typical cores its runs in the same builds used (cpuHistory), which
-// pods.ts stepCpu keeps between the environment's request and limit. Warm target: an operator's choice, or automatic from the size of the repository's last
+// history size); else the environment's. CPU, per plan step: the typical cores and CPU-seconds its runs in the same builds used
+// (cpuHistory), which pods.ts stepCpuOf and stepCpu turn into a request between the environment's request and limit. Warm target: an operator's choice, or automatic from the size of the repository's last
 // published warm version.
 import type { TaskResult } from "../../../web/src/api/types.ts";
 import type { Db } from "../../db/index.ts";
@@ -16,10 +16,10 @@ import { mainHeadsOf } from "../mirror/fragments.ts";
 import { headOf } from "./main-head.ts";
 import { createTasks } from "./tasks-write.ts";
 import type {
-  MemorySource, NewTask, RepoSizing, SizePatch, StepMemory, WarmFacts, WarmQueueRow, WarmSource, WarmTarget,
+  MemorySource, NewTask, RepoSizing, SizePatch, StepMemory, WarmFacts, WarmLockMark, WarmQueueRow, WarmSource, WarmTarget,
 } from "./types.ts";
 import { WARM_STEP } from "./types.ts";
-import { warmBytesKey, warmKeyOfRepo, warmRebuildKey } from "./warm-key.ts";
+import { warmBytesKey, warmKeyOfRepo, warmLockKey, warmRebuildKey } from "./warm-key.ts";
 import { loadWarmReflink } from "./build-state.ts";
 
 /** Measured builds the history size needs, and how far back it looks. */
@@ -53,7 +53,10 @@ const larger = (a: StepMemory, b: StepMemory): StepMemory => ({ requestBytes: Ma
 export const autoWarmTarget = (bytes: number | null, reflink: boolean): WarmTarget =>
   (!bytes ? "none" : reflink || warmTmpfsBytes(bytes) > AUTO_TMPFS_MAX_BYTES ? "pvc" : "tmpfs");
 
-type History = { mem: RepoSizing["history"]; cpu: RepoSizing["cpu"] };
+/** Whether a repo whose stored target is `set` (none: automatic) and whose published version has `bytes` has a warm target, as loadSizings decides it. */
+export const hasWarmTarget = (set: string | null | undefined, bytes: number | null): boolean => (isTarget(set) ? set : autoWarmTarget(bytes, true)) !== "none";
+
+type History = { mem: RepoSizing["history"] } & Pick<RepoSizing, "cpu" | "cpuSeconds">;
 const historyCache = new WeakMap<Db, Map<string, { at: number; v: History }>>();
 const forget = (db: Db, repos: string[]): void => { for (const r of repos) historyCache.get(db)?.delete(r); };
 
@@ -95,13 +98,22 @@ function memoryHistory(rows: { results: string; plan: string }[]): RepoSizing["h
   return { requestBytes: Math.min(roundUp(Math.max(median(peaks), AUTO_MIN_REQUEST_BYTES)), limit), limitBytes: limit, builds: peaks.length };
 }
 
+/** The share of its job count a run's average cores reach for the run to count as held back by it (cpuHistory). */
+export const SATURATED = 0.85;
 /**
- * The typical cores each plan step used, in millicores: per step name with at least AUTO_MIN_BUILDS measured runs, the median of
- * the newest AUTO_BUILDS runs' average cores (CPU time over run time). A run counts when the step ran to its end (any exit code,
- * the tests may fail), not when it timed out or was OOM-killed, and only after AUTO_CPU_MIN_MS, below which the start dominates.
+ * The typical cores each plan step used, in millicores, and the CPU-seconds it took: per step name with at least AUTO_MIN_BUILDS
+ * measured runs, the median of the newest AUTO_BUILDS runs' average cores (CPU time over run time), and with as many passing runs,
+ * the median of the newest AUTO_BUILDS passing runs' CPU time. A run counts when the step ran to its end (for the cores any exit
+ * code, the tests may fail; a failing test run may stop early, so its CPU time does not count), not when it timed out or was
+ * OOM-killed, and only after AUTO_CPU_MIN_MS, below which the start dominates. A run that AutoCraft gave a cargo job count
+ * (TaskResult.jobs) and that averaged at least SATURATED of it counts as twice that job count instead of its average.
  */
-export function cpuHistory(rows: { results: string }[]): RepoSizing["cpu"] {
-  const byStep = new Map<string, number[]>();
+export function cpuHistory(rows: { results: string }[]): Pick<RepoSizing, "cpu" | "cpuSeconds"> {
+  const cores = new Map<string, number[]>(), secs = new Map<string, number[]>();
+  const add = (m: Map<string, number[]>, step: string, v: number) => {
+    const seen = m.get(step) ?? m.set(step, []).get(step)!;
+    if (seen.length < AUTO_BUILDS) seen.push(v);
+  };
   for (const r of rows) {
     let results: TaskResult[];
     try {
@@ -112,13 +124,16 @@ export function cpuHistory(rows: { results: string }[]): RepoSizing["cpu"] {
     if (!Array.isArray(results)) continue;
     for (const x of results) {
       if (!x || typeof x.step !== "string" || typeof x.cpuMs !== "number" || !(x.cpuMs > 0) || !(x.durationMs >= AUTO_CPU_MIN_MS) || x.timedOut || x.oomKilled || x.exitCode === null) continue;
-      const seen = byStep.get(x.step) ?? byStep.set(x.step, []).get(x.step)!;
-      if (seen.length < AUTO_BUILDS) seen.push(x.cpuMs / x.durationMs);
+      const avg = x.cpuMs / x.durationMs;
+      // A run held to its job count cannot show that the step would use more, so a saturated one asks for twice that (stepCpu caps it at the environment's cpuLimit).
+      add(cores, x.step, typeof x.jobs === "number" && x.jobs > 0 && avg >= SATURATED * x.jobs ? 2 * x.jobs : avg);
+      if (x.exitCode === 0) add(secs, x.step, x.cpuMs / 1000);
     }
   }
-  const out: Record<string, number> = {};
-  for (const [step, cores] of byStep) if (cores.length >= AUTO_MIN_BUILDS) out[step] = Math.ceil(median(cores) * 10) * 100;
-  return out;
+  const cpu: Record<string, number> = {}, cpuSeconds: Record<string, number> = {};
+  for (const [step, xs] of cores) if (xs.length >= AUTO_MIN_BUILDS) cpu[step] = Math.ceil(median(xs) * 10) * 100;
+  for (const [step, xs] of secs) if (xs.length >= AUTO_MIN_BUILDS) cpuSeconds[step] = Math.round(median(xs));
+  return { cpu, cpuSeconds };
 }
 
 type SizeRow = { repo: string; memory_request_bytes: number; memory_limit_bytes: number; updated_at: string; reason: string; warm_target: string; memory_source: string };
@@ -161,11 +176,11 @@ export async function loadSizings(db: Db, repos: string[] | "all"): Promise<Map<
   ]));
   const byRepo = new Map<string, { results: string; plan: string }[]>();
   for (const r of hist) (byRepo.get(r.repo) ?? byRepo.set(r.repo, []).get(r.repo)!).push(r);
-  for (const repo of stale) cache.set(repo, { at: now, v: { mem: memoryHistory(byRepo.get(repo) ?? []), cpu: cpuHistory(byRepo.get(repo) ?? []) } });
+  for (const repo of stale) cache.set(repo, { at: now, v: { mem: memoryHistory(byRepo.get(repo) ?? []), ...cpuHistory(byRepo.get(repo) ?? []) } });
   const rowOf = new Map(sizes.map((r) => [r.repo, r]));
   const sizeOf = new Map(bytes.map((r) => [r.key.slice("warm_bytes:".length), Number(r.value)]));
   for (const repo of names) {
-    const row = rowOf.get(repo), { mem: history, cpu } = cache.get(repo)!.v;
+    const row = rowOf.get(repo), { mem: history, cpu, cpuSeconds } = cache.get(repo)!.v;
     const own = row ? { requestBytes: Number(row.memory_request_bytes), limitBytes: Number(row.memory_limit_bytes) } : null;
     const [memory, memorySource]: [StepMemory | null, MemorySource] =
       own && row!.memory_source === "operator" ? [own, "operator"]
@@ -177,7 +192,7 @@ export async function loadSizings(db: Db, repos: string[] | "all"): Promise<Map<
     const auto = autoWarmTarget(b, reflink);
     const set = row?.warm_target;
     out.set(repo, {
-      repo, memory, memorySource, history, cpu,
+      repo, memory, memorySource, history, cpu, cpuSeconds,
       warmTarget: isTarget(set) ? set : auto, warmSource: (isTarget(set) ? "operator" : "auto") satisfies WarmSource, autoWarmTarget: auto, warmBytes: b,
       reflink, updatedAt: row?.updated_at ?? null, reason: row?.reason ?? null,
     });
@@ -253,8 +268,8 @@ function ranWith(r: { sandbox_env: string | null; warm_image: string | null }, i
 
 /**
  * What the warm gates read for each of `repos`, in one wave of 4 statements: the current default-branch head (the main-CI head the
- * latest poll saw), whether a finished warm build at it counts (`attempted`), the open warm tasks, the newest warm claim and the
- * forced rebuild. A finished build counts when it was queued under `o.rev` or later; a failed one when it was queued under `o.version`
+ * latest poll saw), whether a finished warm build at it counts (`attempted`), the open warm tasks, the newest warm claim, the
+ * forced rebuild and whether the head's Cargo.lock changed since the last published warm version. A finished build counts when it was queued under `o.rev` or later; a failed one when it was queued under `o.version`
  * (each version tries a failing head once); both only for the toolchain image `o.image`.
  */
 export async function loadWarmFacts(db: Db, repos: string[], o: { version: string; rev: number; image: string }): Promise<Map<string, WarmFacts>> {
@@ -271,18 +286,56 @@ export async function loadWarmFacts(db: Db, repos: string[], o: { version: strin
         (eb) => eb.fn.sum<number>(eb.case().when("state", "in", ["queued", "claimed", "running"]).then(1).else(0).end()).as("open"),
         (eb) => eb.fn.sum<number>(eb.case().when("state", "in", ["claimed", "running"]).then(1).else(0).end()).as("active"), (eb) => eb.fn.max("claimed_at").as("newest")])
       .where("step", "=", WARM_STEP).where(kx.inList(db, "repo", names)).groupBy("repo")),
-    q.all(k.selectFrom("main.build_state").select(["key", "value"]).where(kx.inList(db, "key", names.map(warmRebuildKey)))),
+    q.all(k.selectFrom("main.build_state").select(["key", "value"]).where(kx.inList(db, "key", [...names.map(warmRebuildKey), ...names.map(warmLockKey)]))),
   ]));
   const attempted = new Set(finished.filter((r) => (r.state === "done" ? (r.warm_rev ?? 0) >= o.rev : r.warm_version === o.version) && ranWith(r, o.image)).map((r) => r.repo));
   const openOf = new Map(counts.map((r) => [r.repo, r])), claimed = new Map(counts.map((r) => [r.repo, r.newest])), force = new Map(forced.map((r) => [r.key, Number(r.value)]));
   for (const h of heads) {
-    const f = openOf.get(h.repo), id = force.get(warmRebuildKey(h.repo));
+    const f = openOf.get(h.repo), id = force.get(warmRebuildKey(h.repo)), head = (h.head as string | null) ?? null;
+    const lock = lockMark(forced.find((r) => r.key === warmLockKey(h.repo))?.value);
     out.set(h.repo, {
-      head: (h.head as string | null) ?? null, attempted: attempted.has(h.repo), open: Number(f?.open ?? 0), active: Number(f?.active ?? 0),
-      newestClaimedAt: claimed.get(h.repo) ?? null, forcedTask: id !== undefined && Number.isInteger(id) ? id : null,
+      head, attempted: attempted.has(h.repo), open: Number(f?.open ?? 0), active: Number(f?.active ?? 0),
+      newestClaimedAt: claimed.get(h.repo) ?? null, forcedTask: id !== undefined && Number.isInteger(id) ? id : null, lockChanged: head !== null && lock?.head === head && lock.changed,
     });
   }
   return out;
+}
+
+/** A stored WarmLockMark, or null when the value is not one. */
+export function lockMark(v: string | undefined): WarmLockMark | null {
+  try {
+    const o = JSON.parse(v ?? "") as Partial<WarmLockMark>;
+    return o && typeof o.head === "string" && typeof o.changed === "boolean" ? { head: o.head, changed: o.changed } : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Per repo of `repos`: the head of its newest warm build that is done, claimed or running (a build in flight already brings its
+ * head's Cargo.lock), and its stored WarmLockMark. 2 statements.
+ */
+export async function loadWarmLockInputs(db: Db, repos: string[]): Promise<Map<string, { baseline: string | null; mark: WarmLockMark | null }>> {
+  const names = [...new Set(repos)];
+  const out = new Map<string, { baseline: string | null; mark: WarmLockMark | null }>();
+  if (!names.length) return out;
+  const q = queryDb(db), { k } = q;
+  const [done, marks] = await db.together(() => Promise.all([
+    q.all(k.selectFrom("main.build_tasks").select(["repo", "head_sha"]).where("id", "in",
+      k.selectFrom("main.build_tasks").select((eb) => eb.fn.max<number>("id").as("id")).where("step", "=", WARM_STEP).where("state", "in", ["done", "claimed", "running"]).where(kx.inList(db, "repo", names)).groupBy("repo"))),
+    q.all(k.selectFrom("main.build_state").select(["key", "value"]).where(kx.inList(db, "key", names.map(warmLockKey)))),
+  ]));
+  const baseline = new Map(done.map((r) => [r.repo, r.head_sha])), mark = new Map(marks.map((r) => [r.key, r.value]));
+  for (const repo of names) out.set(repo, { baseline: baseline.get(repo) ?? null, mark: lockMark(mark.get(warmLockKey(repo))) });
+  return out;
+}
+
+/** Stores a WarmLockMark per repo. 1 statement. */
+export async function saveWarmLockMarks(db: Db, rows: ({ repo: string } & WarmLockMark)[]): Promise<void> {
+  if (!rows.length) return;
+  const q = queryDb(db), at = new Date().toISOString();
+  const values = rows.map((r) => ({ key: warmLockKey(r.repo), value: JSON.stringify({ head: r.head, changed: r.changed }), updated_at: at }));
+  for (const part of kx.batches(values)) await q.run(q.k.insertInto("main.build_state").values(part).onConflict((oc) => oc.column("key").doUpdateSet(kx.excluded(["value", "updated_at"]))));
 }
 
 /** Whether a warm build of the repo's head is to be queued: it has a head, no warm task is open, and the head was not built already (unless `force`). */
@@ -292,12 +345,13 @@ export function warmGate(f: WarmFacts, _nowMs: number, force = false): "queue" |
 
 /**
  * The claim-time gate for the queued warm task `taskId`: it waits while another warm build of the repo runs, while the last one was
- * claimed less than `minIntervalMs` ago (a burst of merges coalesces into one publish), or when the head was built already, unless
- * this task is the forced rebuild.
+ * claimed less than `minIntervalMs` ago (a burst of merges coalesces into one publish) unless the head's Cargo.lock differs from the
+ * newest warm build's (placement and warm starts need the new lock's crates), or when the head was built already, unless this
+ * task is the forced rebuild.
  */
 export function warmClaimGate(f: WarmFacts, nowMs: number, taskId: number, minIntervalMs = 15 * 60_000): "claim" | "wait" {
   if (!f.head || f.active > 0) return "wait";
-  if (f.newestClaimedAt !== null && f.newestClaimedAt > new Date(nowMs - minIntervalMs).toISOString()) return "wait";
+  if (!f.lockChanged && f.newestClaimedAt !== null && f.newestClaimedAt > new Date(nowMs - minIntervalMs).toISOString()) return "wait";
   return f.forcedTask !== taskId && f.attempted ? "wait" : "claim";
 }
 

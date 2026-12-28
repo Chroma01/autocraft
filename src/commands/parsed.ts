@@ -26,7 +26,7 @@ export type CloseReason = { as: "completed" | "not-planned" } | { as: "duplicate
 
 /** One command word with its arguments, as the parser understood it. */
 export type CommandPart =
-  | { word: "review" | "fix-up" | "implement" | "plan" | "merge" | "backlog" | "hold" | "resume" | "take" | "release" | "autorepin" | "ignore" | "update"; args?: string }
+  | { word: "review" | "investigate" | "fix-up" | "implement" | "plan" | "merge" | "backlog" | "hold" | "resume" | "take" | "release" | "autorepin" | "ignore" | "update"; args?: string }
   /** `args`: the person's own words for the author, as written. */
   | { word: "ask-author"; args?: string }
   /** `comment`: the person's words after `close:`, as written, posted as the closing comment. */
@@ -37,7 +37,9 @@ export type CommandPart =
   }
   | { word: "weight"; weight: number }
   /** After an entry word's colon, a clause that puts the merge off ("keep it open"): the work comes back to the person instead of merging. */
-  | { word: "no-merge" };
+  | { word: "no-merge" }
+  /** `after #N[, owner/repo#M]` beside goal work: it starts once those items have landed. A null repo is the item's own. */
+  | { word: "after"; on: { repo: string | null; number: number }[] };
 
 /**
  * `items` is the list after a colon; empty means the item the text was written on. `understood` is the canonical text of what was

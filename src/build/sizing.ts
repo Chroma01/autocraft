@@ -12,7 +12,13 @@
 //
 // CPU, per plan step: with AUTO_MIN_BUILDS measured runs of the step in the same builds, the request is the median run's average
 // cores (CPU time over run time, TaskResult.cpuMs), at least the environment's cpuRequest and at most its cpuLimit (pods.ts
-// stepCpu); without, the environment's cpuRequest. The limit is the environment's cpuLimit.
+// stepCpu); without, the environment's cpuRequest. A step runs with CARGO_BUILD_JOBS and RUST_TEST_THREADS at its request's
+// cores (pods.ts stepThreadEnv, recorded as TaskResult.jobs), so a run that averaged at least SATURATED of its job count counts as
+// twice that job count, and a step that scales grows; one that does not (clippy) settles near what it uses. A Node test step
+// (`cpuFromRequest` in the plan) is sized from its median passing run's CPU-seconds and the environment's testTargetSec instead
+// (pods.ts stepCpuOf); without history it gets half the cpuLimit; at most testCpuMax cores either way. The limit is twice the
+// request, at most the environment's cpuLimit (pods.ts stepCpuLimitM). A `cpuBurst` step always requests the environment's cpuRequest;
+// its limit is BURST_FACTOR times that, and its job count the limit's cores.
 //
 // Warm target (src/build/warm-mount.ts): an operator's choice, or automatic from the repository's last published warm
 // version and the nodes' reflink probes (loadWarmReflink): on the task's volume (`pvc`) where the nodes reflink, else in

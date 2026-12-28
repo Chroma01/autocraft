@@ -71,9 +71,10 @@ export async function failLease(db: Db, lease: LiveLease, f: { error: string; sk
 /**
  * A run its helper stopped at a progress limit (Submit.limit): the call fails at once, with no retry of its own and no cool-off
  * strike, since neither the runner nor the call's text failed; `stop` (JSON {limit, lastText}) tells its caller to go on from the
- * workspace (src/task/session.ts). The attempt's run keeps the tokens and the failure text. False when the lease was not the one named.
+ * workspace (src/task/session.ts). The attempt's run keeps the tokens and the failure text, with `summary` when given. False when the lease
+ * was not the one named.
  */
-export async function stopLease(db: Db, lease: LiveLease, a: { error: string; stop: string; usage: Tokens | null; duration: number; output?: Uint8Array }, now: number): Promise<boolean> {
+export async function stopLease(db: Db, lease: LiveLease, a: { error: string; stop: string; usage: Tokens | null; duration: number; output?: Uint8Array; summary?: string }, now: number): Promise<boolean> {
   const q = queryDb(db);
   const ok = await callsWrite(db, leaseEnd(lease), async () => {
     const up = await q.run(q.k.updateTable("main.remote_calls").set({
@@ -83,7 +84,7 @@ export async function stopLease(db: Db, lease: LiveLease, a: { error: string; st
     if (Number(up.changes) !== 1) return false;
     await bury(db, [{ id: lease.id, hash: lease.secretHash }], now);
     await wakeJobs(db, [wakeKey.call(lease.id)]);
-    if (lease.runId !== null) await finishRuns(db, [{ id: lease.runId, state: "failed", ...(a.usage && { tokens: a.usage }), error: a.error, summary: "stopped at its limit", ...(a.output && { output: a.output }) }]);
+    if (lease.runId !== null) await finishRuns(db, [{ id: lease.runId, state: "failed", ...(a.usage && { tokens: a.usage }), error: a.error, summary: a.summary ?? "stopped at its limit", ...(a.output && { output: a.output }) }]);
     return true;
   });
   if (ok) dropQueueCache(db);
@@ -102,7 +103,7 @@ export async function refuseLease(db: Db, lease: LiveLease, to: RefusalRetry, a:
     if (to) {
       const bundle = "tier" in to ? JSON.stringify({ ...JSON.parse((await q.get(q.k.selectFrom("main.remote_calls").select("bundle").where("id", "=", lease.id)))!.bundle), tier: to.tier }) : null;
       const up = await q.run(leaseWhere(q.k.updateTable("main.remote_calls").set((eb) => ({
-        state: "queued", refusals: eb("refusals", "+", 1), lease_secret_hash: null, token_id: null, claim_id: null, lease_timeout_ms: null, started_at: null, queued_since: now, error: a.error, progress: null,
+        state: "queued", refusals: eb("refusals", "+", 1), lease_secret_hash: null, token_id: null, claim_id: null, lease_timeout_ms: null, started_at: null, queued_since: now, room_seen_at: null, error: a.error, progress: null,
         picked_by: null, picked_at: null, pick_until: null,
         // The bundle hash stays: a resumed job adopts the call as it was asked.
         ...("token" in to ? { refused_token: to.token } : { tier: to.tier, asked_model: to.model, bundle: bundle! }),

@@ -1,10 +1,11 @@
 // The process cache of the active prompt revisions, which the prompt registry reads through setPromptSource (src/prompts).
-// Postgres: invalidated by the `prompts` notification topic plus a 10 s safety re-read. SQLite: the `prompts` counter is
+// Postgres: invalidated by the `prompts` notification topic plus a 10 s safety re-read where no pulse watches the counter. SQLite: the `prompts` counter is
 // read on each ensure and the rows only when it moved. Every process (dashboard, runner jobs, Discord, periodic) calls
 // ensurePrompts before it renders a prompt, so a save reaches the next call in any of them.
 import type { Db, Subscription } from "../../db/index.ts";
-import { BASE_SCOPE, GUIDANCE_PROMPT_ID, setPromptSource } from "../../prompts/index.ts";
-import { loadActive } from "./revisions.ts";
+import { confirmedPrompts } from "../control/index.ts";
+import { BASE_SCOPE, GUIDANCE_PROMPT_ID, REVIEW_INSTRUCTIONS_ID, setPromptSource } from "../../prompts/index.ts";
+import { activeOf, loadActive } from "./revisions.ts";
 import type { PromptRevision } from "./types.ts";
 
 const SAFETY_MS = 10_000;
@@ -12,10 +13,14 @@ const SAFETY_MS = 10_000;
 type Held = {
   base: Map<string, PromptRevision>;
   guidance: Map<string, PromptRevision>;
+  /** Each repo's review instructions (REVIEW_INSTRUCTIONS_ID). */
+  review: Map<string, PromptRevision>;
   /** SQLite: the `prompts` counter the rows were read at. */
   seq: number | null;
   /** Postgres: when the rows were read; 0: invalidated. */
   at: number;
+  /** Postgres: the generation of the prompts' mark the read was made under (confirmedPrompts). */
+  gen: number | undefined;
 };
 /**
  * The cache of one handle: the rows read through it, its subscription and its read under way. A process reads through one
@@ -42,6 +47,7 @@ setPromptSource({
     return r ? { body: r.body, rev: r.rev, follows: r.follows } : null;
   },
   guidance: (repo) => served?.guidance.get(repo)?.body ?? "",
+  review: (repo) => served?.review.get(repo)?.body ?? "",
 });
 
 /** The waits before the second and third try of a read. */
@@ -58,13 +64,14 @@ async function retried<T>(fn: () => Promise<T>): Promise<T> {
   throw new Error(`cannot read the prompt revisions: ${String((last as Error)?.message ?? last).slice(0, 120)}`);
 }
 
-function hold(c: Cache, rows: PromptRevision[], seq: number | null, at: number): void {
-  const base = new Map<string, PromptRevision>(), guidance = new Map<string, PromptRevision>();
+function hold(c: Cache, rows: PromptRevision[], seq: number | null, at: number, gen?: number): void {
+  const base = new Map<string, PromptRevision>(), guidance = new Map<string, PromptRevision>(), review = new Map<string, PromptRevision>();
   for (const r of rows) {
     if (r.scope === BASE_SCOPE) base.set(r.promptId, r);
     else if (r.promptId === GUIDANCE_PROMPT_ID) guidance.set(r.scope, r);
+    else if (r.promptId === REVIEW_INSTRUCTIONS_ID) review.set(r.scope, r);
   }
-  c.held = { base, guidance, seq, at };
+  c.held = { base, guidance, review, seq, at, gen };
   if (cache === c) served = c.held;
 }
 
@@ -79,9 +86,9 @@ async function refresh(c: Cache): Promise<void> {
     console.log(`prompt revisions: ${(e as Error).message}; the rows read earlier stay in use`);
   };
   if (db.dialect === "postgres") {
-    const startedAt = Date.now(), inv = c.invalidations;
+    const startedAt = Date.now(), inv = c.invalidations, gen = confirmedPrompts(db);
     try {
-      hold(c, await retried(() => loadActive(db)), null, inv === c.invalidations ? startedAt : 0);
+      hold(c, await retried(() => loadActive(db)), null, inv === c.invalidations ? startedAt : 0, gen);
     } catch (e) {
       if (!c.held || c.held.at === 0) throw e;
       keep(e);
@@ -113,7 +120,10 @@ function cacheFor(db: Db): Cache {
 
 function fresh(c: Cache): boolean {
   if (c.db.dialect !== "postgres" || !c.held) return false;
-  return c.held.at > 0 && Date.now() - c.held.at < SAFETY_MS && c.sub?.listening() === true;
+  if (!c.held.at || c.sub?.listening() !== true) return false;
+  // A pulse that watches the prompts' counter confirms the rows (src/data/control/held.ts): no re-read in case a notification was lost.
+  const gen = confirmedPrompts(c.db);
+  return (gen !== undefined && gen === c.held.gen) || Date.now() - c.held.at < SAFETY_MS;
 }
 
 /**
@@ -127,6 +137,29 @@ export async function ensurePrompts(db: Db): Promise<void> {
   await (c.inflight ??= refresh(c).finally(() => { c.inflight = null; }));
 }
 
+/** What a statement read for promptsRead: when it started, the notifications counted by then and the generation of the prompts' mark (Postgres). */
+export type PromptsRead = { held: number | null; startedAt: number; invalidations: number; gen?: number };
+
+/**
+ * What a statement that also brings the cache up to date reads for it, where ensurePrompts would read now: the active rows
+ * (activeQuery) and the `prompts` counter, the rows only when the counter is not `held`, the one the rows held were read at (null:
+ * none held, and always on Postgres). Undefined when ensurePrompts would read nothing (Postgres between notifications) or a read of
+ * its own is under way.
+ */
+export function promptsRead(db: Db): PromptsRead | undefined {
+  const c = cacheFor(db);
+  if (c.inflight || fresh(c)) return undefined;
+  return { held: db.dialect === "postgres" ? null : c.held?.seq ?? null, startedAt: Date.now(), invalidations: c.invalidations, gen: confirmedPrompts(db) };
+}
+
+/** Keeps what a statement read for promptsRead `read`: the counter and the active rows, or null rows when the counter had not moved. */
+export function holdPrompts(db: Db, read: PromptsRead, seq: number, rows: readonly Record<string, unknown>[] | null): void {
+  const c = cacheFor(db);
+  if (rows === null) return;
+  if (db.dialect === "postgres") hold(c, activeOf(rows), null, read.invalidations === c.invalidations ? read.startedAt : 0, read.gen);
+  else if (c.held?.seq !== seq) hold(c, activeOf(rows), seq, 0);
+}
+
 /**
  * Marks the rows held as out of date after this process wrote a revision, so its next ensure reads them again instead of
  * waiting for its own notification (Postgres delivers it after the commit, asynchronously). Other processes learn of the
@@ -138,10 +171,13 @@ export function invalidatePrompts(): void {
   if (cache.held) cache.held.at = 0;
 }
 
-/** The active revision of a prompt in a scope ("base", or a repo for its guidance), as last ensured. */
+/** The active revision of a prompt in a scope ("base", or a repo for its guidance or review instructions), as last ensured. */
 export function activeRow(promptId: string, scope: string): PromptRevision | null {
-  return (scope === BASE_SCOPE ? served?.base.get(promptId) : promptId === GUIDANCE_PROMPT_ID ? served?.guidance.get(scope) : undefined) ?? null;
+  return (scope === BASE_SCOPE ? served?.base.get(promptId) : promptId === GUIDANCE_PROMPT_ID ? served?.guidance.get(scope) : promptId === REVIEW_INSTRUCTIONS_ID ? served?.review.get(scope) : undefined) ?? null;
 }
 
 /** A repository's guidance text, as last ensured; "" for none. */
 export const guidanceOf = (repo: string): string => served?.guidance.get(repo)?.body ?? "";
+
+/** A repository's review instructions, as last ensured; "" for none. */
+export const reviewInstructionsOf = (repo: string): string => served?.review.get(repo)?.body ?? "";

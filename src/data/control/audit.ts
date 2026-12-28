@@ -1,12 +1,14 @@
 // The audit table: writers, the GitHub write log and typed readers (M06 control-b).
-import type { Expression, SqlBool } from "kysely";
+import type { Compilable, Expression, SqlBool } from "kysely";
 import { paceDomain } from "../../db/domains.ts";
 import { domainWrite } from "../../db/domain-write.ts";
-import type { Db } from "../../db/index.ts";
+import type { BatchResult, Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 import { GITHUB_ACTIONS } from "../../github/actions.ts";
 import { unclearWrite } from "../../github/unsent.ts";
+import { ownCommitRows } from "./commits.ts";
 import type { AuditFilter, AuditPageFilter, AuditRow, AuditWhere, Details, NewAudit, PaceKey, WriteLogRow, WritePace } from "./types.ts";
 
 const AUDIT = "main.audit";
@@ -22,9 +24,9 @@ const BULK_SHARE = 0.5;
  * and CI run controls are neither held back nor counted.
  */
 export const CONTENT_ACTIONS: ReadonlySet<string> = new Set([
-  "act-comment", "fixup-comment", "fixissue-comment", "conflict-comment", "cifix-comment", "implement-comment", "eval-comment",
-  "pr-status-comment", "pr-status-ping", "fixissue-claim", "core-comment", "core-reply", "core-close-comment", "core-ask-author",
-  "github-command-reply", "review-post",
+  "act-comment", "fixup-comment", "fixissue-comment", "conflict-comment", "cifix-comment", "implement-comment", "eval-comment", "groom-comment",
+  "pr-status-comment", "pr-status-ping", "fixissue-claim", "core-comment", "core-pr-review", "core-reply", "core-close-comment", "core-ask-author",
+  "github-command-reply", "review-post", "train-comment",
   "core-followup", "eval-issue", "postmerge-file", "act-open-issue", "premerge-followup", "discord-issue-open", "discord-issue-bot",
   "batch-pr", "fixissue-pr", "implement-pr", "carry-pr", "red-main-pr",
   "label-create", "act-transfer",
@@ -163,18 +165,61 @@ async function paceRows(db: Db, keys: readonly { identity: string; owner: string
 }
 
 /**
+ * The last hour's paced GitHub writes per identity and owner key, most used first, each with the hourly budget it counts against:
+ * the audited writes that booked a key and the paced writes without an audit row, as paceRows reads them. 2 statements.
+ */
+export async function loadPaceUse(db: Db, now: number): Promise<{ identity: string; owner: string; used: number; limit: number }[]> {
+  const q = queryDb(db);
+  const since = new Date(now - PACE_WINDOW_MS).toISOString();
+  const [audited, unaudited] = await db.together(() => Promise.all([
+    q.all(q.k.selectFrom((eb) => eb.selectFrom(AUDIT)
+      .select((e) => [kx.jsonText(db, valid(db, e), "$.identity").as("identity"), kx.jsonText(db, valid(db, e), "$.paceOwner").as("owner")])
+      .where("at", ">=", since).as("w"))
+      .select((eb) => ["w.identity", "w.owner", eb.fn.countAll<number>().as("n")])
+      .where("w.identity", "is not", null).where("w.owner", "is not", null).groupBy(["w.identity", "w.owner"])),
+    q.all(q.k.selectFrom("write_pace").select((eb) => ["identity", "owner", eb.fn.countAll<number>().as("n")]).where("at", ">=", since).groupBy(["identity", "owner"])),
+  ]));
+  const out = new Map<string, { identity: string; owner: string; used: number; limit: number }>();
+  for (const r of [...audited, ...unaudited]) {
+    if (r.identity === null || r.owner === null) continue;
+    const key = `${r.identity}\t${r.owner}`;
+    const row = out.get(key) ?? { identity: String(r.identity), owner: String(r.owner), used: 0, limit: PACE_PER_HOUR };
+    row.used += Number(r.n);
+    out.set(key, row);
+  }
+  return [...out.values()].sort((a, b) => b.used - a.used || a.identity.localeCompare(b.identity) || a.owner.localeCompare(b.owner));
+}
+
+/**
  * Inserts the `started` row after checking the pacing window under the key's domain (paceDomain), which every write that
  * reads and books the key's budget takes; `pace: null` inserts without the check. The caller sleeps for `wait` and retries.
  * Call it outside a transaction: the row must commit before the GitHub call.
  */
-export async function beginWrite(db: Db, o: { at: string; login: string; action: string; target: string; details: Details; pace: WritePace | null }): Promise<{ id: number; paceOwner: string | null } | { wait: number }> {
+export async function beginWrite(db: Db, o: { at: string; login: string; action: string; target: string; details: Details; pace: WritePace | null; claim?: () => Promise<boolean> }): Promise<{ id: number; paceOwner: string | null } | { wait: number } | { lost: true }> {
   const q = queryDb(db);
-  const insert = async (d: Details): Promise<number> => Number((await q.get(q.k.insertInto(AUDIT)
-    .values({ at: o.at, login: o.login, action: o.action, target: o.target, details: JSON.stringify(d) }).returning(kx.rowid(AUDIT).as("rowid"))))!.rowid);
+  const row = (d: Details) => q.k.insertInto(AUDIT).values({ at: o.at, login: o.login, action: o.action, target: o.target, details: JSON.stringify(d) }).returning(kx.rowid(AUDIT).as("rowid"));
+  const insert = async (d: Details): Promise<number> => Number((await q.get(row(d)))!.rowid);
   const started = { ...o.details, state: "started" };
-  if (!o.pace) return { id: await insert(started), paceOwner: null };
+  const claim = o.claim;
+  // An unpaced row is an append no other row decides: one statement that takes only its row lock, sent with its BEGIN and COMMIT.
+  if (!o.pace && !claim) return { id: await retryRows(db, () => atomically(db, 1, () => insert(started))), paceOwner: null };
+  if (!o.pace) {
+    // `claim` (an effect's lease, src/effects/outbox.ts) is taken in the row's write. Pipelined, both are deferred and go out in
+    // one message with the BEGIN and COMMIT, the row's id coming back with it.
+    const id = await retryRows(db, () => db.write(async () => {
+      if (!(await claim!())) return null;
+      if (!q.defers()) return await insert(started);
+      let made: number | null = null;
+      await q.defer(row(started), { onRows: (rows) => { made = Number(rows[0]?.rowid); } });
+      return () => made;
+    }, { rows: true, pipeline: true }));
+    const made = typeof id === "function" ? id() : id;
+    if (made === null || !Number.isFinite(made)) return { lost: true };
+    return { id: made, paceOwner: null };
+  }
   const pace = o.pace;
   return await paceWrite(db, pace, async () => {
+    if (claim && !(await claim())) return { lost: true as const };
     const now = Date.parse(o.at);
     const wait = paceWait(await paceRows(db, [pace], now), pace.bulk, now);
     if (wait > 0) return { wait };
@@ -205,14 +250,106 @@ export async function beginPacedWrite(db: Db, o: { at: string; pace: WritePace }
 /** Writes the final `done` or `failed` details; the caller keeps `paceOwner` in them. */
 export async function finishWrite(db: Db, id: number, details: Details): Promise<void> {
   const q = queryDb(db);
-  await q.run(q.k.updateTable(AUDIT).set({ details: JSON.stringify(details) }).where(kx.rowid(AUDIT), "=", id));
+  const update = q.k.updateTable(AUDIT).set({ details: JSON.stringify(details) }).where(kx.rowid(AUDIT), "=", id);
+  // Deferred in a pipelined write (predicted: the row is there).
+  if (q.defers()) await q.defer(q.k.with("w", () => update.returning(kx.rowid(AUDIT).as("rowid"))).selectNoFrom([kx.deferredCheck("w", 1, `audit ${id}`)]));
+  else await q.run(update);
+}
+
+/**
+ * The `started` rows of unpaced writes made together (one GitHub request for several targets), in one statement: their ids in
+ * the order given. Call it outside a transaction, as beginWrite.
+ */
+export async function beginWrites(db: Db, rows: readonly { at: string; login: string; action: string; target: string; details: Details }[]): Promise<number[]> {
+  if (!rows.length) return [];
+  const q = queryDb(db);
+  const values = rows.map((r) => ({ at: r.at, login: r.login, action: r.action, target: r.target, details: JSON.stringify({ ...r.details, state: "started" }) }));
+  const got = await retryRows(db, () => atomically(db, 1, () => q.all(q.k.insertInto(AUDIT).values(values).returning(kx.rowid(AUDIT).as("rowid")))));
+  // Postgres returns an insert's rows in the order of its values; SQLite too, and its rowids grow with them.
+  return got.map((r) => Number(r.rowid)).sort((a, b) => a - b);
+}
+
+/** A caller's own rows that commit in the same write as a group's audit rows: their statements, the domains they need, and who reads what they returned. */
+export type AlongWrite = { statements: readonly Compilable<unknown>[]; locks: readonly string[]; done?: (results: BatchResult[]) => void };
+
+/**
+ * The `started` rows of a group of writes and the caller's rows (`also`), in one write: each write's row id, or null for a paced write
+ * left out because its key has no room now for all the group's writes. One round trip; one more for a group with paced writes, whose keys' budgets
+ * are read first, in the message that takes their domains. Call it outside a transaction, as beginWrite.
+ */
+export async function beginGrouped(db: Db, rows: readonly { at: string; login: string; action: string; target: string; details: Details; pace: WritePace | null }[], now: number, also?: AlongWrite): Promise<(number | null)[]> {
+  const q = queryDb(db);
+  const insert = (some: typeof rows) => (some.length ? [q.k.insertInto(AUDIT)
+    .values(some.map((r) => ({ at: r.at, login: r.login, action: r.action, target: r.target, details: JSON.stringify({ ...r.details, state: "started" }) })))
+    .returning(kx.rowid(AUDIT).as("rowid"))] : []);
+  const statements = also?.statements ?? [], locks = also?.locks ?? [];
+  const settle = (some: typeof rows, results: BatchResult[]): (number | null)[] => {
+    also?.done?.(results.slice(some.length ? 1 : 0));
+    // As beginWrites: the ids grow with the values.
+    const ids = some.length ? results[0]!.rows.map((r) => Number(r.rowid)).sort((a, b) => a - b) : [];
+    const at = new Map(some.map((r, i) => [r, ids[i]!] as const));
+    return rows.map((r) => at.get(r) ?? null);
+  };
+  const paces = new Map(rows.flatMap((r) => (r.pace ? [[`${r.pace.identity}\t${r.pace.owner}`, r.pace] as const] : [])));
+  if (!paces.size) {
+    if (!rows.length && !statements.length) return [];
+    return settle(rows, locks.length ? await q.batch([...insert(rows), ...statements], { locks }) : await retryRows(db, () => q.batch([...insert(rows), ...statements], { rows: true })));
+  }
+  return await domainWrite(db, [...locks, ...[...paces.values()].map(paceDomain)], "a GitHub write's budget", async () => {
+    const recent = await paceRows(db, [...paces.values()], now);
+    const fits = (key: string): boolean => {
+      const mine = rows.filter((r) => r.pace && `${r.pace.identity}\t${r.pace.owner}` === key);
+      return paceRoom(recent.filter((r) => `${r.identity}\t${r.owner}` === key), mine.some((r) => r.pace!.bulk), now).room >= mine.length;
+    };
+    const open = new Set([...paces.keys()].filter(fits));
+    const some = rows.filter((r) => !r.pace || open.has(`${r.pace.identity}\t${r.pace.owner}`));
+    return settle(some, await q.batch([...insert(some), ...statements], { commit: true }));
+  }, { pipeline: true });
+}
+
+/**
+ * Records a group of writes in one write: the final details of those made (`done`), the `started` rows of those not made deleted
+ * (`unmade`), the commits they pushed, and the caller's rows. One round trip.
+ */
+export async function endGrouped(db: Db, o: { done: readonly { id: number; details: Details }[]; unmade: readonly number[]; commits: readonly { repo: string; sha: string; action: string }[] }, also?: AlongWrite): Promise<void> {
+  const q = queryDb(db);
+  const own = [
+    ...(o.done.length ? [finishRows(db, o.done)] : []),
+    ...(o.unmade.length ? [abandonRows(db, o.unmade)] : []),
+    ...(o.commits.length ? [ownCommitRows(db, o.commits)] : []),
+  ];
+  const all = [...own, ...also?.statements ?? []];
+  if (!all.length) return;
+  const locks = also?.locks ?? [];
+  const results = locks.length ? await q.batch(all, { locks }) : await retryRows(db, () => q.batch(all, { rows: true }));
+  also?.done?.(results.slice(own.length));
+}
+
+/** The statement that writes the final details of several rows. */
+function finishRows(db: Db, rows: readonly { id: number; details: Details }[]): Compilable<unknown> {
+  const k = queryDb(db).k as any;
+  const v = kx.valuesTable(db, rows.map((r) => ({ id: r.id, details: JSON.stringify(r.details) })), { id: "bigint", details: "text" }, "v");
+  return k.updateTable(AUDIT).from(v).set((eb: any) => ({ details: eb.ref("v.details") })).where((eb: any) => eb(kx.rowid(AUDIT), "=", eb.ref("v.id")));
+}
+
+/** The statement that deletes those of the rows `ids` still `started`. */
+const abandonRows = (db: Db, ids: readonly number[]) => queryDb(db).k.deleteFrom(AUDIT)
+  .where((eb) => eb.and([kx.inList(db, kx.rowid(AUDIT), [...ids], "bigint"), eb(kx.jsonText(db, valid(db, eb), "$.state"), "=", "started")]));
+
+/** finishWrite of several rows in one statement. */
+export async function finishWrites(db: Db, rows: readonly { id: number; details: Details }[]): Promise<void> {
+  if (rows.length <= 1) {
+    for (const r of rows) await finishWrite(db, r.id, r.details);
+    return;
+  }
+  const q = queryDb(db);
+  await retryRows(db, () => atomically(db, 1, () => q.run(finishRows(db, rows))));
 }
 
 /** Deletes `started` rows of writes parked at a stop. */
 export async function abandonWrites(db: Db, ids: number[]): Promise<void> {
   if (!ids.length) return;
-  const q = queryDb(db);
-  await q.run(q.k.deleteFrom(AUDIT).where((eb) => eb.and([kx.inList(db, kx.rowid(AUDIT), ids, "bigint"), eb(kx.jsonText(db, valid(db, eb), "$.state"), "=", "started")])));
+  await queryDb(db).run(abandonRows(db, ids));
 }
 
 /** How long each key waits for the budget now, keyed `action\tidentity\towner`. */
@@ -229,17 +366,74 @@ export async function loadPaceWaits(db: Db, keys: PaceKey[], now: number): Promi
   return out;
 }
 
-/** How many writes other than bulk ones each key may start now (paceRoom), keyed `identity\towner`. */
-export async function loadPaceRooms(db: Db, keys: readonly { identity: string; owner: string }[], now: number): Promise<Map<string, number>> {
-  const out = new Map<string, number>();
+/** How many writes each key may start now (paceRoom), keyed `identity\towner`: `room` for writes other than bulk ones, `bulkRoom` for bulk ones. */
+async function paceRooms(db: Db, keys: readonly { identity: string; owner: string }[], now: number): Promise<Map<string, { room: number; bulkRoom: number }>> {
+  const out = new Map<string, { room: number; bulkRoom: number }>();
   if (!keys.length) return out;
   const by = new Map<string, Awaited<ReturnType<typeof paceRows>>>();
   for (const r of await paceRows(db, keys, now)) {
     const k = `${r.identity}\t${r.owner}`;
     (by.get(k) ?? by.set(k, []).get(k)!).push(r);
   }
-  for (const k of keys) out.set(`${k.identity}\t${k.owner}`, paceRoom(by.get(`${k.identity}\t${k.owner}`) ?? [], false, now).room);
+  for (const k of keys) {
+    const rows = by.get(`${k.identity}\t${k.owner}`) ?? [];
+    out.set(`${k.identity}\t${k.owner}`, { room: paceRoom(rows, false, now).room, bulkRoom: paceRoom(rows, true, now).room });
+  }
   return out;
+}
+
+/** How many writes other than bulk ones each key may start now (paceRoom), keyed `identity\towner`. */
+export async function loadPaceRooms(db: Db, keys: readonly { identity: string; owner: string }[], now: number): Promise<Map<string, number>> {
+  return new Map([...await paceRooms(db, keys, now)].map(([k, r]) => [k, r.room]));
+}
+
+/**
+ * Books the writes of one key at `at` at once, under the key's domain like beginWrite: `want.normal` writes other than bulk
+ * ones and `want.bulk` bulk ones, as many as the key's room (loadPaceRooms) lets start now, recorded in `write_pace` (one
+ * insert), where every other writer counts them. Bulk writes are booked only out of the room bulk writes may use, so slots they
+ * could not use are not held. Older records are dropped, as beginPacedWrite does. `reserved`: the writes booked; `bulk`: how
+ * many of them a bulk write may use. The writes made on it are audited without a pacing check of their own (beginWrite with
+ * `pace: null` and the key's `paceOwner`); releasePace deletes the booking once they are, as their audit rows count from then on.
+ */
+export async function reservePace(db: Db, pace: { identity: string; owner: string }, want: { normal: number; bulk: number }, at: string): Promise<{ reserved: number; bulk: number }> {
+  const q = queryDb(db);
+  return await paceWrite(db, pace, async () => {
+    const now = Date.parse(at);
+    const rooms = (await paceRooms(db, [pace], now)).get(`${pace.identity}\t${pace.owner}`) ?? { room: 0, bulkRoom: 0 };
+    const bulk = Math.max(0, Math.min(rooms.bulkRoom, rooms.room, want.bulk));
+    const reserved = Math.max(0, Math.min(rooms.room, Math.max(0, want.normal) + bulk));
+    if (!reserved) return { reserved, bulk: 0 };
+    await q.run(q.k.deleteFrom("write_pace").where("at", "<", new Date(now - PACE_WINDOW_MS).toISOString()));
+    await q.run(q.k.insertInto("write_pace").values(Array.from({ length: reserved }, () => ({ at, identity: pace.identity, owner: pace.owner }))));
+    return { reserved, bulk: Math.min(bulk, reserved) };
+  });
+}
+
+/**
+ * How long the key is paused by a secondary-limit failure now (0: not paused): one cheap read of the key's failed rows of the
+ * last SECONDARY_PAUSE_MS, as paceWait counts the pause. A write on a booked slot (reservePace) asks it, as the booking
+ * checked the key's room only once, and another writer of the key may have hit the limit since.
+ */
+export async function secondaryPause(db: Db, pace: { identity: string; owner: string }, now: number): Promise<number> {
+  const q = queryDb(db);
+  const since = new Date(now - SECONDARY_PAUSE_MS).toISOString();
+  const rows = await q.all(q.k.selectFrom(AUDIT)
+    .select((eb) => ["at", kx.jsonText(db, valid(db, eb), "$.error").as("error")])
+    .where("at", ">=", since)
+    .where((eb) => eb.and([
+      eb(kx.jsonText(db, valid(db, eb), "$.identity"), "=", pace.identity),
+      eb(kx.jsonText(db, valid(db, eb), "$.paceOwner"), "=", pace.owner),
+      eb(kx.jsonText(db, valid(db, eb), "$.state"), "=", "failed"),
+    ])));
+  const last = rows.filter((r) => SECONDARY_LIMIT.test(r.error ?? "")).map((r) => Date.parse(r.at)).sort((a, b) => a - b).at(-1);
+  const wait = last === undefined ? 0 : last + SECONDARY_PAUSE_MS - now;
+  return wait > 0 ? Math.max(wait, 1) : 0;
+}
+
+/** Deletes a booking reservePace made at `at`. */
+export async function releasePace(db: Db, pace: { identity: string; owner: string }, at: string): Promise<void> {
+  const q = queryDb(db);
+  await q.run(q.k.deleteFrom("write_pace").where("identity", "=", pace.identity).where("owner", "=", pace.owner).where("at", "=", at));
 }
 
 /** A resumed job's earlier successful and unfinished write rows (those with a `writeKey`), newest first, by `action\ttarget`. */
@@ -268,6 +462,17 @@ export async function loadWriteTries(db: Db, w: { action: string; target: string
     .where("target", "=", w.target).where("action", "=", w.action).where((eb) => kx.inList(db, kx.jsonText(db, valid(db, eb), "$.writeKey"), w.keys))
     .orderBy(kx.rowid(AUDIT), "desc").limit(20));
   return rows.map((r) => ({ id: Number(r.id), at: r.at, details: parseDetails(r.details) ?? {} }));
+}
+
+/** loadWriteTries of several writes with one key each, in their order. 1 statement. */
+export async function loadWriteTriesMany(db: Db, writes: readonly { action: string; target: string; key: string }[]): Promise<{ id: number; at: string; details: Details }[][]> {
+  if (!writes.length) return [];
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom(AUDIT).select((eb) => [kx.rowid(AUDIT).as("id"), "at", "action", "target", "details", kx.jsonText(db, valid(db, eb), "$.writeKey").as("key")]).$narrowType<{ details: string }>()
+    .where((eb) => kx.inList(db, "target", [...new Set(writes.map((w) => w.target))])).where((eb) => kx.inList(db, "action", [...new Set(writes.map((w) => w.action))]))
+    .where((eb) => kx.inList(db, kx.jsonText(db, valid(db, eb), "$.writeKey"), [...new Set(writes.map((w) => w.key))]))
+    .orderBy(kx.rowid(AUDIT), "desc"));
+  return writes.map((w) => rows.filter((r) => r.action === w.action && r.target === w.target && r.key === w.key).map((r) => ({ id: Number(r.id), at: r.at, details: parseDetails(r.details) ?? {} })));
 }
 
 /**
@@ -444,6 +649,18 @@ export async function listAuditPage(db: Db, f: AuditPageFilter): Promise<{ total
       const colon = eb.fn<number>("instr", ["target", eb.val(":")]);
       const repoOf = eb.case().when(colon, ">", 0).then(eb.fn<string>("substr", ["target", eb.lit(1), eb(colon, "-", eb.lit(1))])).else(eb.ref("target")).end();
       c.push(eb.or([eb.not(kx.like(db, "action", eb.val("security-%"))), kx.inList(db, repoOf, ["", ...(f.visible ?? [])])]));
+    }
+    // Only rows whose target names one of these repos: its head or, for a `stage:repo` key, its tail.
+    if (f.repos !== undefined) {
+      const before = (x: Expression<string>, ch: string): Expression<string> => {
+        const at = eb.fn<number>("instr", [x, eb.val(ch)]);
+        return eb.case().when(at, ">", 0).then(eb.fn<string>("substr", [x, eb.lit(1), eb(at, "-", eb.lit(1))])).else(x).end();
+      };
+      const target = eb.ref("target") as Expression<string>;
+      const colon = eb.fn<number>("instr", [target, eb.val(":")]);
+      const head = before(before(before(target, ":"), "#"), "@");
+      const tail = before(eb.case().when(colon, ">", 0).then(eb.fn<string>("substr", [target, eb(colon, "+", eb.lit(1))])).else(eb.val("")).end(), "#");
+      c.push(eb.or([kx.inList(db, head, f.repos), kx.inList(db, tail, f.repos)]));
     }
     if (f.hidden?.length) {
       // A target that names a repo: the repo itself, `repo#n`, `repo@sha`, `repo:...` (security rows) or `stage:repo` (breaker keys).

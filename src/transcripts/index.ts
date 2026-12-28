@@ -11,7 +11,7 @@
 //    (optional _TRANSCRIPT_PREFIX).
 // With neither, transcripts are off: bundles do not ask Task Runners for them and nothing is stored.
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { gunzip } from "node:zlib";
@@ -100,23 +100,23 @@ async function put(store: ActiveStore, key: string, body: Uint8Array): Promise<v
   if (store.kind === "s3") return await putObject(store.bucket, key, body, "application/gzip");
   const p = localPath(store.dir, key);
   if (!p) throw new Error("bad transcript key");
-  mkdirSync(dirname(p), { recursive: true, mode: 0o700 });
+  await mkdir(dirname(p), { recursive: true, mode: 0o700 });
   const tmp = `${p}.${randomBytes(4).toString("hex")}.tmp`;
-  writeFileSync(tmp, body, { mode: 0o600 });
-  renameSync(tmp, p);
+  await writeFile(tmp, body, { mode: 0o600 });
+  await rename(tmp, p);
 }
 
 async function get(store: ActiveStore, key: string): Promise<Uint8Array | null> {
   if (store.kind === "s3") return await getObject(store.bucket, key);
   const p = localPath(store.dir, key);
   if (!p) return null;
-  try { return readFileSync(p); } catch (e) { if ((e as { code?: string }).code === "ENOENT") return null; throw e; }
+  try { return await readFile(p); } catch (e) { if ((e as { code?: string }).code === "ENOENT") return null; throw e; }
 }
 
 async function del(store: ActiveStore, key: string): Promise<void> {
   if (store.kind === "s3") return await deleteObject(store.bucket, key);
   const p = localPath(store.dir, key);
-  if (p) rmSync(p, { force: true });
+  if (p) await rm(p, { force: true });
 }
 
 // ---- writing --------------------------------------------------------------------
@@ -219,10 +219,12 @@ export function entriesOf(at: string | null, ev: any): TranscriptEntry[] {
     case "assistant":
     case "user": {
       const content = ev.message?.content;
-      if (typeof content === "string") return [e(ev.type === "user" ? "user" : "text", content)];
+      // A steer message the Task Runner wrote to the running harness (protocol TaskBundle.steer) names its sender.
+      const sender = ev.type === "user" && typeof ev.steer?.by === "string" && ev.steer.by ? { name: ev.steer.by.slice(0, 100) } : {};
+      if (typeof content === "string") return [e(ev.type === "user" ? "user" : "text", content, sender)];
       if (!Array.isArray(content)) return [];
       return content.flatMap((b: any): TranscriptEntry[] => {
-        if (b?.type === "text") return [e(ev.type === "user" ? "user" : "text", String(b.text ?? ""))];
+        if (b?.type === "text") return [e(ev.type === "user" ? "user" : "text", String(b.text ?? ""), sender)];
         if (b?.type === "thinking") return [e("thinking", String(b.thinking ?? ""))];
         if (b?.type === "tool_use") return [e("tool", JSON.stringify(b.input ?? null, null, 2), { name: String(b.name ?? "tool"), ...idOf(b.id) })];
         if (b?.type === "tool_result") return [e("result", asText(b.content), { ...idOf(b.tool_use_id), ...(b.is_error === true && { isError: true }) })];

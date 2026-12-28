@@ -467,13 +467,19 @@ export function nodeLintPlan(scripts: readonly string[]): TaskStep[] {
 }
 
 /**
+ * A package.json test script (`test`, `test:*`). Node test runners set their concurrency from the CPU request, so its step is
+ * marked `cpuFromRequest` (build pods size it from its CPU-seconds).
+ */
+const isTestScript = (script: string): boolean => script === "test" || script.startsWith("test:");
+
+/**
  * Steps for a Node repo: `fetch deps` is the only step with network; each of the repo's gate scripts (NODE_GATE_SCRIPTS that
  * `scripts` names) then runs offline in its own step. Without any of them the plan installs only, which checks the lockfile.
  */
 export function nodePlan(scripts: readonly string[], o: { fetchTimeoutSec?: number; stepTimeoutSec?: number } = {}): TaskStep[] {
   const steps: TaskStep[] = [{ name: "fetch deps", cmd: ["sh", "-c", NODE_FETCH_SCRIPT], network: "fetch", timeoutSec: o.fetchTimeoutSec ?? 900 }];
   const run = NODE_GATE_SCRIPTS.filter((s) => scripts.includes(s));
-  for (const s of run) steps.push({ name: s, cmd: ["sh", "-c", runScript(s)], network: "none", timeoutSec: o.stepTimeoutSec ?? 3600 });
+  for (const s of run) steps.push({ name: s, cmd: ["sh", "-c", runScript(s)], network: "none", timeoutSec: o.stepTimeoutSec ?? 3600, ...(isTestScript(s) ? { cpuFromRequest: true } : {}) });
   if (!run.length) steps.push({ name: "install", cmd: ["sh", "-c", `${NODE_OFFLINE_EXPORTS}\nexec ${nodeInstall(BUILD_DIRS)}`], network: "none", timeoutSec: o.stepTimeoutSec ?? 3600 });
   return steps;
 }
@@ -505,4 +511,7 @@ export const extraScriptsText = (scripts: readonly ExtraScript[]): string => scr
 
 /** The offline steps of extra scripts, each named after its script, after a Node plan's gate steps. */
 export const extraScriptSteps = (scripts: readonly ExtraScript[], o: { stepTimeoutSec?: number } = {}): TaskStep[] =>
-  scripts.map((x) => ({ name: x.script, cmd: ["sh", "-c", runScript(x.script)], network: "none", timeoutSec: o.stepTimeoutSec ?? 3600, ...(x.postgres ? { postgres: true } : {}) }));
+  scripts.map((x) => ({
+    name: x.script, cmd: ["sh", "-c", runScript(x.script)], network: "none", timeoutSec: o.stepTimeoutSec ?? 3600,
+    ...(x.postgres ? { postgres: true } : {}), ...(isTestScript(x.script) ? { cpuFromRequest: true } : {}),
+  }));

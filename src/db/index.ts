@@ -22,7 +22,7 @@ import type { LockKind } from "./lock-stats.ts";
 export type Dialect = "sqlite" | "postgres";
 
 /** What a process (or worker thread) uses its handle for; on Postgres it sets the connection pool size. */
-export type DbRole = "dashboard" | "dashboard-remote" | "runner" | "worker" | "job" | "planner" | "periodic" | "cli";
+export type DbRole = "dashboard" | "dashboard-remote" | "runner" | "worker" | "jobworker" | "job" | "planner" | "periodic" | "cli";
 
 /** The table types Kysely queries are checked against, generated from the migrated schema (scripts/gen-db-types.ts). */
 export type { DB } from "./types.ts";
@@ -61,6 +61,11 @@ export interface WriteOptions {
   /** How long to wait for the write lock before failing with a lock timeout. Defaults to the handle's busy timeout. */
   lockTimeoutMs?: number;
   /**
+   * Postgres: how long a batch (src/db/query-db.ts) sent as a transaction of its own waits for its answer, in place of the limit its
+   * statement timeouts give it. Past it the batch fails as on a lost connection, and its connection is closed; it may still commit.
+   */
+  answerMs?: number;
+  /**
    * Postgres: a named lock the transaction takes in place of the one writer lock, so it runs alongside other writes and
    * waits only for transactions under the same name. For a transaction whose read-then-write concerns only rows that
    * writes under this name change, its other writes being compare-and-set. A write inside an open transaction must name
@@ -96,10 +101,33 @@ export interface WriteOptions {
    */
   rows?: boolean;
   /**
+   * With `rows`: a write without options inside it joins it, as a row write, instead of throwing. For a transaction whose every
+   * write is a compare-and-set, a move guarded by its from-state or an append, with the rows it depends on locked first (the
+   * reducer's round, src/item/batch.ts).
+   */
+  joinWrites?: boolean;
+  /**
    * With `rows`: `fn` sends one statement. Where a write statement outside a transaction takes no writer lock anyway
-   * (SQLite, and a rowWrites handle without a fence) it runs as that statement alone, with no transaction around it.
+   * (SQLite, and a rowWrites handle without a fence) it runs as that statement alone, with no transaction around it. Elsewhere on
+   * Postgres a write statement sent first goes out in one round trip with the transaction's BEGIN and COMMIT, unless its
+   * parameters cannot be inlined into the text (a Date): then the BEGIN goes alone and the statement after it.
    */
   lone?: boolean;
+  /**
+   * Postgres: the transaction pipelines its statements. Its BEGIN goes out with its first statement; statements issued without
+   * awaiting each other go out in one message, a locking read before the plain reads issued with it; and the writes data
+   * functions defer (QueryDb.defer) return their predicted result at once and go out with the next message, after the
+   * statements already gathered for it, or with the COMMIT. A deferred write that does not do what it predicted fails the transaction, and Db.write runs it again once
+   * without the pipeline. Inside an open transaction it changes nothing. SQLite ignores it.
+   */
+  pipeline?: boolean;
+  /**
+   * When the outermost write's `afterCommit` callbacks run. "await" (the default): in order, before `db.write` returns.
+   * "background": `db.write` returns once committed, and the callbacks run in order after it, tracked by the handle
+   * (`settled`, and `close` waits for them). For a person's command, whose answer must not wait on the re-checks and other
+   * work its commit started. A nested write keeps the outer transaction's mode.
+   */
+  afterCommit?: "await" | "background";
   /**
    * Postgres: a truly global write, which no other write may run beside (the leader takeover): READ COMMITTED under the
    * writer lock exclusive in either `pg_write_mode` (src/db/write-mode.ts), with the gate taken EXCLUSIVE, so it waits for
@@ -137,6 +165,14 @@ export interface QueryOpts {
   label?: string;
 }
 
+/** What `db.meter` counted at one call site (DbStats.sites). */
+export interface DbSiteStats {
+  statements: number;
+  roundTrips: number;
+  rows: number;
+  ms: number;
+}
+
 /** What `db.meter` counted. */
 export interface DbStats {
   /** Logical statements: each Kysely query, raw statement and script, and each member of a fused wave. BEGIN and COMMIT are not statements. */
@@ -149,6 +185,18 @@ export interface DbStats {
   ms: number;
   /** External effects (`effect()` in src/db/effects.ts): GitHub calls, model calls, build launches. */
   effects: number;
+  /**
+   * The statements, round trips, rows and time above per call site; over all sites they add up to the totals. A statement's
+   * site is its loader's label, or the code that first sent its text in this process (one stack is captured per new text, at
+   * most a few thousand texts; past that a text's first characters). A text is known by its first 1,000 characters, so longer
+   * texts that share them count under one site. A write transaction's BEGIN, locks and COMMIT count under the write's call
+   * site; a read snapshot's under their text; the one round trip of a batch sent as one, BEGIN and COMMIT included, under its
+   * first statement's site; a fused wave's one round trip under its members' sites, sorted and joined with " + ". A pipelined
+   * write's message (WriteOptions.pipeline) counts each statement it carries, deferred ones included, under that statement's
+   * site, and its one round trip under the site of the statement whose issue sent it (BEGIN included), or under the write's
+   * call site for the message its COMMIT ends; a lone write's one message (WriteOptions.lone) under its statement's site.
+   */
+  sites: Map<string, DbSiteStats>;
 }
 
 export interface ListenOptions {
@@ -229,13 +277,26 @@ export interface Db {
   meter<T>(fn: () => Promise<T>): Promise<{ value: T; stats: DbStats }>;
   /**
    * Inside a write transaction (a joined nested write included): queues `fn` to run once that transaction has committed,
-   * in the order queued, before `db.write` returns; a rollback drops the queue, also that of a serializable try that runs
-   * again (src/db/write-mode.ts), whose next try queues its own. Anywhere else it runs `fn` at once,
+   * in the order queued, before `db.write` returns (after it, with WriteOptions.afterCommit "background"); a rollback drops
+   * the queue, also that of a serializable try that runs again (src/db/write-mode.ts), whose next try queues its own.
+   * Anywhere else it runs `fn` at once,
    * synchronously. An error from `fn`, thrown or rejected, is logged and never reaches the caller.
    */
   afterCommit(fn: () => void | Promise<void>): void;
+  /** Resolves once every `afterCommit` callback left running after its write returned (WriteOptions.afterCommit "background") has ended. */
+  settled(): Promise<void>;
+  /**
+   * Inside a write transaction (a joined nested write included): queues `fn`, an undo of something done in this process's
+   * memory alongside the transaction, to run if it rolls back, synchronously before `db.write` throws, so also before a try
+   * that runs it again; on Postgres also when an `attempt` it was queued in rolls back to its savepoint. Undos run the last
+   * queued first; a commit drops them. Anywhere else it does nothing: there is no transaction to roll back. An error from
+   * `fn` is logged and never reaches the caller.
+   */
+  afterRollback(fn: () => void): void;
   /** Whether a transaction is open in the current async context; with `mode`, one of that kind (a read snapshot or a write). */
   inTransaction(mode?: "read" | "write"): boolean;
+  /** Whether the open transaction is a pipelined write (WriteOptions.pipeline) on Postgres: writes may be deferred, and reads issued together go in one message. */
+  defers(): boolean;
   /** The open transaction of the current async context, as a key for what belongs to it alone; undefined outside one. */
   transaction(): object | undefined;
   /**
@@ -265,5 +326,6 @@ export interface Db {
   listen(channel: string, fn: (payload: string | null) => void, o?: ListenOptions): Subscription | null;
   /** Calls `fn` for every round trip and write-lock release; returns the function that stops it. */
   observe(fn: (e: DbEvent) => void, o?: ObserveOpts): () => void;
+  /** Waits for the `afterCommit` callbacks still running in the background (`settled`), then closes the connections. */
   close(): Promise<void>;
 }

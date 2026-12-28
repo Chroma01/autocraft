@@ -12,6 +12,7 @@ import {
   type ActivityRead, type ReleaseReading,
 } from "../../src/data/mirror/index.ts";
 import { putRepos } from "../helpers/repos.ts";
+import { tierKey, whitelistVerdict } from "../../src/whitelist.ts";
 
 const T0 = "2026-01-01T00:00:00Z";
 const T1 = "2026-01-02T00:00:00Z";
@@ -110,6 +111,21 @@ both("author history counts per account over every repo and lists only logins wi
   assert.deepEqual(inApp.map((h) => [h.login, h.author_id, h.closed, h.repos]), [["ann", 11, 1, ["app"]]]);
 });
 
+both("a merge by the automatic merge rule alone counts as neither merged nor closed, so the whitelist reads only merges a person was behind", async (db) => {
+  const pr = (number: number, state: string): Record<string, unknown> => ({ repo: "app", number, author: "ann", author_id: 11, state, ...(state === "MERGED" ? { merged_at: T1 } : {}) });
+  await seedItems(db, [pr(1, "MERGED"), pr(2, "MERGED"), pr(3, "MERGED"), pr(4, "MERGED"), pr(5, "CLOSED")]);
+  const attempt = (number: number, path: string, outcome: string) => ({ repo: "app", number, head_oid: `h${number}`, run_id: `r${number}${outcome}`, at: T0, path, method: "merge", outcome, reason: null });
+  const q = queryDb(db);
+  // 1, 2: the rule's merges; 3: a maintainer's approval; 4: the rule's attempt was refused and a person merged it on GitHub.
+  await q.run(q.k.insertInto("main.merges").values([attempt(1, "rule", "merged"), attempt(2, "rule", "merged"), attempt(3, "maintainer", "merged"), attempt(4, "rule", "refused")]));
+  const [h] = await loadAuthorHistory(db, { logins: ["ann"] });
+  assert.deepEqual([h!.merged, h!.ruleMerged, h!.closed], [2, 2, 1]);
+  const authors = [{ login: "ann", id: 11 }];
+  const whitelisted = (minMerged: number) => whitelistVerdict({ authors, overrides: new Map(), history: [h!], bound: new Map(), rule: { minMerged, minRate: 0 } }).get(tierKey(authors[0]!));
+  assert.equal(whitelisted(h!.merged), true);
+  assert.equal(whitelisted(h!.merged + h!.ruleMerged), false, "the rule's merges do not reach the bar");
+});
+
 both("author permissions: a success clears the failures, failures count up and keep the first time", async (db) => {
   await saveAuthorPermissions(db, [{ login: "Ann", repo: "app", authorId: 11, at: T0, permission: null }]);
   await saveAuthorPermissions(db, [{ login: "Ann", repo: "app", authorId: 11, at: T1, permission: null }, { login: "ben", repo: "app", authorId: 22, at: T1, permission: "write" }]);
@@ -124,11 +140,11 @@ both("author permissions: a success clears the failures, failures count up and k
 
 both("branches: default branch, every PR base and shared same-repo heads; merged closures name the lowest PR", async (db) => {
   const q = queryDb(db);
-  await putRepos(q, [{ name: "app", owner: "storytold", default_branch: "main" }, { name: "lib", owner: "acme", default_branch: "dev" }]);
+  await putRepos(q, [{ name: "app", owner: "home-org", default_branch: "main" }, { name: "lib", owner: "acme", default_branch: "dev" }]);
   await seedItems(db, [
-    { repo: "app", number: 1, base_ref: "rel-1", head_ref: "topic", head_repo: "storytold/app", author_association: "MEMBER" },
-    { repo: "app", number: 2, base_ref: "main", head_ref: "topic", head_repo: "Storytold/App", author_association: "OWNER" },
-    { repo: "app", number: 3, base_ref: "main", head_ref: "solo", head_repo: "storytold/app", author_association: "MEMBER" },
+    { repo: "app", number: 1, base_ref: "rel-1", head_ref: "topic", head_repo: "home-org/app", author_association: "MEMBER" },
+    { repo: "app", number: 2, base_ref: "main", head_ref: "topic", head_repo: "Home-Org/App", author_association: "OWNER" },
+    { repo: "app", number: 3, base_ref: "main", head_ref: "solo", head_repo: "home-org/app", author_association: "MEMBER" },
     { repo: "app", number: 4, base_ref: "main", head_ref: "fork", head_repo: "x/app", author_association: "MEMBER" },
     { repo: "app", number: 5, base_ref: "main", head_ref: "fork", head_repo: "x/app", author_association: "MEMBER" },
     { repo: "lib", number: 1, base_ref: "dev", head_ref: "same", head_repo: "acme/lib", author_association: "MEMBER" },
@@ -161,6 +177,7 @@ both("releases: readings upsert assets, add increases to their bucket, mark gone
   await saveReleaseReadings(db, [reading("app", [1], { delta: 1, downloads: 15, app: { name: "APP", stars: 7 } })], "2026-01-01T11:10:00Z");
   st = await loadReleaseState(db, ["app"]);
   assert.equal(st.assets.get(1)!.downloads, 15);
+  assert.deepEqual([st.assets.get(1)!.name, st.assets.get(1)!.releaseId, st.assets.get(1)!.prerelease], ["a1.zip", 1, 0], "an asset's name, release and pre-release flag are read back");
   assert.equal(st.lastStars.get("app"), 7);
   const q = queryDb(db);
   assert.equal((await q.all(q.k.selectFrom("main.star_samples").select("t").where("repo", "=", "app"))).length, 2, "an unchanged count adds no sample");

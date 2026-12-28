@@ -70,19 +70,24 @@ test("rates count runs in the UTC hour or day their ISO start time falls in", as
   }
 });
 
-test("spend counts the runs ended since the period start, per day and reported model, leaves out hidden repos and counts runs without a cost", async () => {
+test("spend counts the runs ended since the period start, per day and reported model and per day and step, leaves out hidden repos and counts runs without a cost", async () => {
   const db = await connectDb(":memory:");
-  const ended = async (repo: string, set: { ended_at: string; cost_usd: number | null; reported_model?: string }) => {
-    const id = await insertRun(db, { jobId: null, step: "review", stage: 1, promptId: "p", promptVersion: "1", provider: "claude", model: "m", items: [{ repo, number: 1 }], prompt: "x" });
+  const ended = async (repo: string, set: { ended_at: string; cost_usd: number | null; reported_model?: string }, step = "review") => {
+    const id = await insertRun(db, { jobId: null, step, stage: 1, promptId: "p", promptVersion: "1", provider: "claude", model: "m", items: [{ repo, number: 1 }], prompt: "x" });
     await db.run(db.k.updateTable("agent_runs").set({ state: "done", input_tokens: 10, ...set }).where("id", "=", id));
   };
   await ended("app", { ended_at: "2026-11-20T10:00:00.000Z", cost_usd: 1.5, reported_model: "m-1" });
   await ended("app", { ended_at: "2026-11-20T23:00:00.000Z", cost_usd: null });
   await ended("secret", { ended_at: "2026-11-20T11:00:00.000Z", cost_usd: 9 });
   await ended("app", { ended_at: "2026-11-18T10:00:00.000Z", cost_usd: 4 });
+  await ended("app", { ended_at: "2026-11-20T12:00:00.000Z", cost_usd: 0.5, reported_model: "m-1" }, "fixup");
+  await ended("secret", { ended_at: "2026-11-20T13:00:00.000Z", cost_usd: 7 }, "fixup");
   const s = await loadCallSpend(db, { from: "2026-11-19T00:00:00.000Z", vis: { hidden: ["secret"], staff: true } });
   const byModel = Object.fromEntries(s.dayModel.map((r) => [`${r.day} ${r.model}`, [r.calls, r.usd, r.unpriced]]));
-  assert.deepEqual(byModel, { "2026-11-20 m-1": [1, 1.5, 0], "2026-11-20 m": [1, 0, 1] });
-  assert.deepEqual(s.repos.map((r) => [r.repo, r.calls]), [["app", 2]]);
-  assert.deepEqual(s.steps.map((r) => [r.step, r.input]), [["review", 20]]);
+  assert.deepEqual(byModel, { "2026-11-20 m-1": [2, 2, 0], "2026-11-20 m": [1, 0, 1] });
+  assert.deepEqual(s.repos.map((r) => [r.repo, r.calls]), [["app", 3]]);
+  // Per day and step, the hidden repo's runs and the run before the period are left out as they are per step.
+  const byDayStep = Object.fromEntries(s.daySteps.map((r) => [`${r.day} ${r.step}`, [r.calls, r.usd, r.unpriced]]));
+  assert.deepEqual(byDayStep, { "2026-11-20 review": [2, 1.5, 1], "2026-11-20 fixup": [1, 0.5, 0] });
+  assert.deepEqual(Object.fromEntries(s.steps.map((r) => [r.step, [r.input, r.calls, r.usd]])), { review: [20, 2, 1.5], fixup: [10, 1, 0.5] });
 });
