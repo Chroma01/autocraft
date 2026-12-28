@@ -481,7 +481,7 @@ test("content the automatic rule leaves to a person keeps the approved version f
     assert.equal((await row(w)).mergeRiding?.head, headOf(1));
     // The check reads the heads again, with rules or workflows that now find something.
     forgetFactsCaches();
-    installFactsDeps({ sensitive: async () => ["changes the README"] });
+    installFactsDeps({ sensitive: async () => ({ reasons: ["changes the README"], mergeBase: "b".repeat(40) }) });
     await mirrorAt(w, head);
     await w.db.prepare("UPDATE item_state SET accepted_head = ? WHERE number = 1").run(head);
     await recheckItem(w.db, PR, at(5), "recheck");
@@ -499,11 +499,11 @@ async function ruleWorld(check: (head: string) => Awaited<ReturnType<SensitiveRe
   installFactsDeps({ sensitive: async (_repo, _number, head) => check(head) });
   return w;
 }
-const answerOf = (head: string, reasons: string[], min: number, rules = sensitiveRules()) => ({ item: PR, answer: { head, base: "main", rules, reasons, at: at(min) } });
+const answerOf = (head: string, reasons: string[], min: number, rules = sensitiveRules()) => ({ item: PR, answer: { head, base: "main", mergeBase: "b".repeat(40), rules, reasons, at: at(min) } });
 const LIMITED = { diffError: "HTTP 403: API rate limit exceeded" };
 
 test("a branch back at the riding version whose content check cannot be read again does not hold the car", async () => {
-  let says: Awaited<ReturnType<SensitiveRead>> = [];
+  let says: Awaited<ReturnType<SensitiveRead>> = { reasons: [], mergeBase: "b".repeat(40) };
   const w = await ruleWorld(() => says);
   await push(w);
   await recheckItem(w.db, PR, at(2), "recheck");
@@ -522,7 +522,7 @@ test("a branch back at the riding version whose content check cannot be read aga
 test("an approved version whose content is known to need a person never lands after a push, whenever that was found", async () => {
   // Found before the push, by a process whose step did not go through; the newer commits have none of it.
   for (const rules of [sensitiveRules(), "earlier"]) {
-    const w = await ruleWorld(() => []);
+    const w = await ruleWorld(() => ({ reasons: [], mergeBase: "b".repeat(40) }));
     await saveSensitive(w.db, [answerOf(headOf(1), ["changes the README"], 0, rules)]);
     await push(w);
     assert.equal((await row(w)).mergeRiding ?? null, null, "no ride starts");
@@ -530,7 +530,7 @@ test("an approved version whose content is known to need a person never lands af
     await w.db.close();
   }
   // Found while it rides, and the landing comes before the item's next step.
-  const w = await ruleWorld(() => []);
+  const w = await ruleWorld(() => ({ reasons: [], mergeBase: "b".repeat(40) }));
   await push(w);
   assert.equal((await row(w)).mergeRiding?.head, headOf(1));
   await saveSensitive(w.db, [answerOf(headOf(1), ["changes the README"], 2), ]);
@@ -542,7 +542,7 @@ test("an approved version whose content is known to need a person never lands af
 });
 
 test("the reasons known of a riding version stay known whatever later heads are found to have", async () => {
-  const w = await ruleWorld(() => []);
+  const w = await ruleWorld(() => ({ reasons: [], mergeBase: "b".repeat(40) }));
   await push(w);
   const next = "e".repeat(40), readme = ["changes the README"];
   const barred = async () => (await loadSensitive(w.db, [PR])).get("app#1")?.barred;

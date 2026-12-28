@@ -95,7 +95,7 @@ test("a merge pass that force-cancels the runs of ended cars costs the same roun
 });
 
 /** Reads an item's facts as production does, in one statement (AUTOCRAFT_FACTS_ONE_QUERY). */
-const asDeployed = () => installFactsDeps({ oneQuery: true, sensitive: async () => [] });
+const asDeployed = () => installFactsDeps({ oneQuery: true, sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }) });
 
 /** PRs a car takes: a pass over more of them writes further cars. */
 const CAR_SIZE = 25;

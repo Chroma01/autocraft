@@ -49,6 +49,7 @@ import { relatedStatements } from "../memory/retrieve.ts";
 import { tierOfModel } from "../remote/mode.ts";
 import type { Tier } from "../remote/protocol.ts";
 import { cachedDiff, gh, ghDiff, type DiffResult } from "./review/diff.ts";
+import { baseRefOf } from "./review/base-ref.ts";
 import { prDiffOrGit } from "./review/own-diffs.ts";
 import { exec, fixupDir, Git } from "../github/git.ts";
 import { eitherSourceSetting } from "../worker/tarball.ts";
@@ -397,13 +398,27 @@ export const inputDeps: InputDeps = {
     return (kept !== undefined ? kept : (await loadItems(db, [item], "ref")).get(refKey(item.repo, item.number)))?.kind === "pr";
   },
   // Only a review reads from git what GitHub does not serve: it must judge the whole change. Other kinds go on without it.
-  prDiff: async (_db, task) => !task.headAtStart ? null
-    : task.kind === "review" ? await prDiffOrGit(task.item.repo, task.item.number, task.headAtStart)
-    : await cachedDiff(task.item.repo, task.item.number, task.headAtStart, ghDiff),
+  prDiff: async (db, task) => {
+    const { item: { repo, number }, headAtStart: head } = task;
+    if (!head) return null;
+    const base = await baseRefOf(db, task);
+    if (task.kind === "review") {
+      const r = await prDiffOrGit(repo, number, head, base ?? undefined);
+      return r.ok && base ? { ...r, base } : r;
+    }
+    if (!base) return await ghDiff(repo, number, head);
+    const r = await cachedDiff(repo, number, head, base, ghDiff);
+    // GitHub shows the PR on another base branch than the mirror holds (a retarget the sync has not read yet): the session's diff is
+    // against that one, not an infra failure that waits for the sync. A review reconciles the mirror itself (reviewBeforeRun); this does not write it.
+    return !r.ok && r.retargeted ? await cachedDiff(repo, number, head, r.retargeted.to, ghDiff) : r;
+  },
   async reviewedDiff(db, taskId) {
     const review = await loadTask(db, taskId);
     if (!review || review.kind !== "review" || !review.headAtStart) return null;
-    const r = await inputDeps.prDiff(db, review);
+    // Against the base branch the review read (TaskResult.base): its diff of that head, not one of the branch the PR is on now. A PR moved
+    // to another base since gives none, so no part is listed from it. A review that recorded none: the one the mirror holds.
+    const { base } = review.result ?? {};
+    const r = base ? await prDiffOrGit(review.item.repo, review.item.number, review.headAtStart, base) : await inputDeps.prDiff(db, review);
     return r?.ok ? r.text : null;
   },
   async ciLogs(db, task) {

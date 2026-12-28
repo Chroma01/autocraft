@@ -26,15 +26,15 @@ test("a diff GitHub does not serve is checked from git, and a diff neither gives
   loadOwners(() => ({ rows: [{ name: "demo", owner: "acme" }], home: "acme" }));
   const at = { head: "a".repeat(40), base: "b".repeat(40) };
   const unserved = async () => ({ ok: false as const, tooLarge: true, error: "HTTP 406", at });
-  const fromGit = sensitiveReader({ diff: unserved, git: async () => ({ ok: true, text: diff("docs/Readme.md", "text") }) });
-  assert.deepEqual(await fromGit("demo", 1, at.head), ["changes the README"]);
+  const fromGit = sensitiveReader({ diff: unserved, git: async () => ({ ok: true, text: diff("docs/Readme.md", "text"), mergeBase: at.base }) });
+  assert.deepEqual(await fromGit("demo", 1, at.head, "main"), { reasons: ["changes the README"], mergeBase: at.base });
   const neither = sensitiveReader({ diff: unserved, git: async () => ({ ok: false, tooLarge: false, error: "commit gone" }) });
-  const failed = await neither("demo", 2, at.head);
-  assert.ok(failed !== null && !Array.isArray(failed) && "diffError" in failed && failed.diffError.includes("commit gone"));
+  const failed = await neither("demo", 2, at.head, "main");
+  assert.ok("diffError" in failed && failed.diffError.includes("commit gone"));
   // GitHub that does not give the pull request at the head says nothing about its diff.
   for (const r of [{ error: "the pull request: HTTP 502" }, { error: "head moved to ccccccc since aaaaaaa", moved: "c".repeat(40) }]) {
     const down = sensitiveReader({ diff: async () => ({ ok: false, tooLarge: false, ...r }), git: async () => { throw new Error("git is not asked"); } });
-    assert.deepEqual(await down("demo", 3, at.head), { error: r.error });
+    assert.deepEqual(await down("demo", 3, at.head, "main"), { error: r.error });
   }
 });
 
@@ -48,6 +48,16 @@ test("an oversize change and a whole-file line-ending rewrite are off the merge 
   assert.ok(reasons.some((r) => r.includes("rewrites the line endings or formatting") && r.includes("src/big.rs")), "a CRLF conversion is churn");
   assert.ok(!reasons.some((r) => r.includes("cap")), "a line-ending change is no size");
   assert.deepEqual(sensitiveReasons(diff("src/lib.rs", ...lines(40, (i) => `x${i}();`)), "home-org"), [], "a small fix passes");
+});
+
+test("a size above M, read from the diff, is off the merge rule, though under the cap on changed lines", () => {
+  const lines = (n: number) => Array.from({ length: n }, (_, i) => `let a${i} = ${i};`);
+  const sizeOf = (n: number) => sensitiveReasons(diff("src/lib.rs", ...lines(n)), "home-org").filter((r) => r.includes("size above"));
+  assert.deepEqual(sizeOf(300), [], "300 lines is M");
+  assert.equal(sizeOf(301).length, 1, "301 lines is L");
+  // Removed lines and a lockfile's lines count, as GitHub counts additions and deletions.
+  const mixed = `${diff("src/a.rs", ...lines(200))}${diff("Cargo.lock", ...lines(101))}`;
+  assert.equal(sensitiveReasons(mixed, "home-org").filter((r) => r.includes("size above")).length, 1);
 });
 
 test("a line moved across unchanged context counts as a removal and an addition", () => {
@@ -83,7 +93,8 @@ test("the merge cap ignores whitespace before counting moved blocks", () => {
   // Ignoring indentation, the single anchor moves in each group, even beside two calls.
   assert.equal(diffSize(moved(200)).lines, 400);
   assert.equal(diffSize(moved(201)).lines, 402);
-  assert.deepEqual(sensitiveReasons(moved(200), "home-org"), []);
+  // (Its 450 raw added and removed lines are a size above M, which the cap does not count.)
+  assert.deepEqual(sensitiveReasons(moved(200), "home-org"), ["changes 450 lines, a size above the automatic rule's S and M"]);
   assert.ok(sensitiveReasons(moved(201), "home-org").some((r) => r.includes("changes 402 lines")));
   const large = moved(500);
   assert.ok(sensitiveReasons(large, "home-org").some((r) => r.includes("changes at least") && r.includes("over the automatic rule's cap")));

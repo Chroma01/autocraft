@@ -38,7 +38,7 @@ for (const [seed, train] of [[3, false], [4, false], [7, false], [12, false], [2
 test("both ways load the same facts for the rows few items have", async () => {
   const w = await (await world()).repo();
   current.push(w);
-  installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
+  installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }), readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
   const run = (sql: string, ...args: (string | number | null)[]) => w.db.prepare(sql).run(...args);
   const head = (n: number) => `${n}`.padEnd(40, "a");
   // PR 1: approved, carried from another author's PR, in an active batch, ejected from a car at its head, with more than 500 tasks.
@@ -98,7 +98,7 @@ test("both ways load the same facts for the rows few items have", async () => {
 test("both ways load the same facts for the rare conditional reads", async () => {
   const w = await (await world()).repo();
   current.push(w);
-  installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }), tested: async () => null });
+  installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }), readHead: async () => ({ kind: "skip", why: "not read in this test" }), tested: async () => null });
   const run = (sql: string, ...args: (string | number | null)[]) => w.db.prepare(sql).run(...args);
   const head = (n: number) => `${n}`.padEnd(40, "b");
   const failing = (name: string, conclusion = "failure") => JSON.stringify([{ name, state: "failure", status: "completed", conclusion }]);
@@ -188,7 +188,7 @@ test("both ways load the same facts for the rare conditional reads", async () =>
 test("both ways load the same facts in a repo with no CI", async () => {
   const w = await (await world()).repo();
   current.push(w);
-  installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }), knownBuild: async () => true });
+  installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }), readHead: async () => ({ kind: "skip", why: "not read in this test" }), knownBuild: async () => true });
   const run = (sql: string, ...args: (string | number | null)[]) => w.db.prepare(sql).run(...args);
   for (const n of [1, 2]) {
     const head = `${n}`.padEnd(40, "e");

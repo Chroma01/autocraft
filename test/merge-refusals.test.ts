@@ -19,7 +19,7 @@ afterEach(() => { current?.close(); current = null; installFactsDeps({}); });
 /** Tracked repo "app" with open green PRs queued for a direct merge by next(), the item core on. */
 async function setup(numbers: number[]): Promise<World> {
   const w = (current = await (await world()).repo());
-  installFactsDeps({ sensitive: async () => [] });
+  installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }) });
   for (const n of numbers) {
     await w.pr(n);
     await w.db.prepare("UPDATE items SET base_ref = 'main' WHERE repo = 'app' AND number = ?").run(n);

@@ -31,7 +31,7 @@ const FINDING = { id: "T1", kind: "thread" as const, login: "coderabbitai", acce
 async function ruleCar(): Promise<World> {
   const w = await carWorld(2);
   forgetFactsCaches();
-  installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
+  installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }), readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
   await w.db.prepare("UPDATE item_state SET approved_by = ?, approved_via = 'auto', started_by = ?, started_at = ? WHERE number = 1").run(AUTO_RULE, AUTO_RULE, T0);
   await w.db.prepare("UPDATE tracked_repos SET fix_on = 1, merge_on = 1 WHERE name = 'app'").run();
   await w.db.prepare("INSERT INTO settings (key, value) VALUES ('pipeline_enabled', '1') ON CONFLICT (key) DO UPDATE SET value = excluded.value").run();

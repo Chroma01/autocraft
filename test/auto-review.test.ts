@@ -76,6 +76,13 @@ test("a writer's, a trusted user's and a listed contributor's ready PR are taken
   assert.deepEqual(numbers(await autoReviewPlan(w.db, { permission })), { take: [1, 3], skip: [] }, "a decided PR is not decided again");
 });
 
+test("the automatic merge rule's size is not GitHub's counts in the mirror: a PR they count as XL is taken up and its diff decides", async () => {
+  const w = await repo(true);
+  await pr(w, 1, "regular", 7);
+  await w.db.prepare("UPDATE items SET additions = 24442 WHERE repo = 'app' AND number = 1").run();
+  assert.deepEqual((await autoRuleCandidates(w.db)).map((c) => c.item.number), [1], "read for its diff, whatever the mirror counts");
+});
+
 /** A sync that sees PR `n` marked as draft (`draft`) or ready. */
 async function mark(w: W, n: number, draft: boolean): Promise<void> {
   const before = await mirrorBefore(w.db, [key(n)]);

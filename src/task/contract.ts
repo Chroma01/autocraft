@@ -176,6 +176,17 @@ export type TaskTrigger = {
    */
   reviewed?: string;
   /**
+   * With `reviewed`: the base branch that pre-merge review read its diff against (TaskResult.base), which the post-merge review reads
+   * the reviewed head's diff against too, so a PR moved to another base branch since reads no other change for the one the review
+   * saw. Absent for a review that recorded none: the PR's base branch now.
+   */
+  reviewedBase?: string;
+  /**
+   * `review` of a pull request: the base branch the diff it judges was read against. Set for the run by the review's beforeRun
+   * (reviewBeforeRun) and kept in its result (TaskResult.base); not stored with the task.
+   */
+  diffBase?: string;
+  /**
    * `review` post-merge of a PR that closed after a merge train car had landed an approved version of it: that version's head. The
    * review reads what its merge landed (own-diffs.ts landedVersionDiff); the PR's newer commits did not land.
    * `landedBase`: the default branch's commit that landing was built on, for a version it fast-forwarded to with no merge commit.
@@ -616,6 +627,12 @@ export type TaskResult = {
    * review covers that head in place of its start head and no delta review of the commits between them follows.
    */
   steeredTo?: string;
+  /**
+   * Review of a pull request: the base branch its diff was read against (TaskTrigger.diffBase), the comparison a later read of the
+   * reviewed head's diff must be of (the post-merge review's TaskTrigger.reviewedBase, a fix's check of what the review reported).
+   * Absent on a review from before it was recorded.
+   */
+  base?: string;
   /** `fix` (pushed, nothing-to-do): the change to the pull request's title or description its description-only parts ask for. */
   description?: DescriptionChange;
   /**

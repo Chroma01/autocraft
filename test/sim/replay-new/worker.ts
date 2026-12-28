@@ -34,7 +34,7 @@ type Result = import("../../../src/train/io.ts").Result;
 
 const dir = process.env.REPLAY_WORKER!, REPO = "app";
 const gh = new FakeGithub(dir), db = await connectDb(process.env.REPLAY_DB!);
-installFactsDeps({ sensitive: async () => [] });
+installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }) });
 const model = JSON.parse(readFileSync(join(dir, "model.json"), "utf8")) as Model;
 const iso = () => new Date().toISOString();
 let lines: string[] = [], steps = 0;

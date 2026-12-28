@@ -16,7 +16,7 @@ afterEach(() => { installFactsDeps({}); useRoundSize(null); });
 
 test("a drain past its deadline keeps its place in a re-check, and the next drain goes on from there", async () => {
   const w = await (await world()).repo();
-  installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
+  installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }), readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
   await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1')").run();
   // Six PRs held by the repo's switch, which has been turned on again: the re-check moves each of them on.
   for (let i = 1; i <= 6; i++) {
@@ -50,7 +50,7 @@ test("a drain past its deadline keeps its place in a re-check, and the next drai
 
 test("a time-due re-check past its deadline goes on in the next item step from where it stopped", async () => {
   const w = await (await world()).repo();
-  installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
+  installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }), readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
   const at = (min: number) => new Date(Date.parse(T0) + min * 60_000).toISOString();
   await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1'), ('core_due_at', ?)").run(T0);
   // Five PRs whose backoff ended a minute after the last re-check.

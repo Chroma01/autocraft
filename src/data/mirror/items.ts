@@ -91,7 +91,7 @@ export async function loadPrMirror(db: Db, keys: KeySource): Promise<Map<RefKey,
   return out;
 }
 
-const SENSITIVE = ["head", "base", "rules", "reasons", "at", "unread", "barred"] as const;
+const SENSITIVE = ["head", "base", "merge_base", "rules", "reasons", "at", "unread", "barred"] as const;
 
 /** loadPrMirror's statement for one chunk of keys. */
 export function prMirrorQuery(db: Db, keys: KeySource) {
