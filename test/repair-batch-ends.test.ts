@@ -72,3 +72,23 @@ test("a job that dies after any of its writes opens no second pull request and l
     for (const n of [1, 2]) assert.equal(stateOf(r, n), "merged", `after write ${dieAfter}${told(r)}`);
   })));
 });
+
+test("a batch's pull request that is released ends the batch, and every member gets its place back", async () => {
+  await repairWorld({ prs: 2, settle: 60, then: [{ at: 4, act: async (w) => { await w.world.github.comment(at(w.opened[0]!.number), WHO, `${SIM_MENTION} release`); } }] }, async (w, r) => {
+    sound(r);
+    assert.equal(w.opened.length, 1, "it is not opened again");
+    for (const n of [1, 2]) assert.equal((await w.row(n)).repair ?? null, null, told(r));
+    assert.equal(await live(w), 0);
+  });
+});
+
+test("a batch that a member leaves before its pull request opens deletes its branch", async () => {
+  await repairWorld({
+    prs: 3, settle: 60,
+    afterPush: async (w) => { await w.world.github.comment(at(2), WHO, `${SIM_MENTION} hold`); },
+  }, async (w, r) => {
+    sound(r);
+    assert.ok(w.deleted.includes("autocraft/repair-1"), `${w.deleted.join(",")}${told(r)}`);
+    assert.equal(await live(w), 0);
+  });
+});

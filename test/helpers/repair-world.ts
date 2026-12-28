@@ -23,6 +23,8 @@ export const WHO = "mira";
 const START = "2026-12-01T08:00:00.000Z";
 export const failed = { outcome: "failed" as const, summary: "The test needs another design." };
 export const failure: FailingTest = { id: "test lib::ruler", check: SIM_CHECK };
+/** Where the checks of a red pull request say their failure is, as a read of their logs gives it (the simulator has no logs). */
+const FAILS_AT: FailingTest = { ...failure, location: "src/lib.rs:3" };
 
 /** One pull request of a repair batch as it was opened. */
 export type Opened = { number: number; members: number[]; body: string };
@@ -30,6 +32,8 @@ export type RepairWorld = {
   world: Sim; db: Db; opened: Opened[];
   /** Commits of the default branch in each opened batch branch's tip, the member heads it merged, by branch. */
   branches: Map<string, string>;
+  /** The branches AutoCraft deleted of batches that ended before their pull request was approved. */
+  deleted: string[];
   row(n: number): Promise<ItemRow>;
   /** The open question's text of #n, or null. */
   question(n: number): Promise<string | null>;
@@ -38,6 +42,8 @@ export type Plan = {
   prs: number;
   /** Before the command: scripts, conflicts, what kept the pull requests from merging. */
   before?: (w: RepairWorld, prs: ItemKey[]) => Promise<void>;
+  /** The titles of pull requests, by number (the simulator's by default). */
+  titles?: Record<number, string>;
   /** The numbers sent; all by default. */
   sent?: number[];
   /** When batch PR `members` opens: its CI, as red with these ends of its CI fixes; null: green. */
@@ -50,6 +56,8 @@ export type Plan = {
   reviewed?: Set<number>;
   /** What people do after the command, at minutes from it. */
   then?: { at: number; act: (w: RepairWorld) => Promise<void> }[];
+  /** Right after the first push of a batch's branch, before the batch has stored it. */
+  afterPush?: (w: RepairWorld) => Promise<void>;
   /** The write (GitHub's or an event's), counted from 1, after which the job dies once. */
   dieAfter?: number;
   /** How long the world runs after the last act. */
@@ -65,14 +73,14 @@ export async function repairWorld(plan: Plan, check: (w: RepairWorld, r: SimRepo
     const world = simWorld(db, START);
     await coreSimDeps(world, { train: true, forkWorkflows: true });
     const { state, github: gh } = world;
-    const opened: Opened[] = [], branches = new Map<string, string>();
+    const opened: Opened[] = [], branches = new Map<string, string>(), deleted: string[] = [];
     const q = queryDb(db);
     const w: RepairWorld = {
-      world, db, opened, branches,
+      world, db, opened, branches, deleted,
       row: async (n) => (await loadItemRow(db, at(n)))!,
       question: async (n) => (await q.get(q.k.selectFrom("main.questions").select("text").where("repo", "=", "app").where("number", "=", n).where("state", "=", "open")))?.text ?? null,
     };
-    let writes = 0;
+    let writes = 0, pushed = 0;
     /** Counts a write that is done, and dies after the one the plan names. */
     const done = (): void => { if (++writes === plan.dieAfter) throw new InfraError("github", DIED); };
     const conflicts = (tip: string, n: number): boolean => [...holdsOf(state, tip)].some((id) => state.textual.has(pairKey(id, itemId(at(n)))));
@@ -95,6 +103,7 @@ export async function repairWorld(plan: Plan, check: (w: RepairWorld, r: SimRepo
         if (was === o.sha) return;
         if (o.expect !== "first" && was !== o.expect) throw new Error(`the lease on ${branch} failed`);
         branches.set(branch, o.sha);
+        if (!pushed++) await plan.afterPush?.(w);
         done();
       },
       open: async (_db, o) => {
@@ -113,11 +122,15 @@ export async function repairWorld(plan: Plan, check: (w: RepairWorld, r: SimRepo
         return { number: pr.number, url: "" };
       },
       closeOwn: async (_db, pr) => { if (gh.item(pr).state === "open") { await gh.close(pr, SIM_APP); done(); } },
+      dropBranch: async (_db, _repo, id) => { deleted.push(`autocraft/repair-${id}`); },
       blame: async (_db, _repo, o) => plan.blame?.(o.members.map((m) => m.number)) ?? new Map(),
     };
     const facts = async (on: Db, items: ItemKey[], now: string) => {
       const all = await loadFactsMany(on, items, now);
-      for (const f of all.values()) if (f.kind === "pr" && plan.reviewed?.has(f.item.number)) f.merge.changesRequested = { by: ["rev"] };
+      for (const f of all.values()) {
+        if (f.kind === "pr" && plan.reviewed?.has(f.item.number)) f.merge.changesRequested = { by: ["rev"] };
+        if (f.kind === "pr" && f.ci.state === "red") f.ci.tests = [FAILS_AT];
+      }
       return all;
     };
     const steps = {
@@ -137,7 +150,7 @@ export async function repairWorld(plan: Plan, check: (w: RepairWorld, r: SimRepo
       steps: [
         { atMs: 0, act: async (s: SimWorld) => {
           await s.runners.connect(WHO, { slots: 6 });
-          for (let i = 0; i < plan.prs; i++) prs.push(await s.github.openPr({ repo: "app", author: "contributor", fork: true }));
+          for (let i = 0; i < plan.prs; i++) prs.push(await s.github.openPr({ repo: "app", author: "contributor", fork: true, ...(plan.titles?.[i + 1] ? { title: plan.titles[i + 1]! } : {}) }));
           await plan.before?.(w, prs);
         } },
         { atMs: start * MIN, act: async () => { await gh.comment(prs[sent[0]! - 1]!, WHO, `${SIM_MENTION} batch and fix${sent.length > 1 ? `: ${sent.map((n) => `#${n}`).join(", ")}` : ""}`); } },

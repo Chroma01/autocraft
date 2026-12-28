@@ -873,11 +873,11 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         // The open question stays until the batch's pull request holds this one (next.ts keptBeside), and is asked again if it gives it back.
         const q = o.question && !proposalOf(o.question) ? o.question : null;
         start("merge");
-        r.approved = keepApproval();
+        // The sender approves, at the head they saw, whoever approved the merge before: the batch is formed per approver (src/repair/step.ts
+        // gather), so what one person sends together stays one group, and it is opened in their name.
+        r.approved = atSeen(by);
         clearWork();
-        // The head the batch merges is the one this approval names; an earlier approver's approval was not given at it.
         const head = o.seenHead ?? o.head ?? "";
-        if (r.approved.head !== head) r.approved = atSeen(by);
         r.repair = {
           kind: "member", head, at: by.at, by: r.approved, batch: null, pr: null,
           asked: q ? { kind: q.kind, text: q.text, recommendation: q.recommendation, ...(q.options ? { options: q.options } : {}), cause: q.cause, ...(q.inbox ? { inbox: q.inbox } : {}) } : null,

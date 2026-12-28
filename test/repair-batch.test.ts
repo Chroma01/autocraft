@@ -6,11 +6,14 @@ import { at, failed, live, pushes, repairWorld, sound, stateOf, stuck, told, WHO
 import { SIM_MENTION } from "./sim/world.ts";
 
 test("pull requests sent together land in one pull request of AutoCraft's own and all end merged", async () => {
-  await repairWorld({ prs: 3 }, async (w, r) => {
+  await repairWorld({ prs: 3, titles: { 2: "Thanks @octo and @org/team, Fixes #12 `x`" } }, async (w, r) => {
     sound(r);
     assert.deepEqual(w.opened.map((o) => o.members), [[1, 2, 3]]);
     for (const n of [1, 2, 3, w.opened[0]!.number]) assert.equal(stateOf(r, n), "merged", told(r));
-    assert.ok(!w.opened[0]!.body.includes("@"), "nobody is notified by the description");
+    const body = w.opened[0]!.body;
+    assert.ok(body.includes("`Thanks @octo and @org/team, Fixes #12 x`"), `a title is shown in a code span: ${body}`);
+    assert.ok(!/(^|[^`])@\w/.test(body.replace(/`[^`]*`/g, "")), "nobody is notified by the description");
+    assert.ok(!/(fix|fixes|close|closes)\s+#\d+/i.test(body.replace(/`[^`]*`/g, "")), "the description closes no issue");
     assert.equal(await live(w), 0);
   });
 });
@@ -75,13 +78,15 @@ test("a member whose conflict cannot be resolved leaves alone with the reason, a
 });
 
 test("a repair that fails twice drops the member the failure points at, and the others land", async () => {
+  const blamed: number[][] = [];
   await repairWorld({
-    prs: 3, ci: (m) => (m.includes(2) ? [failed, failed] : null), blame: (m) => (m.includes(2) ? new Map([[2, "its line fails"]]) : new Map()),
+    prs: 3, ci: (m) => (m.includes(2) ? [failed, failed] : null), blame: (m) => { blamed.push(m); return m.includes(2) ? new Map([[2, "its line fails"]]) : new Map(); },
   }, async (w, r) => {
     sound(r);
     assert.deepEqual(w.opened[0]!.members, [1, 2, 3]);
     assert.ok(w.opened.length >= 2, told(r));
-    for (const o of w.opened.slice(1)) assert.ok(!o.members.includes(2) || o.members.length < 3);
+    assert.deepEqual(blamed[0], [1, 2, 3], "the failure's line was read for the members");
+    for (const o of w.opened.slice(1)) assert.ok(!o.members.includes(2), `${o.members.join(",")} holds the member the failure points at`);
     for (const n of [1, 3]) assert.equal(stateOf(r, n), "merged", told(r));
     assert.equal(stateOf(r, w.opened[0]!.number), "closed");
     assert.equal(await live(w), 0);

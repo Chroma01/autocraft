@@ -22,6 +22,8 @@ process.env.AUTOCRAFT_FACTS_ONE_QUERY = "1";
 
 /** What the job shell itself costs around the step (test/budgets/job-shell.test.ts), with room. */
 const SHELL_TRIPS = 4;
+/** The most statements one job of the step sends: on SQLite, which has no round trips, this is what bounds it (the largest job sends 16 today). */
+const STATEMENTS_LIMIT = 24;
 
 afterEach(() => installFactsDeps({}));
 
@@ -41,6 +43,7 @@ test("each job of a full repair batch stays within the limit of round trips", as
     const m = await measure(w.db, () => asJob(w.db, async () => { note = (await repairStep(w.db, at, { github: x.gh })).note; }));
     console.log(`repair job (${note}): ${m.statements} statements, ${m.roundTrips} round trips`);
     assert.match(note, says);
+    assert.ok(m.statements <= STATEMENTS_LIMIT, `${note}: ${m.statements} statements, limit ${STATEMENTS_LIMIT}: ${[...m.texts].map(([t, n]) => `\n  ${n} ${t}`).join("")}`);
     assert.ok(m.roundTrips + SHELL_TRIPS <= JOB_TRIPS_LIMIT, `${note}: ${m.roundTrips} round trips and the job shell's, limit ${JOB_TRIPS_LIMIT}: ${[...m.texts].map(([t, n]) => `\n  ${n} ${t}`).join("")}`);
     await drainInbox(w.db, at);
   };

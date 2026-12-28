@@ -1,0 +1,61 @@
+// What a repair batch member's row does with the events that reach it (src/item/reduce.ts repairStands, commandIntent) and what its
+// batch's pull request takes over from it (src/repair/step.ts partsOf).
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { By, Facts, ItemEvent, ItemRow, Part, Question } from "../src/item/contract.ts";
+import { applyIntent } from "../src/item/reduce.ts";
+import { partsOf } from "../src/repair/step.ts";
+
+const T0 = "2026-12-01T08:00:00.000Z", COMMENT = "2026-12-01T08:00:00.000Z", PROCESSED = "2026-12-01T08:07:00.000Z";
+const item = { repo: "org/app", number: 4 };
+const by = (login: string, at: string): By => ({ login, at, via: "github" });
+
+function row(patch: Partial<ItemRow> = {}): ItemRow {
+  return {
+    item, kind: "pr", state: "asking", goal: "merge", fullReview: false, started: by("amy", T0), approved: by("amy", T0), acceptedHead: null, seenHead: null, weight: 5,
+    parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, triesSince: T0, wait: null,
+    parked: null, prNumber: null, redMain: null, ignored: [], carry: null, afterReview: null, version: 0, updatedAt: T0, ...patch,
+  };
+}
+const member = (r: ItemRow): ItemRow => ({ ...r, repair: { kind: "member", head: "", at: COMMENT, by: by("amy", T0), batch: null, pr: null, asked: null } });
+const part = (n: number, patch: Partial<Part> = {}): Part => ({ n, title: `part ${n}`, source: "review", blocking: true, state: "planned", ...patch });
+
+test("`batch and fix` in a comment older than its processing keeps the tries the question that is given back relies on", () => {
+  const event: ItemEvent = { kind: "command", item, at: PROCESSED, key: "c1", by: by("bob", COMMENT), text: "batch and fix", commands: [{ word: "batch-and-fix" }] };
+  const out = applyIntent(row({ triesSince: "2026-11-30T08:00:00.000Z" }), event, { facts: null }).row;
+  assert.equal(out.repair?.kind, "member");
+  assert.equal(out.triesSince, "2026-11-30T08:00:00.000Z");
+  assert.equal(out.approved?.login, "bob", "the sender approves, whoever approved before");
+});
+
+test("a yes to a proposed `batch and fix` puts the pull request into the batch and keeps it there", () => {
+  const q: Question = {
+    id: 7, item, kind: "recommendation", text: "batch and fix?", recommendation: [{ word: "batch-and-fix" }], options: [],
+    cause: { kind: "recommendation", head: null, taskId: null, proposal: { from: "bob", via: "github" } }, taskId: null, askedAt: T0, inbox: ["bob"], state: "open",
+  };
+  const facts = { kind: "pr", item, question: q, github: { head: null }, review: {}, links: {}, merge: {}, live: { pushing: null, readOnly: [] } } as unknown as Facts;
+  const event: ItemEvent = { kind: "answer", item, at: PROCESSED, key: "a1", by: by("bob", PROCESSED), questionId: 7, text: "yes", commands: [{ word: "yes" }], yes: true };
+  const out = applyIntent(row({ approved: null, started: null, goal: null }), event, { facts }).row;
+  assert.equal(out.repair?.kind, "member");
+  assert.equal(out.goal, "merge");
+});
+
+test("a merge answer keeps the member in its batch, a full review asked with the merge takes it out", () => {
+  const plain: ItemEvent = { kind: "command", item, at: PROCESSED, key: "m1", by: by("bob", PROCESSED), text: "merge", commands: [{ word: "merge", fullReview: false }] };
+  assert.equal(applyIntent(member(row()), plain, { facts: null }).row.repair?.kind, "member");
+  const full: ItemEvent = { item, at: PROCESSED, key: "m2", kind: "command", by: by("bob", PROCESSED), text: "review and merge", commands: [{ word: "merge", fullReview: true }] };
+  assert.equal(applyIntent(member(row()), full, { facts: null }).row.repair ?? null, null);
+});
+
+test("the batch's pull request takes the member's planned parts and the blockers that hold its merge, without the fresh check", () => {
+  const r = row({
+    parts: [
+      part(1), part(2, { state: "listed", verify: { want: "accept", head: "h", by: "bob", at: T0, verdict: "confirmed" } }), part(3, { state: "listed", stop: "regression" }),
+      part(4, { state: "listed", stop: "regression", accepted: { login: "bob", at: T0 } }), part(5, { state: "listed", blocking: false }),
+    ],
+  });
+  const out = partsOf([r]);
+  assert.deepEqual(out.map((p) => p.n), [1, 2, 3]);
+  assert.ok(out.every((p) => p.state === "planned" && p.verify === undefined));
+  assert.deepEqual(out.map((p) => p.title), ["#4: part 1", "#4: part 2", "#4: part 3"]);
+});

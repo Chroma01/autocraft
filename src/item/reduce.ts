@@ -18,7 +18,7 @@ import { droppedPushes, headAccepted, loadFacts, preloadFacts, preloadFactsMany,
 import { applyPlan, planOn, type FactsPlan } from "./apply-plan.ts";
 import { readWaitState, waitHolds, waitReads } from "./wait-check.ts";
 import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, isChat, judgesOnly, keptBeside, mergePauseOf, newOwnFailure, next, placeStands, outsideReadEffect } from "./next.ts";
-import { answersQuestion, applyCommands, approverUnreadOn, holdsOf, implementationPrOf, linkedOf, recommendedImplement, reviewedOf, withAnswers, withInstructions } from "../commands/apply.ts";
+import { answersQuestion, applyCommands, approverUnreadOn, expandAnswer, holdsOf, implementationPrOf, linkedOf, recommendedImplement, reviewedOf, withAnswers, withInstructions } from "../commands/apply.ts";
 import { answer, ask, goneWhy, sameQuestion, withdraw } from "./questions.ts";
 import { askedOf, landedOf, ridesOn, ridingOf, type PersonAsk } from "./riding.ts";
 import { resetTries, retryRule } from "../task/retry.ts";
@@ -620,7 +620,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
   const row = it.row;
   const gained = row.kind === "pr" && row.goal === "merge" && row.approved !== null && (row0.approved === null || (row0.approved.login === AUTO_RULE && row.approved.login !== AUTO_RULE));
   if (gained) row.parts = planBlockersAtApproval(row.parts, row.approved!);
-  repairStands(it, event, ctx);
+  repairStands(it, event, ctx, row0);
   return it;
 }
 
@@ -632,10 +632,14 @@ const KEEPS_REPAIR: ReadonlySet<string> = new Set(["batch-and-fix", "merge", "we
  * with other work a person asked for on it, it leaves: the batch reads that and is rebuilt without it. The end of the resolution the
  * batch waits for never asks or queues anything here: with no resolution kept, the batch gives the pull request back with the reason.
  */
-function repairStands(it: Intent, event: ItemEvent, ctx: ApplyCtx): void {
+function repairStands(it: Intent, event: ItemEvent, ctx: ApplyCtx, before: ItemRow): void {
   const row = it.row, r = row.repair;
   if (r?.kind !== "member") return;
-  const asks = event.kind === "command" ? event.commands.some((c) => !KEEPS_REPAIR.has(c.word) && !(c.word === "do" && c.form === "read-only")) : event.kind === "answer" && !it.refused && !!event.commands?.length;
+  // The event that put the pull request into the batch (`batch and fix`, or a yes to it) is not other work: its own commands stay.
+  const set = (event.kind === "command" || event.kind === "answer") && before.repair !== r;
+  // A yes or a bare merge in an answer runs the commands of the recommendation: those are what is looked at.
+  const commands = event.kind === "command" ? event.commands : event.kind === "answer" && !it.refused ? expandAnswer(event.commands ?? [], ctx.facts?.question ?? null) : [];
+  const asks = !set && commands.some((c) => !(KEEPS_REPAIR.has(c.word) && !(c.word === "merge" && c.fullReview)) && !(c.word === "do" && c.form === "read-only"));
   if (row.goal !== "merge" || !row.approved || row.parked || asks) { row.repair = null; return; }
   const task = ctx.task;
   if (!r.resolve || !task || task.kind !== "conflict" || task.trigger.base !== r.resolve.base) return;
@@ -1115,7 +1119,7 @@ function commandIntent(it: Intent, applied: ReturnType<typeof applyCommands>, at
   const changesWork = answered || applied.tasks.some((s) => s.pushes) || applied.cancel === "all" || applied.cancel.length > 0 || applied.effects.length > 0
     || intentOf(applied.row) !== intentOf(it.row);
   // `batch and fix` starts nothing on the pull request itself: its tries stay counted, so the question a batch gives back still holds.
-  const batched = applied.row.repair?.kind === "member" && applied.row.repair.at === at && it.row.repair !== applied.row.repair;
+  const batched = applied.row.repair?.kind === "member" && it.row.repair !== applied.row.repair;
   const row = changesWork && !batched ? { ...applied.row, triesSince: at } : applied.row;
   if (applied.cancel === "all") row.requests = [];
   return { ...it, row, tasks: applied.tasks, effects: applied.effects, cancel: applied.cancel, line, said: { approvalStands: applied.approvalStands, asksReview: applied.asksReview, fixes: applied.fixes } };
@@ -2327,12 +2331,14 @@ function withDropped(row: ItemRow, drops: readonly DroppedWork[]): ItemRow {
  * count. A request a task's end put back (a carry) is not dropped.
  */
 function intentDrops(original: ItemRow, row: ItemRow, it: Intent, event: ItemEvent | null, live: readonly Task[], task: Task | null, cancelled: readonly number[], at: string): DroppedWork[] {
-  const deliberate = event?.kind === "command" || event?.kind === "answer" || (event?.kind === "withdraw" && event.from.toLowerCase() === event.by.login.toLowerCase());
-  const why = it.dropWhy ?? dropWhyOf(event);
+  // Sending a pull request to a repair batch ends the work asked for on it, but not on purpose: the batch's pull request makes it.
+  const batched = row.repair?.kind === "member" && original.repair?.kind !== "member" && (event?.kind === "command" || event?.kind === "answer");
+  const deliberate = !batched && (event?.kind === "command" || event?.kind === "answer" || (event?.kind === "withdraw" && event.from.toLowerCase() === event.by.login.toLowerCase()));
+  const why = it.dropWhy ?? (batched ? t("it was handed to a repair batch's pull request") : dropWhyOf(event));
   const out: DroppedWork[] = [];
   if (!deliberate) {
     for (const s of original.requests) if (askedWork(s) && !row.requests.some((r) => sameSpec(r, s))) out.push(droppedOf(s, why, at));
-    for (const t of live) if (cancelled.includes(t.id) && askedWork(t)) out.push(droppedOf(t, dropWhyOf(event), at));
+    for (const t of live) if (cancelled.includes(t.id) && askedWork(t)) out.push(droppedOf(t, batched ? why : dropWhyOf(event), at));
   }
   const tasks = task ? [task, ...live.filter((t) => t.id !== task.id)] : live;
   for (const m of it.moves) {

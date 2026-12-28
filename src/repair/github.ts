@@ -3,7 +3,7 @@
 import type { Db } from "../db/index.ts";
 import { exec as realExec, fixupDir, type Exec } from "../github/git.ts";
 import { InfraError } from "../effects/infra.ts";
-import { ghClosePr, ghOpenPr, httpStatus, pushRepairBranch, type Writer } from "../github/write.ts";
+import { ghClosePr, ghDeleteOwnBranch, ghOpenPr, httpStatus, pushRepairBranch, type Writer } from "../github/write.ts";
 import { forkOf } from "../github/fork.ts";
 import { pipelineActor } from "../github/pipeline-account.ts";
 import { liveOf } from "../github/guard.ts";
@@ -42,7 +42,12 @@ export type RepairGithub = Pick<CarryGithub, "openOn" | "mirror"> & {
   open(db: Db, o: { item: ItemKey; id: number; base: string; title: string; body: string }): Promise<CarryOpened>;
   /** Closes the batch's own pull request with `text`; one that is no longer open counts as closed. */
   closeOwn(db: Db, pr: ItemKey, text: string): Promise<void>;
-  /** The members a failure at `locations` of the batch at `tip` points at, each with why. */
+  /**
+   * Deletes the batch's branch, for a batch that ends before its pull request got the row whose merge or close deletes it. The write is
+   * made under the approval of the first of `items` that still has one; a branch that is gone counts as deleted.
+   */
+  dropBranch(db: Db, repo: string, id: number, items: readonly ItemKey[]): Promise<void>;
+  /** The members a failure at `locations` of the batch's pull request at `tip` (its head now, which may be past the batch's own) points at, each with why. */
   blame(db: Db, repo: string, o: { base: string; tip: string; members: readonly BatchMember[]; locations: readonly Location[] }): Promise<Map<number, string>>;
 };
 
@@ -75,6 +80,8 @@ export function repairGithubOf(o: { exec?: Exec; root?: string; querier?: () => 
     },
 
     async authorChanges(_db, repo, base, m) {
+      // The base was fetched by an earlier job: a clone of this one has it only when it is warm.
+      await have(repo, base);
       await have(repo, m.head);
       return await changedFrom(gitOf(repo), { repo, number: m.number }, { mainHead: base, main: "the default branch", head: m.head });
     },
@@ -137,6 +144,18 @@ export function repairGithubOf(o: { exec?: Exec; root?: string; querier?: () => 
       if (r.code === 0) return;
       const state = await run("gh", ["pr", "view", String(pr.number), "--repo", slugOf(pr.repo), "--json", "state", "--jq", ".state"]);
       if (state.code !== 0 || state.stdout.trim() === "OPEN" || httpStatus(r) === 429) throw failed(`${pr.repo}#${pr.number}: the repair batch's pull request was not closed`, r);
+    },
+
+    async dropBranch(db, repo, id, items) {
+      const branch = repairBranch(id);
+      for (const item of items) {
+        let g;
+        try { g = await grantOf(db, item); } catch (e) { if (e instanceof InfraError) throw e; continue; }
+        const fork = await forkOf(w(db), g, run, (await actorOf(db, repo)).login, repo);
+        const r = await ghDeleteOwnBranch(w(db), g, run, { repo, remote: fork, branch }, { batch: id });
+        if (r.code !== 0) throw failed(`${repo}: the repair batch's branch was not deleted`, r);
+        return;
+      }
     },
 
     async blame(_db, repo, { base, tip, members, locations }) {

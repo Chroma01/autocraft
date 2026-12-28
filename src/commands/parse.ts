@@ -392,7 +392,7 @@ function readList(text: string, repo: string | undefined, titles = false): ListR
 
 /** The items of a list: split at commas, semicolons, new lines, full stops, `and` or `then`, each without its joining words; `batch and fix` is one command. */
 function listSegments(text: string): string[] {
-  return text.split(/\s*[,;\n]\s*|[.!]+\s+|(?!(?<=\bbatch)\s+and\s+fix\b(?![\s,]+\d))\s+(?:and\s+then|then|and|&)\s+/i)
+  return text.split(/\s*[,;\n]\s*|[.!]+\s+|(?!(?<=\bbatch\s*)\s+and\s+fix\b(?![\s,]+\d))\s+(?:and\s+then|then|and|&)\s+/i)
     .map((raw) => raw.trim().replace(/^(?:(?:and then|then|and) )+/i, "").replace(/[.!]+$/, "").trim())
     .filter(Boolean);
 }
@@ -674,7 +674,7 @@ const addItems = (into: ItemRef[], more: readonly ItemRef[]): ItemRef[] => {
 };
 
 /** Text that ends where a plan part's number follows (`fix `, `drop 1 and `): a number after it is a part, not an item. `batch and fix` takes items. */
-export const PART_BEFORE = /(?<!\bbatch(?:\s+and\s+|-))\b(?:drop|fix)(?:\s+(?:parts?|findings?|changes?))?(?:(?:\s*[,;]\s*|\s+and\s+|\s+)#?\d+)*(?:\s*[,;]\s*|\s+and\s+|\s+)$/i;
+export const PART_BEFORE = /(?<!\bbatch(?:\s+and\s+|-and-|-))\b(?:drop|fix)(?:\s+(?:parts?|findings?|changes?))?(?:(?:\s*[,;]\s*|\s+and\s+|\s+)#?\d+)*(?:\s*[,;]\s*|\s+and\s+|\s+)$/i;
 
 /**
  * Items written inline, taken out of the text: `[owner/]repo#n` and GitHub links anywhere, and `#n` when a repo is known (the last

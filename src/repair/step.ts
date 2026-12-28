@@ -17,7 +17,8 @@
 // person approved, and never a member whose own commits change a workflow or an action (CARRY_REFUSED_PATHS).
 import type { Db } from "../db/index.ts";
 import { isRateLimited } from "../github/unsent.ts";
-import { InfraError } from "../effects/infra.ts";
+import { InfraError, infraLayerOf } from "../effects/infra.ts";
+import { Transient } from "../mirror.ts";
 import type { Location } from "../core/failure-locations.ts";
 import { loadLanding } from "../data/landing/index.ts";
 import { loadFiles, loadItems, loadRepos } from "../data/mirror/index.ts";
@@ -158,11 +159,11 @@ async function advance(db: Db, b: RepairBatch, rows: readonly ItemRow[], now: st
     Object.assign(b, p);
   };
   // Carried out by the next job.
-  const end = async (plan: BatchPlan): Promise<string> => {
-    await save({ state: "ending", plan, why: plan.why, nextAt: now });
+  const end = async (plan: BatchPlan, events: readonly ItemEvent[] = []): Promise<string> => {
+    await save({ state: "ending", plan, why: plan.why, nextAt: now }, events);
     return `ends: ${plan.why}`;
   };
-  if (b.state === "ending") return await finish(db, b, now, d, save);
+  if (b.state === "ending") return await finish(db, b, rows, now, d, save);
   const prs = await items(db, b);
   const seen = await look(db, b, rows, prs);
   // Members whose telling is not applied yet.
@@ -184,9 +185,21 @@ function reviewHolds(f: Facts | undefined): string | null {
   return by ? `${by.join(", ") || "a maintainer"} requested changes on it` : null;
 }
 
+/** Why a pull request that no longer targets the default branch stays out of a batch, or null: a batch merges only into the default branch. */
+function offDefault(f: Facts | undefined): string | null {
+  return f?.kind === "pr" && f.github.base && f.github.defaultBranch && f.github.base !== f.github.defaultBranch ? `it targets ${f.github.base}, not the default branch ${f.github.defaultBranch}` : null;
+}
+
+/** Why a pull request that waits for another (`Depends on #9`, `after #9`) that has not landed stays out of a batch, or null: its merge would come first. */
+function waitsFor(f: Facts | undefined): string | null {
+  if (f?.kind !== "pr") return null;
+  const repo = f.item.repo, open = (f.links?.waitsOn ?? []).filter((l) => l.hold && (l.state === "open" || l.state === "closed"));
+  return open.length ? `it waits for ${open.map((l) => (l.item.repo === repo ? `#${l.item.number}` : itemId(l.item))).join(", ")}` : null;
+}
+
 /** Stores what changed of the batch, with the events that tell it and what `also` writes, in one write. */
 type Save = (p: BatchPatch, events?: readonly ItemEvent[], also?: () => Promise<void>) => Promise<void>;
-type End = (plan: BatchPlan) => Promise<string>;
+type End = (plan: BatchPlan, events?: readonly ItemEvent[]) => Promise<string>;
 
 /** A plan that ends the batch without a failure: `outs` go back, the others go on together in a new batch. */
 const without = (b: RepairBatch, why: string, outs: BatchPlan["outs"], stay: readonly number[]): BatchPlan => ({ why, failed: false, outs, next: stay.length && b.members.length > stay.length ? [[...stay]] : [] });
@@ -207,6 +220,9 @@ async function build(db: Db, b: RepairBatch, seen: Seen[], prs: Awaited<ReturnTy
     await save({ members: b.members.filter((m) => !outs.some((o) => o.m.number === m.number)) }, outs.map((o) => gaveBack(repo, o.m, b.id, o.why, now, String(b.id))));
   };
   await drop(gone.map((s) => ({ m: s.m, why: s.why || "it is merged" })));
+  // A job that stopped after it pushed a member's merge and before it stored it left the branch with that member's commits: put back
+  // where the batch stands, so the next push's lease holds and the pull request opens with its members only.
+  if (gone.length && b.tip !== null && b.members.length) await gh.push(db, { item: { repo, number: b.members[0]!.number }, id: b.id, sha: b.tip, expect: "first" });
   // Work a member's `batch and fix` cancelled may still be stopping; it can push no more, but its row says so only once it ended.
   if (b.tip === null && seen.some((s) => s.state === "in" && s.row?.state === "working")) {
     await save({ nextAt: later(now, BUILD_POLL_MS) });
@@ -216,7 +232,7 @@ async function build(db: Db, b: RepairBatch, seen: Seen[], prs: Awaited<ReturnTy
   if (b.members.length && b.base === null) {
     const [quiet, facts, base] = await Promise.all([loadQuiet(db, b.members.map((m) => `${repo}#${m.number}`)), d.facts(db, b.members.map(keyOf), now), gh.mainHead(db, repo)]);
     await drop(b.members.flatMap((m) => {
-      const why = quiet.has(`${repo}#${m.number}`) ? "it fixes a security finding whose advisory is not published" : reviewHolds(facts.get(`${repo}#${m.number}`));
+      const why = quiet.has(`${repo}#${m.number}`) ? "it fixes a security finding whose advisory is not published" : reviewHolds(facts.get(`${repo}#${m.number}`)) ?? offDefault(facts.get(`${repo}#${m.number}`)) ?? waitsFor(facts.get(`${repo}#${m.number}`));
       return why === null ? [] : [{ m, why }];
     }));
     if (b.members.length) {
@@ -267,12 +283,16 @@ async function build(db: Db, b: RepairBatch, seen: Seen[], prs: Awaited<ReturnTy
     return `the conflict of #${m.number} is resolved onto ${short(tip)}`;
   }
   if (!b.members.length) {
+    // Every member left after the branch was pushed: no pull request will hold it.
+    await dropBranch(db, b, seen.map((s) => s.m), d);
     await save({ state: "ended", why: "no pull request was left in it" });
     return "no pull request was left in it";
   }
   const item = keyOf(b.members[0]!);
   if (b.pr === null) {
     const base = (await loadRepos(db, { names: [repo] })).get(repo)?.default_branch ?? "main";
+    // The branch holds what the batch stands at: nothing a try that stopped before it stored its push, or a member since gone, left on it.
+    await gh.push(db, { item, id: b.id, sha: b.tip!, expect: "first" });
     const { number } = await gh.open(db, { item, id: b.id, base, ...pullText(b, prs) });
     await save({ pr: number, nextAt: now });
     return `opened #${number} with ${list(b.members.map((m) => m.number))}`;
@@ -290,14 +310,22 @@ async function build(db: Db, b: RepairBatch, seen: Seen[], prs: Awaited<ReturnTy
 }
 
 /**
- * What the batch's pull request still owes of its members: their planned parts, and the work people asked for that did not run on them,
+ * What the batch's pull request still owes of its members: their planned parts, their listed blockers that hold a merge (a fresh check's
+ * or an unanswered regression), and the work people asked for that did not run on them,
  * which no push could make there. Parts only listed stay on the members and become follow-ups when they merge. Pure.
  */
 export function partsOf(rows: readonly ItemRow[]): Part[] {
   const out: Part[] = [];
   for (const r of rows) {
     const from = `#${r.item.number}: `;
-    for (const p of r.parts) if (p.state === "planned") out.push({ ...p, n: out.length + 1, title: `${from}${p.title}` });
+    for (const p of r.parts) {
+      // A listed blocker that holds the member's merge (a fresh check of it, or a regression no person accepted) never reaches the member's
+      // own checks in a batch: the batch's fix-up makes it, so it is planned there without the check.
+      const holds = p.state === "listed" && p.accepted === undefined && (p.verify !== undefined || p.stop === "regression");
+      if (p.state !== "planned" && !holds) continue;
+      const { verify: _verify, ...rest } = p;
+      out.push({ ...rest, state: "planned", n: out.length + 1, title: `${from}${p.title}` });
+    }
     for (const w of r.droppedWork ?? []) out.push({ n: out.length + 1, title: `${from}${w.words}`, source: "person", blocking: false, state: "planned" });
   }
   return out;
@@ -307,7 +335,9 @@ export function partsOf(rows: readonly ItemRow[]): Part[] {
 function pullText(b: RepairBatch, prs: Awaited<ReturnType<typeof items>>): { title: string; body: string } {
   const lines = b.members.map((m) => {
     const p = prs.get(`${b.repo}#${m.number}`);
-    return `- #${m.number}${p?.title ? ` ${oneLine(p.title, 150)}` : ""}${p?.author ? ` (${p.author})` : ""}`;
+    // A title is an outside contributor's text: in a code span, GitHub reads no mention (`@name`) and no closing keyword (`Fixes #12`) in it.
+    const title = oneLine((p?.title ?? "").replace(/`/g, ""), 150);
+    return `- #${m.number}${title ? ` \`${title}\`` : ""}${p?.author ? ` (${p.author})` : ""}`;
   });
   return {
     title: oneLine(`Batch and fix ${list(b.members.map((m) => m.number))}`),
@@ -359,33 +389,62 @@ async function watch(db: Db, b: RepairBatch, seen: Seen[], prs: Awaited<ReturnTy
     return await end({ why: "it landed", failed: false, outs: open.map((s) => ({ number: s.m.number, why: `#${pr.number} landed, but GitHub does not show this pull request merged` })), next: [] });
   }
   if (item && item.state !== "OPEN") {
-    return await end({ why: `#${pr.number} was closed`, failed: false, outs: seen.filter((s) => s.state === "in").map((s) => ({ number: s.m.number, why: `#${pr.number}, which held it, was closed` })), next: [] });
+    // Every member that did not land is given back, a draft that kept its place too: the reducer ignores it for one that left already.
+    return await end({ why: `#${pr.number} was closed`, failed: false, outs: seen.filter((s) => s.state !== "merged").map((s) => ({ number: s.m.number, why: `#${pr.number}, which held it, was closed` })), next: [] });
   }
   const row = rows.find((r) => itemId(r.item) === itemId(pr));
   // A merge that is being made now ends by itself: the next look sees it landed, or takes the member out then.
   if (row?.mergeStarted) return await wait("its merge is being made", BUILD_POLL_MS);
+  // Released, or closed and reopened, between two looks: nothing approves it for merge, so it lands nothing and its members come back.
+  if (row?.repair?.kind === "batch" && !row.parked && (row.goal !== "merge" || !row.approved)) {
+    return await end({ why: `#${pr.number} is not approved for merge any more`, failed: false, outs: seen.filter((s) => s.state !== "merged").map((s) => ({ number: s.m.number, why: `#${pr.number}, which held it, is not approved for merge any more` })), next: [] });
+  }
+  // A member that left stopped the batch's pull request (`repair-left`), whatever it is by now: one merged by hand left it too.
+  const left = row?.repair?.kind === "batch" ? row.repair.left ?? [] : [];
+  for (const s of seen) if (s.state === "merged" && left.includes(s.m.number)) Object.assign(s, { state: "gone", why: "it is merged" });
   const facts = await d.facts(db, [pr, ...seen.flatMap((s) => (s.state === "in" ? [{ repo: b.repo, number: s.m.number }] : []))], now);
   for (const s of seen) {
-    const why = s.state === "in" ? reviewHolds(facts.get(`${b.repo}#${s.m.number}`)) : null;
+    const why = s.state === "in" ? reviewHolds(facts.get(`${b.repo}#${s.m.number}`)) ?? offDefault(facts.get(`${b.repo}#${s.m.number}`)) : null;
     if (why) Object.assign(s, { state: "gone", why });
   }
   const gone = seen.filter((s) => s.state === "gone");
   if (gone.length) {
-    return await end(without(b, gone.map((s) => `#${s.m.number} left: ${s.why}`).join("; "), gone.map((s) => ({ number: s.m.number, why: s.why })), seen.filter((s) => s.state === "in").map((s) => s.m.number)));
+    // The batch's pull request stops merging with the plan, not only once the next job has closed it (the same event as a member's own leaving).
+    const stops = gone.map((s): ItemEvent => ({ kind: "repair-left", item: pr, at: now, key: `repair-left:${b.repo}#${s.m.number}:${b.id}`, member: s.m.number }));
+    return await end(without(b, gone.map((s) => `#${s.m.number} left: ${s.why}`).join("; "), gone.map((s) => ({ number: s.m.number, why: s.why })), seen.filter((s) => s.state === "in").map((s) => s.m.number)), stops);
   }
   const stuck = row?.state === "asking" ? stuckOn(facts.get(itemId(pr)) ?? null) : null;
   // A member that leaves before it knows of the pull request does not stop its merge at once (`repair-left`): the next look comes sooner.
   if (!stuck) return await wait(`#${pr.number} is worked on`, seen.some((s) => s.state === "in" && s.mine?.pr !== b.pr) ? BUILD_POLL_MS : OPEN_POLL_MS);
   // A failure that names no line, or whose commits git cannot read, splits the set.
-  const blamed = b.members.length > 1 && stuck.locations.length ? await d.github.blame(db, b.repo, { base: b.base!, tip: b.tip!, members: b.members, locations: stuck.locations }).catch((e) => {
+  // The lines are those of the head the checks ran on: later pushes to the pull request (a CI fix, a conflict) may have moved them from `b.tip`.
+  const pf = facts.get(itemId(pr)), at = pf?.kind === "pr" ? pf.github.head : item?.head_oid ?? b.tip!;
+  const blamed = b.members.length > 1 && stuck.locations.length ? await d.github.blame(db, b.repo, { base: b.base!, tip: at, members: b.members, locations: stuck.locations }).catch((e) => {
     if (e instanceof InfraError) throw e;
     return new Map<number, string>();
   }) : new Map<number, string>();
   return await end(splitPlan(b.members, stuck.why, blamed, b.pr));
 }
 
+/** Whether the batch's pull request has the row that deletes the batch's branch once it is merged or closed (`repair-opened`). */
+const opened = (b: RepairBatch, rows: readonly ItemRow[]): boolean =>
+  b.pr !== null && rows.some((r) => r.item.repo === b.repo && r.item.number === b.pr && r.repair?.kind === "batch" && r.repair.id === b.id);
+
+/**
+ * Deletes the branch the batch pushed, if it did: it is pushed once the batch has a base. One the repository refuses to delete stays,
+ * as before; what GitHub or git cannot do for the moment is tried again.
+ */
+async function dropBranch(db: Db, b: RepairBatch, members: readonly BatchMember[], d: RepairDeps): Promise<void> {
+  if (b.base === null || !members.length) return;
+  try {
+    await d.github.dropBranch(db, b.repo, b.id, members.map((m) => ({ repo: b.repo, number: m.number })));
+  } catch (e) {
+    if (infraLayerOf(e) !== null) throw e;
+  }
+}
+
 /** Carries out the stored plan: the pull request closes, the sets that go on are stored and told, the others are given back. */
-async function finish(db: Db, b: RepairBatch, now: string, d: RepairDeps, save: Save): Promise<string> {
+async function finish(db: Db, b: RepairBatch, rows: readonly ItemRow[], now: string, d: RepairDeps, save: Save): Promise<string> {
   const plan = b.plan!;
   const of = (n: number): BatchMember => b.members.find((m) => m.number === n)!;
   // One opened by a try that stopped before it stored its number is closed too.
@@ -394,6 +453,8 @@ async function finish(db: Db, b: RepairBatch, now: string, d: RepairDeps, save: 
     const goOn = plan.next.flat();
     await d.github.closeOwn(db, { repo: b.repo, number: pr }, `This batch ends: ${plan.why}.${goOn.length ? ` ${list(goOn)} ${goOn.length === 1 ? "goes" : "go"} on in ${plan.next.length === 1 ? "a new pull request" : `${plan.next.length} new pull requests`}.` : ""}`);
   }
+  // The branch of a batch whose pull request never got its row (`repair-opened`) has none to delete it when that closes.
+  if (!opened(b, rows)) await dropBranch(db, b, b.members, d);
   const next = await started(db, plan.next.map((set, i) => ({ repo: b.repo, parent: b.id, by: b.by, origin: `next:${b.id}:${i}`, members: set.map(of) })), now, d, b.id);
   await save({ state: "ended" }, plan.outs.map((o) => gaveBack(b.repo, of(o.number), b.id, o.why, now, String(b.id))), next);
   return `ended: ${plan.why}`;
@@ -415,7 +476,7 @@ export async function repairPass(db: Db, now: string, d: RepairDeps): Promise<{ 
     said = await advance(db, b, rows, now, d);
   } catch (e) {
     const why = oneLine(e instanceof Error ? e.message : String(e)), age = Date.parse(now) - Date.parse(b.createdAt);
-    const soft = e instanceof InfraError || isRateLimited(e);
+    const soft = infraLayerOf(e) !== null || e instanceof Transient || isRateLimited(e);
     const over = Date.parse(now) - Date.parse(b.updatedAt) > (soft ? GIVE_UP_MS : REFUSED_MS);
     if (b.state !== "ending" && over) {
       const plan: BatchPlan = { why: `AutoCraft could not build it: ${why}`, failed: false, outs: b.members.map((m) => ({ number: m.number, why: `the batch could not be built: ${why}` })), next: [] };
