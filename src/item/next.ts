@@ -2104,8 +2104,10 @@ export const KIND_WORDS: Record<TaskKind, string> = {
  * failed for AutoCraft's own fault, so the question also ends when new code is deployed (Tries.own).
  */
 export function failedTwiceAsk(task: Pick<Task, "kind" | "scope" | "instruction" | "trigger" | "headAtStart">, taskId: number, why?: string, own = false, checked = false): Ask {
-  // A task that ran on a chosen option has its work there; its instruction only says who chose it (TaskTrigger.chose).
-  const words = task.trigger.chose ?? task.instruction;
+  // A `do` made from a chosen option has its work there; its instruction only says who chose it (TaskTrigger.chose). A task an answer
+  // ran again (`asked`) has its own instruction beside the choice: a command made of the option's words would lose it, so its
+  // Try again is the yes, which runs the task as it was.
+  const words = task.trigger.chose !== undefined && task.trigger.asked !== undefined ? null : task.trigger.chose ?? task.instruction;
   const chosen = task.trigger.chose !== undefined ? { chosen: true as const } : {};
   const again: Command[] = !words ? []
     : task.kind === "do" ? [{ word: "do", instructions: words, form: task.scope === "push" ? "push" : "read-only", ...chosen }]

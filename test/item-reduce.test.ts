@@ -1342,9 +1342,9 @@ test("the core takes a standing answer only at the head and under the approval i
   const by = { login: "mira", at: T0, via: "github" as const };
   const approved = rowOf(1, { state: "asking", goal: "merge", started: by, approved: by, acceptedHead: "h1" });
   const question = { id: 9, item: key(1), kind: "decision", state: "open", recommendation: [], options: [], cause: { kind: "decision", head: null, taskId: null, rule: "dropped-work" } };
-  const refused = (over: Partial<ItemRow>, head = "h1", merge: object = { approverCanWrite: true, approverWriteKnown: true }) => {
+  const refused = (over: Partial<ItemRow>, head = "h1", merge: object = { approverCanWrite: true, approverWriteKnown: true }, github: object = {}) => {
     const row = { ...approved, ...over };
-    const f = { kind: "pr", item: key(1), row, question, github: { head, state: "open", author: "lee" }, live: { pushing: null, readOnly: [] }, ci: {}, review: {}, merge, tries: {} } as unknown as Facts;
+    const f = { kind: "pr", item: key(1), row, question, github: { head, state: "open", author: "lee", ...github }, live: { pushing: null, readOnly: [] }, ci: {}, review: {}, merge, tries: {} } as unknown as Facts;
     const event: ItemEvent = { item: key(1), at: at(3), kind: "answer", by: { login: AUTO_RULE, at: at(3), via: "auto", head: "h1" }, questionId: 9, text: "", commands: [{ word: "hold" }] };
     return applyIntent(row, event, { facts: f, fns: { applyCommands, retryRule: () => ({ type: "failed-twice" as const, tries: 2, why: "" }) } }).refused;
   };
@@ -1353,6 +1353,9 @@ test("the core takes a standing answer only at the head and under the approval i
   assert.ok(refused({}, "h1", { approverCanWrite: true }), "the stored check of the approver's access is gone");
   assert.ok(refused({ acceptedHead: "h0" }), "the head is not accepted");
   assert.ok(refused({ goal: null, approved: null }), "the approval was taken back");
+  assert.ok(refused({ parked: { kind: "hold", by: "mira", at: at(2) } }), "a person held it");
+  assert.ok(refused({}, "h1", undefined, { draft: true }), "the author made it a draft");
+  assert.ok(refused({}, "h1", undefined, { state: "closed" }), "it was closed");
 });
 
 test("Try again on a failed-twice do or plan task carries the instruction it reruns with, and a task with none carries a yes", () => {
@@ -1362,6 +1365,9 @@ test("Try again on a failed-twice do or plan task carries the instruction it rer
   assert.ok(doAsk.recommendation.some((c) => c.word === "do" && c.instructions === "rename foo to bar"));
   const choseAsk = failedTwiceAsk({ ...base, kind: "do", instruction: "mira chose the recommended option of the open question.", trigger: { chose: "keep both sides" } }, 7);
   assert.ok(choseAsk.options?.[0]?.commands.some((c) => c.word === "do" && c.instructions === "keep both sides" && c.chosen), "work a chosen option described is what runs again, still marked as a model's words");
+  // A task an answer ran again with the option keeps its own instruction beside the choice: its Try again runs it as it was.
+  const rerunAsk = failedTwiceAsk({ ...base, kind: "do", instruction: "rename foo to bar\n\nmira chose the recommended option of the open question.", trigger: { chose: "keep both sides", asked: "Which side?" } }, 7);
+  assert.deepEqual(rerunAsk.options?.[0]?.commands, [{ word: "yes" }]);
   const planAsk = failedTwiceAsk({ ...base, kind: "plan", instruction: "split it in two" }, 8);
   assert.deepEqual(planAsk.options?.[0]?.commands, planAsk.recommendation, "a plan's Try again is its own command");
   assert.deepEqual(failedTwiceAsk({ ...base, kind: "review", instruction: null }, 9).options?.[0]?.commands, [{ word: "yes" }]);

@@ -379,7 +379,8 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   // wait an earlier `after` set; a hold, backlog, weight, take or question leaves it. The reply names only the items that still
   // hold (ApplyContext.holds): one that has landed no longer held anything, so it leaves the row silently.
   const afterCmd = list.find((c): c is Extract<Command, { word: "after" }> => c.word === "after");
-  const clearsAfter = !afterCmd && !!r.after?.length && list.some((c) => CLEARS_AFTER.has(c.word) || (c.word === "do" && c.form === "push") || c.word === "answer");
+  // Only a person's work ends the wait a person set: AutoCraft's own answer (src/item/standing.ts) queues its work behind it.
+  const clearsAfter = !afterCmd && by.login !== AUTO_RULE && !!r.after?.length && list.some((c) => CLEARS_AFTER.has(c.word) || (c.word === "do" && c.form === "push") || c.word === "answer");
   if (clearsAfter) {
     const waiting = (r.after ?? []).filter((k) => (o.holds ?? []).some((h) => h.source === "after" && itemId(h.item) === itemId(k)));
     if (waiting.length) lines.push(t("No longer waits for {items}.", { items: waiting.map(itemId).join(", ") }));
@@ -472,9 +473,12 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   /** A command's words as a task takes them: the person's as its instruction, a chosen option's on the trigger only (TaskTrigger.chose). */
   const wordsOf = (c: { instructions: string; chosen?: true }): { instruction: string; chose?: string } =>
     c.chosen ? { instruction: choiceLine(by, row.approved?.login), chose: c.instructions } : { instruction: c.instructions };
+  // A `do` AutoCraft's own answer makes is AutoCraft's work: it routes as a fix-up on the runners opted in to those, not only to the
+  // approver's (TaskTrigger.routeAs).
+  const ownRoute: TaskTrigger = by.login === AUTO_RULE ? { routeAs: "fix" } : {};
   const doSpec = (instruction: string | null, form: "push" | "read-only", preset?: "autorepin", chose?: string, extra: TaskTrigger = {}): TaskSpec => ({
     item: row.item, kind: "do", scope: form, pushes: pushesOf("do", form), instruction,
-    trigger: { ...(preset ? { preset, ...repinOf(instruction, o.tracked) } : {}), replyTo, ...(o.said ? { said: o.said } : {}), ...(chose !== undefined ? { chose } : {}), ...extra },
+    trigger: { ...(preset ? { preset, ...repinOf(instruction, o.tracked) } : {}), ...ownRoute, replyTo, ...(o.said ? { said: o.said } : {}), ...(chose !== undefined ? { chose } : {}), ...extra },
     requestedBy: by, headAtStart: o.head,
   });
   /**
@@ -697,8 +701,8 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           if (!named.includes(p.n)) continue;
           if (p.state === "fixed") { done.push(p.n); continue; }
           p.state = "planned";
-          // A person who names an outside part takes it in, whoever raised it.
-          if (p.outside && c.parts && !p.outside.access) {
+          // A person who names an outside part takes it in, whoever raised it; AutoCraft's own answer (src/item/standing.ts) is no person.
+          if (p.outside && c.parts && !p.outside.access && by.login !== AUTO_RULE) {
             const { unconfirmed: _u, ...from } = p.outside;
             p.outside = { ...from, access: "asked" };
           }
@@ -789,6 +793,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           trigger: {
             ...againTrigger(again.trigger), replyTo, ...(o.question ? { questionId: o.question.id, asked: o.question.text } : {}), ...(o.said ? { said: o.said } : {}),
             ...(words.chose !== undefined ? { chose: words.chose } : {}),
+            ...(again.kind === "do" ? ownRoute : {}),
             ...owedFor(c.instructions),
           },
           requestedBy: by, headAtStart: o.head,
@@ -805,8 +810,9 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         // The conflict kind is the whole merge of the default branch: nothing to do when the branch holds it, a clean merge pushed
         // with no model, or conflicts a model resolves. Its key ties the work after it to this update, not to another message's.
         const key = `${by.via}:${by.login}:${by.at}:${++updates}`;
-        // Work after the update in the same answer owes the asker's work itself.
-        const owed = list.some((x) => x.word === "answer" || (x.word === "do" && x.form === "push")) ? {} : owedFor(null);
+        // Work after the update in the same answer owes the asker's work itself. A fix beside it does not run that work, and the update
+        // would end the hold without it: the record stays on the row, and the hold with it.
+        const owed = list.some((x) => x.word === "answer" || x.word === "fix" || (x.word === "do" && x.form === "push")) ? {} : owedFor(null);
         placePushing({ item: row.item, kind: "conflict", scope: null, pushes: pushesOf("conflict", null), instruction: null, trigger: { replyTo, update: key, ...owed }, requestedBy: by, headAtStart: o.head },
           t("update {ref} with its default branch", { ref: refText(row) }));
         updating = key;

@@ -9,7 +9,7 @@
 // repeated kind of question once, so work that does not get further reaches a person.
 import type { Db } from "../db/index.ts";
 import type { Command } from "../commands/contract.ts";
-import { answersQuestion } from "../commands/apply.ts";
+import { answersQuestion, applicable } from "../commands/apply.ts";
 import { freshConfig, SETTINGS } from "../data/control/index.ts";
 import { itemsInStates, loadItemRows, questionsOfMany } from "../data/item/index.ts";
 import { approverConfirmed, AUTO_RULE, itemId, type Facts, type ItemEvent, type ItemKey, type ItemRow, type Question } from "./contract.ts";
@@ -30,7 +30,7 @@ const WORK: ReadonlySet<Command["word"]> = new Set(["fix", "do", "answer", "upda
 /** The rules of the decisions it takes; a decision with no rule is a task's own question. */
 const RULES: ReadonlySet<string> = new Set(["regression", "verify", "dropped-work"]);
 /** A recommended option that waits or stops instead of working: running the task again with it would only ask again. */
-const NO_WORK = /^\W*(?:hold(?:s|ing)?|wait(?:s|ing)?|stop(?:s|ping)?|clos(?:e|es|ing)|ask(?:s|ing)?|leav(?:e|es|ing)\b.*\bunresolved)\b/i;
+const NO_WORK = /^\W*(?:hold(?:s|ing)?|held|wait(?:s|ed|ing)?|stop(?:s|ped|ping)?|clos(?:e|es|ed|ing)|ask(?:s|ed|ing)?|leav(?:e|es|ing)\b.*\bunresolved)\b/i;
 
 const personApproved = (row: Pick<ItemRow, "goal" | "approved">): boolean => row.goal === "merge" && row.approved !== null && row.approved.login !== AUTO_RULE;
 
@@ -60,7 +60,13 @@ export function standingAnswer(f: Facts, before: readonly Question[]): Command[]
   const work = q.recommendation.filter((c) => c.word !== "merge");
   if (!answersQuestion(work) || !work.every((c) => WORK.has(c.word))) return null;
   if (work.some((c) => (c.word === "answer" || c.word === "do") && NO_WORK.test(c.instructions))) return null;
-  // The words are a model's, as a yes marks them too (src/commands/apply.ts expandAnswer).
+  // What a person's yes is refused for is not taken either: an update of a PR into another branch, a fix of a part it does not have.
+  // An outside finding nobody confirmed becomes work only when a person names it (src/commands/apply.ts fix).
+  if (work.some((c) => c.word === "fix" && c.parts?.some((n) => { const o = f.row.parts.find((p) => p.n === n)?.outside; return !!o && !o.access; }))) return null;
+  if (!applicable(f.row, work, [], { base: f.github.base, defaultBranch: f.github.defaultBranch }).ok) return null;
+  // The task's option is a model's, as a yes marks it too (src/commands/apply.ts expandAnswer). A dropped-work question repeats a person's
+  // own words (or an option they chose, which its recommendation marks): they stay as the record has them.
+  if (q.cause.kind === "decision" && q.cause.rule === "dropped-work") return work;
   return work.map((c) => (c.word === "answer" || c.word === "do" ? { ...c, chosen: true as const } : c));
 }
 

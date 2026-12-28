@@ -858,12 +858,12 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
     case "answer": {
       const q = f?.question ?? null;
       if (!q || q.id !== event.questionId) return { ...it, row: row0, refused: `${answerer(event.by)} answered a question that is not open: ${event.text}` };
-      // A standing yes holds only at the head and under the approval it was judged with: a push, a release or the approver's lost
-      // access may come before it is applied.
-      if (event.by.via === "auto" && !(f?.kind === "pr" && event.by.head === f.github.head && row.acceptedHead === f.github.head && row.goal === "merge" && row.approved && row.approved.login !== AUTO_RULE && approverConfirmed(f.merge))) {
+      // A standing yes holds only at the head and under the approval it was judged with, on an open pull request nobody holds or made a
+      // draft (standingAnswer): a push, a release, a hold, a close or the approver's lost access may come before it is applied.
+      if (event.by.via === "auto" && !(f?.kind === "pr" && event.by.head === f.github.head && row.acceptedHead === f.github.head && f.github.state === "open" && !f.github.draft && !row.parked && row.goal === "merge" && row.approved && row.approved.login !== AUTO_RULE && approverConfirmed(f.merge))) {
         return { ...it, row: row0, refused: "AutoCraft did not take its recommendation: the pull request, its approval or the approver's access changed" };
       }
-      if (event.commands === null) return { ...it, row: row0, refused: `${event.by.login} answered: ${event.text} (not clear; nothing runs)`, ...(event.yes ? {} : newerMessage(q, event.by.login)) };
+      if (event.commands === null) return { ...it, row: row0, refused: `${answerer(event.by)} answered: ${event.text} (not clear; nothing runs)`, ...(event.yes ? {} : newerMessage(q, event.by.login)) };
       const applied = commandsAt(fns, row, event.commands, event.by, f, { question: q, seenHead: f?.kind === "pr" ? event.head ?? null : null, tracked: ctx.tracked, said: eventKeyOf(event), reason: event.text });
       const out = ownReviewTaken(carryOnYes(commandIntent(it, applied, event.at, event.by.via === "auto" ? applied.line : `${event.by.login} answered: ${applied.line}`, true), f, q, ctx.causeTask ?? f?.asker, event.commands, event.at, event.by), f);
       // A yes (or merge) on a failed-twice question of a ci-fix for a batch the PR failed alone in: batch it again, since the
@@ -873,7 +873,7 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
       // A yes on a merge refusal only a person can clear: they cleared it, so the merge is tried again.
       if (yes && q.cause.kind === "cannot" && (q.cause.rule === "human-review" || q.cause.rule === "repin-failed") && out.row.mergeRefused && !out.row.mergeRefused.canClear) out.row = { ...out.row, mergeRefused: null };
       if (batch && yes && f?.kind === "pr" && f.merge.ejected?.car === batch.id) {
-        out.release = { batch: batch.id, head: f.github.head, by: event.by.login, why: `${event.by.login} answered: ${event.text}` };
+        out.release = { batch: batch.id, head: f.github.head, by: event.by.login, why: `${answerer(event.by)} answered: ${event.text}` };
       }
       return out;
     }

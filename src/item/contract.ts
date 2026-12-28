@@ -1387,7 +1387,7 @@ export type MergeFacts = {
    * stored, since every landing reads it live (src/merge/train/land.ts landBlocks).
    */
   approverCanWrite: boolean;
-  /** A stored check says so: AutoCraft answers in the approval's stead only then (src/item/standing.ts). Absent: none is stored, or it says no. */
+  /** A stored check made within the last hour (HOLD_MAX) says so: AutoCraft answers in the approval's stead only then (src/item/standing.ts). Absent: none is stored, it is older, or it says no. */
   approverWriteKnown?: true;
   /**
    * The landing could not read the approver's write access APPROVER_READ_FAILURES times in a row since their approval, the last

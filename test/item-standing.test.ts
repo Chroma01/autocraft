@@ -24,7 +24,7 @@ const question = (cause: Partial<Cause>, recommendation: Command[], over: Partia
   taskId: 41, askedAt: NOW, inbox: [], state: "open", ...over,
 });
 const facts = (q: Question, row: Partial<ItemRow> = {}, over: { github?: object; merge?: object } = {}): Facts => ({
-  kind: "pr", item: ITEM, question: q, row: { goal: "merge", approved: MIRA, acceptedHead: "h1", parked: null, ...row },
+  kind: "pr", item: ITEM, question: q, row: { item: ITEM, goal: "merge", approved: MIRA, acceptedHead: "h1", parked: null, parts: [{ n: 2, title: "Drops the last row", state: "listed" }], ...row },
   github: { state: "open", draft: false, head: "h1", ...over.github }, merge: { approverCanWrite: true, approverWriteKnown: true, ...over.merge },
 }) as unknown as PrFacts;
 const taken = (q: Question, id: number): Question => ({ ...q, id, state: "answered", answer: { by: { login: AUTO_RULE, at: NOW, via: "auto" }, text: "", commands: [] } });
@@ -47,10 +47,28 @@ test("what the approval did not cover stays a person's", () => {
   none(facts(question({ rule: "review-objection" } as Partial<Cause>, [KEEP])), "a reviewer objects");
   none(facts(question({ kind: "cannot", rule: "protected-file" } as Partial<Cause>, [KEEP])), "only a person can");
   for (const c of [{ word: "close" }, { word: "hold" }, { word: "ask-author" }, { word: "drop", part: 1 }] as Command[]) none(facts(question({}, [c])), c.word);
-  for (const instructions of ["Hold: wait until the other pull request is merged.", "Waiting for issue 12 to land.", "Holding off until the author replies.", "Closing it as superseded."])
+  for (const instructions of ["Hold: wait until the other pull request is merged.", "Waiting for issue 12 to land.", "Holding off until the author replies.", "Closing it as superseded.", "Waited for the author.", "Stopped here and asked the author."])
     none(facts(question({}, [{ word: "answer", instructions }])), instructions);
   none(facts(q, {}, { merge: { approverWriteKnown: undefined } }), "no stored check says the approver may merge");
   none(facts(q, {}, { merge: { approverUnread: { login: "mira", failures: 3, at: NOW } } }), "the approver's access cannot be read");
+});
+
+test("it takes no work a person's own yes would be refused, or that only a person may decide", () => {
+  const none = (f: Facts, why: string) => assert.equal(standingAnswer(f, []), null, why);
+  const stacked = { github: { base: "feature", defaultBranch: "main" } };
+  const updateAndFix: Command[] = [{ word: "update" }, { word: "fix", parts: [2] }];
+  none(facts(question({}, updateAndFix), {}, stacked), "an update of a pull request into another branch");
+  assert.deepEqual(standingAnswer(facts(question({}, updateAndFix), {}, { github: { base: "main", defaultBranch: "main" } }), []), updateAndFix);
+  none(facts(question({}, [{ word: "fix", parts: [7] }])), "a part the item does not have");
+  const outside = { n: 3, title: "A reviewer's note", state: "listed", outside: { id: "t1", login: "lee", url: null, at: NOW, text: "x" } };
+  none(facts(question({}, [{ word: "fix", parts: [3] }]), { parts: [outside] } as Partial<ItemRow>), "an outside finding nobody confirmed");
+  const confirmed = { ...outside, outside: { ...outside.outside, access: "write" } };
+  assert.notEqual(standingAnswer(facts(question({}, [{ word: "fix", parts: [3] }]), { parts: [confirmed] } as Partial<ItemRow>), []), null, "one whose author has write access");
+  // The words of dropped work are the person's, or an option they chose: the recommendation says which, and the answer keeps it.
+  const rename: Command = { word: "do", instructions: "rename it", form: "push" };
+  const dropped = (c: Command) => question({ rule: "dropped-work", head: null } as Partial<Cause>, [c]);
+  assert.deepEqual(standingAnswer(facts(dropped(rename)), []), [rename]);
+  assert.deepEqual(standingAnswer(facts(dropped({ ...rename, chosen: true })), []), [{ ...rename, chosen: true }]);
 });
 
 test("a question that comes back reaches a person: the same kind once, any kind up to the limit, counted at one head", () => {
@@ -110,6 +128,12 @@ test("the pass answers through the core: the part is planned, the approval and t
     { question: q, head: "h1", live: { pushing: null, readOnly: [] }, author: "lee" } as unknown as Parameters<typeof applyCommands>[3]);
   const kept = answer(question({}, [KEEP]), [{ ...KEEP, chosen: true }]);
   assert.deepEqual([kept.tasks.length, kept.tasks.every((x) => !askedByPerson(x)), kept.row.droppedWork], [1, true, dropped]);
+  assert.deepEqual(kept.tasks.map((x) => x.trigger.routeAs), ["fix"], "its work routes to the runners that take fix-ups, not only the approver's");
+  // Neither does it end the wait a person set on other work, which a person's own answer does.
+  const waits = { ...row, after: [{ repo: "app", number: 7 }] };
+  const waiting = (login: string) => applyCommands(waits, [{ ...KEEP, chosen: true }], { login, at: NOW, via: login === AUTO_RULE ? "auto" : "github" },
+    { question: question({}, [KEEP]), head: "h1", live: { pushing: null, readOnly: [] }, author: "lee", holds: [{ source: "after", item: { repo: "app", number: 7 } }] } as unknown as Parameters<typeof applyCommands>[3]);
+  assert.deepEqual([waiting(AUTO_RULE).row.after, waiting("mira").row.after], [waits.after, undefined]);
   const again = answer(question({ rule: "dropped-work", head: null } as Partial<Cause>, []), [{ word: "do", instructions: "rename it", form: "push", chosen: true }]);
   assert.deepEqual([again.tasks.map((x) => x.trigger.owed), again.row.droppedWork], [dropped, null], "the record moves to the task that runs the work again");
   const asker = { id: 41, item: ITEM, kind: "do", scope: "push", pushes: true, instruction: "rename it", trigger: {}, requestedBy: MIRA } as unknown as Task;
@@ -121,6 +145,10 @@ test("the pass answers through the core: the part is planned, the approval and t
   const after = applyCommands(row, [{ word: "update" }, { word: "do", instructions: "Then rename it.", form: "push", chosen: true }], { login: AUTO_RULE, at: NOW, via: "auto" },
     { question: question({}, []), asker, head: "h1", live: { pushing: null, readOnly: [] }, author: "lee" } as unknown as Parameters<typeof applyCommands>[3]);
   assert.deepEqual([...after.tasks, ...after.row.requests].map((x) => [x.kind, x.trigger.owed?.words]), [["conflict", undefined], ["do", "rename it"]], "the work after an update owes it, not the update");
+  // An update beside a fix does not run the asker's work: its record stays on the row, and the merge keeps waiting for it.
+  const beside = applyCommands({ ...row, droppedWork: dropped }, [{ word: "update" }, { word: "fix", parts: [1] }], { login: AUTO_RULE, at: NOW, via: "auto" },
+    { question: question({}, []), asker, head: "h1", live: { pushing: null, readOnly: [] }, author: "lee" } as unknown as Parameters<typeof applyCommands>[3]);
+  assert.deepEqual([[...beside.tasks, ...beside.row.requests].map((x) => [x.kind, x.trigger.owed]), beside.row.droppedWork], [[["conflict", undefined]], dropped]);
   assert.deepEqual([row.approved?.login, row.approved?.head, row.seenHead], ["mira", "h0", "h0"], "nobody saw a newer head");
   const lines = await w.rows("SELECT actor, line FROM item_events WHERE number = 1 AND kind = 'answer'") as { actor: string | null; line: string }[];
   assert.equal(lines[0]?.actor ?? null, null, "the history shows AutoCraft's act, not the approver's");

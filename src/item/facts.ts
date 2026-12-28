@@ -30,8 +30,8 @@ import { mergeBreakerKey } from "./merge-breaker.ts";
 import { ejectionReleased, loadFlakes, loadBatches, loadBatchMembership, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRequiredCheckNames, loadRunApprovals, loadMainCiViews, notWaitingKey, RUNS_DENIED, runsSig, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
 import type { CarPlace } from "../merge/train/events.ts";
 import type { EjectSource } from "../merge/train/types.ts";
-import { loadPermissions, ownLoginsOf, permKey } from "../data/access/index.ts";
-import { lastAnswer, type RepoLevel } from "../permissions/model.ts";
+import { HOLD_MAX, loadPermissions, ownLoginsOf, permKey } from "../data/access/index.ts";
+import { answerOf, lastAnswer, type RepoLevel } from "../permissions/model.ts";
 import { BUILD_CHECK_STEP, ciRunKey, liveBoundCalls, loadCiRunsAt, type CiRunRow, loadEnvs, loadTasks, loadStepTasks, reviewWorkspaceJob, type EnvRecord, type TaskRecord, type WorkspaceRow } from "../data/build/index.ts";
 import { readBuildTest, readKnownBuild, type BuildTestRead, type KnownBuildRead } from "../task/build-check.ts";
 import { buildManifestOf, repoToolchain } from "../build/toolchain-choice.ts";
@@ -565,7 +565,7 @@ export function unseenBase(row: ItemRow, head: string, edges: readonly OwnEdge[]
   const person = (b: { login: string } | null | undefined): boolean => !!b && b.login !== AUTO_RULE;
   const seenAt = maxIso(
     person(row.started) ? row.started!.at : null, person(row.approved) ? row.approved!.at : null,
-    ...tasks.filter((t) => person(t.requestedBy)).map((t) => t.createdAt),
+    ...tasks.filter((t) => person(t.requestedBy) && t.requestedBy!.via !== "auto").map((t) => t.createdAt),
   );
   const deltas = tasks.filter((t) => t.kind === "review" && t.scope === "delta" && t.state === "done" && t.result?.accepted === true
     && coveredHead(t) !== null && (seenAt === null || (t.endedAt ?? t.createdAt) > seenAt));
@@ -2729,7 +2729,8 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
       refused: r ? { reason: r.reason, canClear: r.canClear, at: r.at, ...(r.retryAt ? { retryAt: r.retryAt } : {}), ...(r.main !== undefined ? { main: r.main } : {}), ...(r.conflict ? { conflict: r.conflict } : {}), ...(r.batch !== undefined ? { batch: r.batch } : {}), ...(r.repin ? { repin: true as const } : {}) } : null,
       // A permission not yet read counts as kept: the landing reads it live before its push (src/merge/train/land.ts landBlocks).
       approverCanWrite: as === null || lastAnswer(perm, "act") !== "no",
-      ...(as !== null && lastAnswer(perm, "act") === "yes" ? { approverWriteKnown: true as const } : {}),
+      // Only a recent yes: an old one may be of an approver whose access went since (the pipeline reads it again before HOLD_MAX).
+      ...(as !== null && answerOf(perm, "act", { yesMs: HOLD_MAX, noMs: HOLD_MAX, now: nowMs }) === "yes" ? { approverWriteKnown: true as const } : {}),
       approverUnread: approverUnreadOf(gates.get(key), row, perm),
       humanRule: defaultBranch && it.base_ref && it.base_ref !== defaultBranch ? "base-not-default" : r && !r.canClear ? (r.repin ? "repin-failed" : "human-review") : null,
       ejected: ejectedOf.get(key) ?? null,

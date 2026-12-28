@@ -160,6 +160,14 @@ test("approved work binds to a shared runner first and to the approver's runner 
   assert.deepEqual(routed(v(), { task: task(2, "fix", { requestedBy: by("mira") }), row: row(2, auto) }), { 2: "lee" });
 });
 
+test("a do AutoCraft's own answer made under an approval goes to a shared runner that takes fix-ups, though the approver has no runner", () => {
+  const own = (trigger: Task["trigger"]) => ({ task: task(1, "do", { scope: "push", pushes: true, requestedBy: { login: AUTO_RULE, at: T, via: "auto" }, trigger }), row: row(1) });
+  const v = view([runner("lee")]);
+  assert.deepEqual(routed(v, own({ routeAs: "fix" })), { 1: "lee" });
+  assert.deepEqual(routed(v, own({})), {}, "a do with no kind to route as waits for its requester's runner");
+  assert.deepEqual(routed(view([runner("lee")], { lee: { skipTasks: ["fixup"] } }), own({ routeAs: "fix" })), {}, "a runner that opted out of fix-ups does not take it");
+});
+
 test("opted-in runners go by My tasks per kind, the item choice and Manual only; Fix red main covers every task of the red-main PR", () => {
   const auto3 = (kind: TaskKind) => ({ task: task(3, kind), row: row(3, auto) });
   const lee = [runner("lee")];

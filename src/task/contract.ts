@@ -232,7 +232,8 @@ export type TaskTrigger = {
   via?: string;
   /**
    * A task next() started that runs on the runners opted in to this kind's tasks (My tasks), as if it were one: the automatic
-   * autorepin, a `do`, runs as a fix-up (src/runner/core-route.ts). Without it a `do` runs only on its requester's runner.
+   * autorepin, a `do`, runs as a fix-up (src/runner/core-route.ts); so does a `do` AutoCraft's own answer under a person's merge
+   * approval makes (src/item/standing.ts). Without it a `do` runs only on its requester's runner.
    */
   routeAs?: Exclude<TaskKind, "do">;
   /**
