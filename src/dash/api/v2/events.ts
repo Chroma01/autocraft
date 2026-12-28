@@ -154,7 +154,8 @@ export function entriesOf(log: ItemLog, staff: boolean, own: (login: string | nu
     if (e.kind === "command" || e.kind === "answer" || e.kind === "proposal") {
       const gh = /^request:github:comment:(\d+)$/.exec(e.key ?? "");
       if (gh) asked.add(gh[1]!);
-      out.push({ ...base, kind: "said", via: e.via, text, reply: e.line, answers: typeof d.questionId === "number" ? d.questionId : null, key: e.key ?? null, waiting: false, to: null, ...marks(e.key, e.actor) });
+      // An answer nobody gave is AutoCraft's own (src/item/standing.ts).
+      out.push({ ...base, actor: e.kind === "answer" ? e.actor ?? "AutoCraft" : e.actor, kind: "said", via: e.via, text, reply: e.line, answers: typeof d.questionId === "number" ? d.questionId : null, key: e.key ?? null, waiting: false, to: null, ...marks(e.key, e.actor) });
     } else if (e.kind === "message") {
       const reply = e.key ? replies.get(e.key) : undefined;
       out.push({ ...base, kind: "said", via: e.via, text, reply: reply ?? "", answers: null, key: e.key ?? null, waiting: reply === undefined, to: null, ...marks(e.key, e.actor) });

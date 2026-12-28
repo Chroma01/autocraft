@@ -2,7 +2,7 @@
 // the five Next variants (I6); nothing here reads a clock other than `facts.now` or writes anything.
 import {
   AUTO_RULE, SENSITIVE_HOLD_MS, askedByPerson, isTrustedActor, autoRepinText, type AfterUpdate, type UpdateFirst, BUILD_CHECK_LOSSES, carryBranch, carryKey, ciReportBoundMs, forkApprovalKey, fruitlessRestart, INFRA_RECHECK_MS, stuckRestartKey, noCheckReported, infraRetryMs, OFF_DEFAULT_MOVES, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, REPIN_MANY_TARGETS, runsAs, startedByPerson, triesKey,
-  type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type LinkRule, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow, type LiveTask, type Next, type OffDefaultPin, type Part, type Pause, type RepinFacts,
+  type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type DroppedWork, type LinkRule, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow, type LiveTask, type Next, type OffDefaultPin, type Part, type Pause, type RepinFacts,
   type PausedWait, type PrFacts, type RunnerFacts, type Question, type QuestionOption, type Tries, type UnbuildableBase, type Wait, type WaitKind,
 } from "./contract.ts";
 import {
@@ -11,6 +11,7 @@ import {
 } from "../task/contract.ts";
 import { unreadText } from "../task/retry.ts";
 import type { Command } from "../commands/contract.ts";
+import { carryOffered, refusedHere } from "./carry-accept.ts";
 import { partsMatching } from "../commands/parts.ts";
 import { isBotLogin } from "../github/bots.ts";
 import type { Effect } from "../effects/contract.ts";
@@ -270,7 +271,9 @@ export function afterUpdateHeld(f: Facts): { tie: UpdateFirst; why: string } | n
 /**
  * The question an item approved for merge asks while work a person asked for did not run (ItemRow.droppedWork): it does not merge
  * without that work unless a person says so. A yes sends the work again as it was asked (after an update when it was asked after
- * one); `merge` merges without it. Null: nothing dropped, or no merge approval (the item comes back to a person anyway).
+ * one); `merge` merges without it. Work a push refused for good at this head dropped (refusedHere) is not offered again as it was,
+ * since it would meet the same refusal: a yes carries the PR and runs it there, or, when no carry can, nothing is recommended. Null:
+ * nothing dropped, or no merge approval (the item comes back to a person anyway).
  */
 function droppedWorkAsk(f: Facts): Ask | null {
   const dropped = f.row.droppedWork ?? [];
@@ -279,18 +282,46 @@ function droppedWorkAsk(f: Facts): Ask | null {
     const line = w.split("\n")[0]!.trim();
     return line.length > 160 ? `${line.slice(0, 159)}…` : line;
   };
-  const lines = dropped.map((d) => `The work ${d.by} asked for did not run ("${quote(d.words)}"): ${d.why}.`);
-  const again: Command[] = dropped.flatMap((d): Command[] => [...(d.afterUpdate ? [{ word: "update" } as Command] : []), { word: "do", instructions: d.words, form: "push" }]);
+  const said = (ds: readonly DroppedWork[]): string => ds.map((d) => `The work ${d.by} asked for did not run ("${quote(d.words)}"): ${d.why}.`).join(" ");
+  const send = (ds: readonly DroppedWork[]): Command[] => ds.flatMap((d): Command[] => [...(d.afterUpdate ? [{ word: "update" } as Command] : []), { word: "do", instructions: d.words, form: "push", ...(d.chosen ? { chosen: true as const } : {}) }]);
+  const inbox = [...new Set(dropped.map((d) => d.by))];
+  const others: QuestionOption[] = [{ label: "Merge without it", commands: [{ word: "merge", fullReview: f.row.fullReview }] }, { label: "Hold", commands: [{ word: "hold" }] }];
+  const refusals = refusedHere(f);
+  if (refusals.length) {
+    const offer = carryOffered(f);
+    const head = refusals[0]!.head;
+    if (offer) {
+      return {
+        kind: "decision",
+        text: `${said(dropped)} Sent again on this branch, it would be refused again. The merge waits: answer yes to accept the commits at ${short(head)} and carry the pull request to one of AutoCraft's own, which keeps the author's commits and credits them, and do the work there; or reply merge to merge without it.`,
+        recommendation: send(dropped),
+        options: [{ label: "Carry it to AutoCraft's own pull request", commands: [{ word: "yes" }] }, ...others],
+        cause: { kind: "decision", head, taskId: null, rule: "dropped-work", carry: true },
+        inbox,
+      };
+    }
+    // Work something else dropped can still be sent again; a yes sends that alone (src/commands/apply.ts keeps the refused work).
+    const stopped = dropped.filter((d) => d.refused && refusals.includes(d.refused));
+    const rest = dropped.filter((d) => !stopped.includes(d));
+    return {
+      kind: "decision",
+      text: `${said(stopped)} Sent again on this branch, it would be refused again: the author or a maintainer pushes the change or merges the default branch into the branch, and the work can be sent again at the new head.${rest.length ? ` ${said(rest)} A yes sends that again.` : ""} The merge waits; or reply merge to merge without it.`,
+      recommendation: send(rest),
+      options: [...(rest.length ? [{ label: "Send the rest again", commands: [{ word: "yes" } as Command] }] : []), ...others],
+      cause: { kind: "decision", head, taskId: null, rule: "dropped-work" },
+      inbox,
+    };
+  }
+  const again = send(dropped);
   return {
     kind: "decision",
-    text: `${lines.join(" ")} The merge waits: send it again (a yes sends it as it was asked), or reply merge to merge without it.`,
+    text: `${said(dropped)} The merge waits: send it again (a yes sends it as it was asked), or reply merge to merge without it.`,
     recommendation: again,
     options: [
-      { label: "Send it again", commands: again }, { label: "Merge without it", commands: [{ word: "merge", fullReview: f.row.fullReview }] },
-      { label: "Hold", commands: [{ word: "hold" }] },
+      { label: "Send it again", commands: again }, ...others,
     ],
     cause: { kind: "decision", head: null, taskId: null, rule: "dropped-work" },
-    inbox: [...new Set(dropped.map((d) => d.by))],
+    inbox,
   };
 }
 
@@ -1284,7 +1315,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         // Until each regression it names, or found since, is fixed, dropped or accepted (src/commands/apply.ts), or a person's approval goes.
         case "regression": return personApproved(f.row) && regressionParts(f.row.parts).length > 0;
         // Until a person's merge, new work or answer ends the record (src/commands/apply.ts), or the merge approval goes.
-        case "dropped-work": return !!f.row.droppedWork?.length && f.row.approved !== null;
+        // One a refused push asked also ends once that refusal no longer holds, or a yes can carry the PR now and could not before.
+        case "dropped-work": return !!f.row.droppedWork?.length && f.row.approved !== null && (c.head === null || (refusedHere(f).some((r) => r.head === c.head) && (carryOffered(f) !== null) === (c.carry === true)));
         // Until none of the reviews the takeover read holds the PR any more: approved, dismissed, or overruled by the reviewer's
         // own instruction.
         case "review-objection": case "takeover-unproven": {
@@ -1736,7 +1768,7 @@ function ownSideConflict(f: PrFacts, onto: string | null): Next {
   if (workTries(t) >= WORK_TRIES_MAX && (t?.own ?? 0) < workTries(t)) return ownSideConflictRoute(f);
   const why = onto ? `${f.landing.resolution ? "The conflict's resolution" : "The branch"} does not merge onto ${short(onto)} in the merge train: it is resolved onto it`
     : "The branch conflicts with the default branch and cannot take its merge from AutoCraft: the conflict is resolved for a merge car";
-  return start(f, "conflict", null, { batchResolve: true, ...(onto ? { base: onto, ownFaults: true } : {}) }, why);
+  return start(f, "conflict", null, { batchResolve: true, ...(onto ? { base: onto, ownFaults: true, testsByFile: true } : {}) }, why);
 }
 
 /**
@@ -2100,14 +2132,21 @@ export const KIND_WORDS: Record<TaskKind, string> = {
 /**
  * The failed-twice question (design 3.5), asked by next() before a third try and by the reducer when a task's second try
  * fails: a yes tries once more (an answer resets the counts); a do task's yes sends its instruction again, and a plan task's its
- * changes to the plan. Its Try again (Batch again) option is that yes (a do or plan task's own command), so the goal, approval and weight stay. `own`: every try
+ * changes to the plan; a task a chosen answer ran again is run again by an answer with the option, which keeps its instruction. Its Try again (Batch again) option is that yes (a do or plan task's own command), so the goal, approval and weight stay. `own`: every try
  * failed for AutoCraft's own fault, so the question also ends when new code is deployed (Tries.own).
  */
 export function failedTwiceAsk(task: Pick<Task, "kind" | "scope" | "instruction" | "trigger" | "headAtStart">, taskId: number, why?: string, own = false, checked = false): Ask {
-  const again: Command[] = !task.instruction ? []
-    : task.kind === "do" ? [{ word: "do", instructions: task.instruction, form: task.scope === "push" ? "push" : "read-only" }]
-    : task.kind === "plan" ? [{ word: "plan", instructions: task.instruction }]
-    : [];
+  // A `do` made from a chosen option has its work there; its instruction only says who chose it (TaskTrigger.chose). A task a chosen
+  // answer ran again (`asked`) has its own instruction beside the choice: a `do` of the option's words would lose it, so its Try again
+  // is an answer with the option, which runs the same task again with that instruction and the option beside it (apply.ts taskAgain).
+  const rerun = task.trigger.chose !== undefined && task.trigger.asked !== undefined;
+  const words = task.trigger.chose ?? task.instruction;
+  const chosen = task.trigger.chose !== undefined ? { chosen: true as const } : {};
+  const again: Command[] = !words ? []
+    : task.kind !== "do" && task.kind !== "plan" ? []
+    : rerun ? [{ word: "answer", instructions: words, chosen: true }]
+    : task.kind === "do" ? [{ word: "do", instructions: words, form: task.scope === "push" ? "push" : "read-only", ...chosen }]
+    : [{ word: "plan", instructions: words, ...chosen }];
   const what = `${KIND_WORDS[task.kind]}${task.kind === "review" && task.scope ? ` (${task.scope})` : ""}`;
   const checks = task.trigger.failingChecks;
   // A ci-fix for a batch the PR failed alone in: a yes sets that batch aside and the queue tests the PR again (reduce.ts).
@@ -2163,8 +2202,8 @@ function githubWait(f: Facts, detail: Extract<Wait, { kind: "github" }>["detail"
  * infra backoff after the task's end has passed (the wait names when, `proof`): a `do` with the same trigger and `takeover.proof`,
  * which makes no classification and no session, only reads the reviews live and proves the points; its own layer failures are
  * bounded by the retry rule. It proves at the head as it is then, which AutoCraft's own merge or another's push may have moved,
- * and needs no `takeoverAt`: it finishes a takeover that started, also with the repo's hours at 0 since. After it the hold stays
- * until the reviews no longer stand.
+ * and needs no `takeoverAt`: it finishes a takeover that started, also with the repo's hours at 0 since; the facts leave `proof` out
+ * while an operator's decision leaves no standing reviewer write access. After it the hold stays until the reviews no longer stand.
  */
 function reviewHold(f: PrFacts): Next | null {
   const cr = f.merge.changesRequested;

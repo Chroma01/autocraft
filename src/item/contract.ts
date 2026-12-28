@@ -45,7 +45,8 @@ export type By = {
    * On a PR's `started` and `approved`: the head a person's start or merge approval was given at (the head their surface showed,
    * else the head in the facts the start accepted). A person's later start or approval moves it, and so does a yes to a question
    * that offers to carry the PR (the question's head); a `do`, another answer that approves nothing and AutoCraft's own pushes never
-   * do. A carry needs it at the carried head (src/item/reduce.ts carries).
+   * do. A carry needs it at the carried head (src/item/reduce.ts carries). On an answer AutoCraft gave for itself (`via` auto,
+   * src/item/standing.ts): the head it was judged at.
    */
   head?: string;
   /** A trusted user's request (trustedActor): the GitHub id their comment was matched by. */
@@ -105,9 +106,15 @@ export type UpdateFirst = { key: string; by: string; why?: string; at?: string }
  * running on an item approved for merge: dropped, cancelled, withdrawn by someone else or failed (src/item/reduce.ts step). The
  * item does not merge while one is recorded: next() asks the person (Cause rule `dropped-work`). `words`: what they asked, as they
  * wrote it; `afterUpdate`: it was asked after an `update`, so sending it again updates first. A person's merge, new work or answer
- * to that question ends it (src/commands/apply.ts).
+ * to that question ends it (src/commands/apply.ts). `chosen`: the words are a model's option the person chose (TaskTrigger.chose).
+ * `refused`: a push GitHub refuses for good at that head stopped it.
  */
-export type DroppedWork = { by: string; words: string; why: string; at: string; afterUpdate?: true };
+export type DroppedWork = { by: string; words: string; why: string; at: string; afterUpdate?: true; chosen?: true; refused?: DroppedRefusal };
+/**
+ * The refusal that dropped work (src/item/reduce.ts refusalDropping): of task `taskId`, which started at `head`. The same work sent
+ * again there meets it again, so next() offers that no more, but a carry when a person's yes can (src/item/carry-accept.ts).
+ */
+export type DroppedRefusal = { head: string; taskId: number; why: "fork-workflows" | "push-denied"; detail: string };
 
 // ---- parts (2.1) ----------------------------------------------------------------------------------------------------------
 
@@ -636,7 +643,9 @@ export type Cause =
    * names a decision about the PR's dependency links. `rule` `uncovered`: the newest review (`taskId`) of a rule-approved head
    * did not read every changed file (ReviewFacts.uncovered); a later review ends it. `change-type`: a review (`taskId`) of a
    * rule-approved PR found a public API, a default change or a feature, or left the type unstated (ReviewFacts.changeType). `dropped-work`: work a person asked for did
-   * not run on the approved item (ItemRow.droppedWork); a person's merge, new work or answer ends it. `review-objection`: a review
+   * not run on the approved item (ItemRow.droppedWork); a person's merge, new work or answer ends it. When a push refused for good
+   * dropped it (DroppedWork.refused), `head` is the refused head, which ends it too once the PR leaves it, and `carry` says that a yes
+   * accepts that head and carries the PR to one of AutoCraft's own with the work (src/item/reduce.ts carryDropped). `review-objection`: a review
    * takeover (src/task/takeover.ts) read the standing review as an objection to the scope or design, which AutoCraft does not settle;
    * `takeover-unproven`: the takeover's proof left a requested change unproven, so nothing was dismissed. Both name the reviews'
    * node ids in `detail` (comma-separated) and end once none of them holds the PR any more. `auto-stop`: a review (`taskId`) of a
@@ -644,7 +653,7 @@ export type Cause =
    * `regression`: a review (`taskId`) of a PR a person approved found a regression (Part.stop) that is neither fixed, dropped nor
    * accepted; a person's answer that merges as is accepts those parts (Part.accepted), which ends it.
    */
-  | { kind: "decision"; head: string | null; taskId: number | null; rule?: LinkRule | "uncovered" | "change-type" | "auto-stop" | "fixes-off" | "regression" | "verify" | "dropped-work" | TakeoverRule; detail?: string }
+  | { kind: "decision"; head: string | null; taskId: number | null; rule?: LinkRule | "uncovered" | "change-type" | "auto-stop" | "fixes-off" | "regression" | "verify" | "dropped-work" | TakeoverRule; detail?: string; carry?: true }
   | { kind: "author-work"; head: string; from: string; taskId: number }
   /**
    * `onMain`: of an ejected PR's CI fix on the moved default branch (TaskTrigger.onMain), whose tries count under `ci-fix:main`.
@@ -680,10 +689,12 @@ export type StandingReview = { id: string; login: string; at: string };
  * The writers whose changes-requested review holds a PR (MergeFacts.changesRequested). The rest is the review takeover's
  * (src/task/takeover.ts), absent on facts that do not read it: `reviews`, the standing reviews with their node ids (empty while a
  * stored reading has none); `clock`, the latest of those reviews and the author's last activity; `takeoverAt`, when AutoCraft takes
- * them over, null when it does not (an item outside the workflow, the repo's review_takeover_hours at 0, a review with no id); and
- * `takeover`, what ran for these reviews at this clock: the takeover's update of the branch, and the takeover task itself, with
- * `proof` when that task's proof was stopped by a layer's failure: the task, the commit it was to read and the points, and when
- * the proof-only retry is due (src/task/takeover-text.ts takeoverRan).
+ * them over, null when it does not (an item outside the workflow, the repo's review_takeover_hours at 0, a review with no id, or
+ * no standing reviewer an operator's decision leaves write access: a lowering on the repo, the viewer role or a removal from the
+ * access list); and `takeover`, what ran for these reviews at this clock: the takeover's update of the branch, and the takeover
+ * task itself, with `proof` when that task's proof was stopped by a layer's failure: the task, the commit it was to read and the
+ * points, and when the proof-only retry is due (src/task/takeover-text.ts takeoverRan). `proof` is left out too while no standing
+ * reviewer has that access.
  */
 export type ChangesRequested = {
   by: string[];
@@ -818,7 +829,8 @@ export type ResolutionConflict = { main: string; commit: string | null };
  * (`why`), a person accepted that head, and work a person started or approved needs the push. AutoCraft opens a pull request
  * from its own branch in the base repository at that head, which keeps the author's commits, moves the item's work there
  * (`Carried`) and closes this one. `task`: the refused task, and whether it was put back first among the requests to run on the
- * carrying PR. `refusal`: what the refused task's end would have asked or answered without a carry (its `cannot` end, or the
+ * carrying PR. `sent`: every request a yes to dropped work put back for the carrying PR (`task` is the first of them), all of which
+ * go again when the carry ends without a carrying PR; absent when only `task` was put back. `refusal`: what the refused task's end would have asked or answered without a carry (its `cannot` end, or the
  * refused update's landing), which the reducer asks or answers when the carry ends without a carrying PR (ItemEvent
  * `carry-ended`). `off`: why it ended so; it stays at `head`, so that head is not carried again, and a new head clears it.
  * A `cannot` refusal's `onHead`: the refused ci-fix's change could not go onto the fork's own head (CannotBlock `onHead`).
@@ -828,6 +840,7 @@ export type Carry = {
   at: string;
   why: string;
   task: { id: number; kind: TaskKind; trigger: TaskTrigger; requeued: boolean };
+  sent?: { kind: TaskKind; trigger: TaskTrigger }[];
   refusal:
     | { kind: "cannot"; rule: "fork-workflows" | "cannot-push"; detail: string; triesLeft: boolean; onHead?: true }
     | { kind: "update"; landing: { why: "fork-workflows" | "push-denied"; detail: string }; model: string | null };
@@ -1282,6 +1295,11 @@ export type ReviewFacts = {
   fullCovered: boolean;
   /** The start heads of the full reviews done since the item was started (the heads a review a person started read). */
   fullHeads?: string[];
+  /**
+   * The head a person approved the merge at (`from`), when the head now (`to`) is reached from it by AutoCraft's own pushes alone:
+   * no commit of anyone else's lies between them. Absent: the approval names the head itself, or that chain is not proven.
+   */
+  approvedThrough?: { from: string; to: string };
   /** A final check (or the full review) covers the head's code. */
   finalCovered: boolean;
   /** Goal review: the review is done and its recommendation is ready to ask. */
@@ -1383,10 +1401,12 @@ export type MergeFacts = {
    */
   refused: { reason: string; canClear: boolean; at: string; retryAt?: string; main?: string; conflict?: ResolutionConflict; batch?: number; repin?: true } | null;
   /**
-   * The person the merge runs as still has write access, by the newest stored check; true when it runs as the app, and when none is
-   * stored, since every landing reads it live (src/merge/train/land.ts landBlocks).
+   * The person the merge runs as still has write access, by the newest stored check and what an operator decided (a lowering, the viewer
+   * role, a removal from the access list); true when it runs as the app, and when neither says no, since every landing reads it live (src/merge/train/land.ts landBlocks).
    */
   approverCanWrite: boolean;
+  /** A stored check made within the last hour (HOLD_MAX) says so: AutoCraft answers in the approval's stead only then (src/item/standing.ts). Absent: none is stored, it is older, or it says no. */
+  approverWriteKnown?: true;
   /**
    * The landing could not read the approver's write access APPROVER_READ_FAILURES times in a row since their approval, the last
    * counted at `at`, and the PR left its car: its merge waits the approver-read backoff, and the item reads the access again
@@ -1472,18 +1492,22 @@ export const mergeApproved = (row: Pick<ItemRow, "kind" | "goal"> & { approved: 
 export const onMergePath = (task: Pick<Task, "kind" | "scope" | "pushes">, row: Pick<ItemRow, "kind" | "goal"> & { approved: object | null }): boolean =>
   mergeApproved(row) && (task.pushes || (task.kind === "review" && task.scope !== "post-merge"));
 
+/** A conflict merge that ran again on an option AutoCraft took for itself (src/item/standing.ts): its trigger carries the option's words. A plain update it took is not. */
+export const tookOption = (t: Pick<Task, "kind" | "requestedBy" | "trigger">): boolean => t.kind === "conflict" && t.requestedBy?.via === "auto" && t.trigger.chose !== undefined;
+
 /**
  * Whether an approved item's code changed under AutoCraft after the approval, so its merge gets the post-merge review's check
  * (before the merge: ReviewFacts.preMerge; after it, when no pre-merge review covered the merged head: src/effects/followups.ts
  * postMergeReviewDue): the automatic merge rule approved it, or a pushing task other than an `update` or a `conflict` ended with a
  * push at or after the approval. An update (a merge of the default branch) and a conflict merge change nothing of the PR's own diff:
- * the gate refuses a conflict push whose own change differs (task/contract.ts scope sentence).
+ * the gate refuses a conflict push whose own change differs (task/contract.ts scope sentence). A conflict merge that ran again with
+ * an option AutoCraft took for itself (tookOption) may change that diff as the option says, and no person read it: it counts.
  */
-export function changedSinceApproval(row: Pick<ItemRow, "approved">, tasks: readonly Pick<Task, "pushes" | "kind" | "state" | "pushedHead" | "endedAt" | "createdAt">[]): boolean {
+export function changedSinceApproval(row: Pick<ItemRow, "approved">, tasks: readonly Pick<Task, "pushes" | "kind" | "state" | "pushedHead" | "endedAt" | "createdAt" | "requestedBy" | "trigger">[]): boolean {
   if (!row.approved) return false;
   if (row.approved.login === AUTO_RULE) return true;
   const since = Date.parse(row.approved.at);
-  return tasks.some((t) => t.pushes && t.kind !== "update" && t.kind !== "conflict" && t.state === "done" && t.pushedHead !== null && Date.parse(t.endedAt ?? t.createdAt) >= since);
+  return tasks.some((t) => t.pushes && t.kind !== "update" && (t.kind !== "conflict" || tookOption(t)) && t.state === "done" && t.pushedHead !== null && Date.parse(t.endedAt ?? t.createdAt) >= since);
 }
 
 /** The person who approved the item, else the person who started it; null when only the automatic merge rule did, or nobody. */
@@ -1527,6 +1551,33 @@ export const startedByPerson = (row: Pick<ItemRow, "approved" | "started">): boo
  * beside an open question (next() common, src/task/gate.ts itemLease); AutoCraft's own waits for the answer.
  */
 export const askedByPerson = (spec: Pick<TaskSpec, "requestedBy">): boolean => spec.requestedBy !== null && spec.requestedBy.login !== AUTO_RULE;
+
+/**
+ * Work a person asked for in their own words (DroppedWork): a pushing task or request of theirs with instructions, or asked after
+ * an update, or AutoCraft's own that runs such work again (TaskTrigger.owed). An autorepin is a preset, not their words.
+ */
+export function askedWork(s: Pick<TaskSpec, "pushes" | "requestedBy" | "instruction" | "trigger">): boolean {
+  if (!s.pushes) return false;
+  return s.trigger.owed !== undefined || (askedByPerson(s) && !s.trigger.preset && (s.instruction !== null || s.trigger.afterUpdate !== undefined));
+}
+
+/** The record of asked work (askedWork) that ended without running. */
+export function droppedOf(s: Pick<TaskSpec, "requestedBy" | "instruction" | "trigger">, why: string, at: string, refused: DroppedRefusal | null = null): DroppedWork {
+  if (s.trigger.owed) {
+    // The earlier refusal ended with that run: only the one that stopped this run counts.
+    const { refused: _earlier, ...owed } = s.trigger.owed;
+    return { ...owed, why, at, ...(refused && { refused }) };
+  }
+  const { chose, afterUpdate } = s.trigger;
+  return {
+    by: s.requestedBy!.login, words: chose ?? s.instruction ?? "", why, at,
+    ...(afterUpdate !== undefined ? { afterUpdate: true as const } : {}), ...(chose !== undefined ? { chosen: true as const } : {}),
+    ...(refused && { refused }),
+  };
+}
+
+/** Whether a stored check says the approver may merge and nothing since questions it: AutoCraft answers under the approval only then (src/item/standing.ts). */
+export const approverConfirmed = (m: Pick<MergeFacts, "approverCanWrite" | "approverWriteKnown" | "approverUnread">): boolean => m.approverCanWrite && m.approverWriteKnown === true && !m.approverUnread;
 
 /** A pending effect GitHub's limit held back (src/effects/outbox.ts): its key, the limit's wait ref, and when it is sent again. */
 export type PacedEffect = { key: string; ref: "rate-limit" | `budget:${string}`; until: string };
@@ -1967,8 +2018,8 @@ export type EventKind = Event["kind"];
 /** One `item_events` row. */
 export type EventLine = { id: number; item: ItemKey; at: string; kind: EventKind; actor: string | null; via: Via | null; data: unknown; before: State | null; after: State; line: string };
 
-/** What the reducer did with one event for one item. */
-export type Reduced = { item: ItemKey; before: State | null; after: State; next: Next; changed: boolean; line: string | null };
+/** What the reducer did with one event for one item. `reply`: what the person whose answer it was is told, where the answer did something else than its commands say (src/commands/request.ts). */
+export type Reduced = { item: ItemKey; before: State | null; after: State; next: Next; changed: boolean; line: string | null; reply?: string };
 
 // ---- view (8.3) -----------------------------------------------------------------------------------------------------------
 

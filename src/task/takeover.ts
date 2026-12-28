@@ -234,8 +234,8 @@ async function prove(db: Db, task: Task, d: TakeoverDeps, from: string | null, h
 }
 
 /**
- * One run of a review takeover. The reviews are read live first: one that no longer requests changes is not taken over (nothing to
- * do when none does). The classification's objection ends the run needs-decision; its changes run the session with them as its
+ * One run of a review takeover. The reviews are read live first: one that no longer requests changes, or whose reviewer has no write access (freshWrite), is not taken over (nothing to
+ * do when none is left). The classification's objection ends the run needs-decision; its changes run the session with them as its
  * instruction. A pushed or nothing-to-do end is proved: TaskResult.takeover carries each point with its verdict, the places
  * checked at the head, and the commit. A proof with no answer, or one that failed outside any layer, leaves every point unproven
  * with the reason (`error`), and the reducer asks the maintainers. A layer's failure during the proof (GitHub, a Task Runner, the
@@ -252,7 +252,7 @@ export async function takeoverRun(db: Db, task: Task, run: TaskRun, kind: KindMo
   const texts = await d.read(db, task, tk.reviews.map((r) => r.id));
   const standing = texts.filter((x) => x.state === "CHANGES_REQUESTED");
   const reviews = tk.reviews.filter((r) => standing.some((x) => x.id === r.id));
-  if (!reviews.length) return { end: "outcome", outcome: "nothing-to-do", result: { summary: t("The review no longer requests changes: nothing to take over.") } };
+  if (!reviews.length) return { end: "outcome", outcome: "nothing-to-do", result: { summary: t("No review by a person with write access requests changes any more: nothing to take over.") } };
   // Points another version of the reading made are not proven: the run takes the reviews over afresh.
   if (tk.proof?.reading === TAKEOVER_READING) {
     const { taskId, commit, points, leftOut } = tk.proof;

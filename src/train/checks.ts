@@ -368,9 +368,10 @@ export function provenBy(failed: Failed, tips: Tip[], under: Under, train: Train
 
 /**
  * What became of the rerun of a failed check. "Blocked": other jobs of the commit go on, and GitHub starts no rerun beside them.
- * Null: it failed again, hangs, or could not be started for as long as a hang takes.
+ * Null: it failed again, hangs, or could not be started for as long as a hang takes. `notBefore`: the time from which a rerun may be started
+ * at the earliest, when nobody could do it before: the time for it then counts from there if that is later than the end of the checks.
  */
-export function rerunOf(signature: string, checks: Check[], train: Train, now: number, summaries: Train["expected"]): "passed" | "running" | "blocked" | "to start" | null {
+export function rerunOf(signature: string, checks: Check[], train: Train, now: number, summaries: Train["expected"], notBefore: number | null = null): "passed" | "running" | "blocked" | "to start" | null {
   const want = train.expected.find((one) => one.name === signature.split("\n")[0]);
   const all = (want && expectedCheck(checks, want)?.attempts) ?? [];
   // What came before this failure, as a skipped job or a failed setup, is no first run of it.
@@ -391,5 +392,5 @@ export function rerunOf(signature: string, checks: Check[], train: Train, now: n
   // The jobs of a rerun appear one after the other: one that has begun is no hang, and brings this check too. A summary comes last.
   if (going.some((attempt) => attempt.n > 1 && !isSummary(attempt) && (attempt.startedAt === null || recent(attempt.startedAt)))) return "running";
   if (going.length) return "blocked";
-  return recent(Math.max(...lasts.map((attempt) => attempt.endedAt ?? 0))) ? "to start" : null;
+  return recent(Math.max(notBefore ?? 0, ...lasts.map((attempt) => attempt.endedAt ?? 0))) ? "to start" : null;
 }

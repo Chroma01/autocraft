@@ -1,4 +1,4 @@
-// When a model is asked why a car failed (car-read.ts). Beside the rules: its answer is stored and logged, and nothing waits for it.
+// When a model is asked why a car failed (car-read.ts). Its answer is stored and logged. What it does to the train with `on` is in car-read-verdicts.ts.
 import { testsOwnCode } from "./checks.ts";
 import { ask, jobKey, type Placed, type View } from "./view.ts";
 

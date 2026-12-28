@@ -1977,6 +1977,11 @@ describe("next() on a pull request", () => {
     assert.equal(deltaEnd.row.acceptedHead, b);
     const deltaDone = { ...delta, state: "done" as const, outcome: "replied" as const, result: accepted, endedAt: NOW };
     assert.deepEqual(unseenBase(deltaEnd.row, b, [], [deltaDone]), { base: "a999999" }, "the acceptance is read at the steered head");
+    // A task a person asked for after it makes the acceptance seen; one AutoCraft took for itself under their approval does not.
+    const laterAt = new Date(Date.parse(NOW) + 60_000).toISOString();
+    const standing = (via: "github" | "auto") => task("do", { id: 92, createdAt: laterAt, requestedBy: { login: "mira", at: laterAt, via } });
+    assert.equal(unseenBase(deltaEnd.row, b, [], [deltaDone, standing("github")]), "none");
+    assert.deepEqual(unseenBase(deltaEnd.row, b, [], [deltaDone, standing("auto")]), { base: "a999999" });
   });
 
   test("a question or rejection from a kept review is asked at the head the PR has now, so it is not withdrawn at once", () => {

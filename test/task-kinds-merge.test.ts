@@ -2,6 +2,10 @@
 // conflicting update fails its try, naming the files; a conflict task seeds the item session at the merge commit with markers,
 // sends markers left behind back to the session, and pushes the resolved tree as the merge commit. Through the reducer, a
 // failed update on a conflicting PR starts `conflict` and asks nothing; a question these kinds report must read as commands.
+import { resolutionReviewValue, SAMPLE_RESOLUTION_REVIEW } from "../src/prompts/tasks.ts";
+import { disputeProblems, pinDisputes } from "../src/train/pins.ts";
+import type { RepinTarget } from "../src/data/merge/index.ts";
+import { planRepin } from "../src/merge/train/repin.ts";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -997,6 +1001,143 @@ test("a batch resolution that adds a line neither side has is reviewed before it
     assert.equal(reviewed.length, calls, "taking one side needs no review");
     assert.ok(taken.end === "outcome" && taken.outcome === "pushed");
     assert.ok(await resolutionAt(db, item, r.conflicting), "the resolution is kept for the batch");
+  } finally {
+    await t.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a pin both sides moved is settled from the dependency's history: the session is told the commit, and the gate takes no other", async () => {
+  const root = mkdtempSync(join(tmpdir(), "merge-kinds-"));
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  try {
+    await putRepos(db, { name: "demo" });
+    const [git, lib] = [new Git(exec, root, "demo"), new Git(exec, root, "lib")];
+    await git.init();
+    await lib.init();
+    const make = async (g: Git, of: Record<string, string>, parents: string[]) =>
+      await g.commitMerge(await g.withFiles(EMPTY_TREE, Object.entries(of).map(([path, content]) => ({ path, mode: "100644", content })), join(root, `index-${Math.random()}`)), parents, "c\n", who);
+    // The dependency: first, then second on its default branch; a pull request merged after it, and one that is not merged.
+    const first = await make(lib, { a: "1" }, []), second = await make(lib, { a: "2" }, [first]);
+    const pr = await make(lib, { a: "1", b: "1" }, [first]), unmerged = await make(lib, { a: "1", c: "1" }, [first]);
+    const both = await make(lib, { a: "2", b: "1" }, [second, pr]), side = await make(lib, { a: "2", d: "1" }, [second]);
+    const tip = await make(lib, { a: "2", b: "1", d: "1" }, [both, side]);
+    const upstreams = async () => ({ tracked: new Map([["acme/lib", "lib"]]), history: async () => ({ git: lib, head: tip }) });
+    const files = (pin: string, code: string) => ({ "Cargo.toml": `[dependencies]\nlib = { git = "https://github.com/acme/lib", rev = "${pin}" }\n`, "src/lib.rs": code });
+    const old = await make(git, files(first, "fn old() {}\n"), []);
+    const main = await make(git, files(second, "fn main_side() {}\n"), [old]);
+    const headAt = async (pin: string) => await make(git, files(pin, "fn head_side() {}\n"), [old]);
+
+    let last = "";
+    /** The steps the gate refused at, over every try of the last `resolve`. */
+    let refusedAt: string[] = [];
+    const resolve = async (head: string, settled: string, pins: RepinTarget[] = [], moved = false) => {
+      refusedAt = [];
+      for (const table of ["items", "tasks", "item_state"]) await db.prepare(`DELETE FROM ${table}`).run();
+      await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'home-org/demo')").run(head);
+      await leased(db, "conflict", head);
+      let prompt = "", clones: boolean | undefined;
+      const gated: GateInput[] = [];
+      const workspace: WorkspaceDeps = {
+        async workspaceFor(_db, s, seed) { clones = seed.upstreams; return { id: "1", repo: s.item.repo, head: seed.ref! }; },
+        async placeInputs() {},
+        async readChange(_db, _ws, base) {
+          // The pull request's head moved during the session.
+          if (moved) await db.prepare("UPDATE items SET head_oid = ? WHERE repo = 'demo' AND number = 7").run("0".repeat(40));
+          const made = await make(git, files(settled, "fn both() {}\n"), [base]); return { commit: made, diff: await commitDiff(git, base, made) }; },
+        async releaseWorkspace() {},
+      };
+      const session: SessionDeps = {
+        async turn(request) { prompt ||= request.prompt; return { callId: "1", report: { outcome: "pushed", summary: "Resolve" } satisfies SessionReport, cost: 0 }; },
+        taskState: async () => "running", workspace, recordGate: async (_db, _run, record) => { if (!record.result.pass) refusedAt.push(record.result.step); }, gate: async (_db, i) => { gated.push(i); return { pass: true } as never; },
+        inputs: {
+          item: async () => ({ title: "Newer lib", body: "", comments: [] }), parts: async () => [], question: async () => null,
+          prDiff: async () => ({ ok: true, text: "diff --git a/src/lib.rs b/src/lib.rs\n" }), ciLogs: async () => [], ownerStatements: async () => [],
+        },
+      };
+      await runConflict(db, { ...task("conflict", head), trigger: { batchResolve: true } }, run, {
+        session, upstreams, identity: async () => who, resolutionReview: async () => [], source: async () => ({ git, head, defaultBranch: "main", defaultHead: main }), pins: async () => pins,
+        resolutionPush: async (_db, i) => ({ ok: true, head: i.commit, remote: "acme/demo", branch: "autocraft/resolved-7" }),
+      });
+      last = prompt;
+      return { told: prompt.includes(`pin ${both}`), clones: clones === true, passed: gated.length > 0, settles: gated[0]?.settlesPins };
+    };
+    const head = await headAt(pr);
+    assert.deepEqual(await resolve(head, both), { told: true, clones: true, passed: true, settles: ["acme/lib"] });
+    const change = SAMPLE_RESOLUTION_REVIEW[0];
+    assert.deepEqual([JSON.parse(resolutionReviewValue({ ...change, pins: "settled" })).pins, "pins" in JSON.parse(resolutionReviewValue(change))], ["settled", false], "the resolution's reviewer is told too");
+    assert.equal((await resolve(head, second)).passed, false, "the default branch's pin loses the pull request's change");
+    assert.deepEqual([...new Set(refusedAt)], ["dependencies"], "a wrong pin is refused at the dependencies");
+    assert.equal((await resolve(head, second, [], true)).passed, false);
+    assert.deepEqual([...new Set(refusedAt)], ["lease"], "a moved head is refused at the lease before the pin");
+    assert.deepEqual(await resolve(await headAt(first), second), { told: false, clones: false, passed: true, settles: undefined }, "only code conflicts");
+    const set = [{ ecosystem: "cargo", upstream: "lib", slug: "acme/lib", commit: both, crates: ["lib"] }] as RepinTarget[];
+    assert.deepEqual(await resolve(head, second, set), { told: false, clones: false, passed: true, settles: undefined }, "the merge train sets the version");
+
+    // Only a pin off the default branch leaves the session a search, where a clone that cannot show the history is no sign of an unmerged change.
+    const missing = /clone is missing[^\n]*Report failed[^\n]*which clone or commit is missing/;
+    assert.doesNotMatch(last, missing);
+    assert.equal((await resolve(await headAt(unmerged), unmerged)).passed, true);
+    assert.match(last, missing);
+
+    // A pin off the default branch names no commit: a side's own pin stands, and any other is on that branch and not older than main's.
+    const up = await upstreams();
+    const disputes = await pinDisputes(git, up, main, await headAt(unmerged), ["Cargo.toml"], old);
+    assert.deepEqual(disputes.map((d) => d.commit), [null]);
+    const wrong = async (pin: string) => (await disputeProblems(git, up, await headAt(pin), disputes)).length;
+    assert.deepEqual([await wrong(both), await wrong(tip), await wrong(unmerged)], [0, 0, 0]);
+    assert.deepEqual([await wrong(first), await wrong(side), await wrong("f".repeat(40))], [1, 1, 1], "an older commit, one off the first-parent history, one that does not exist");
+
+    // A pin of main's that the branch lacks cannot be shown to be held by any other commit, the pull request's own pin included: only main's own pin stands.
+    const offBranch = await pinDisputes(git, up, await headAt(unmerged), await headAt(second), ["Cargo.toml"], old);
+    assert.deepEqual(offBranch.map((d) => d.commit), [null]);
+    const wrongOff = async (pin: string) => (await disputeProblems(git, up, await headAt(pin), offBranch)).length > 0;
+    assert.deepEqual([await wrongOff(unmerged)], [false], "main's own pin stands");
+    assert.deepEqual([await wrongOff(second), await wrongOff(first), await wrongOff(both), await wrongOff(tip)], [true, true, true, true], "the pull request's pin would drop main's");
+    // The train does not send main's own settled pin back to conflict either.
+    const offCar = async (tipPin: string) => (await planRepin(git, { base: await headAt(unmerged), tip: await headAt(tipPin), members: [{ number: 7, head: await headAt(second) }], carSide: new Set(), resolved: new Set([7]) }, up)).uncovered;
+    assert.deepEqual([await offCar(unmerged), await offCar(first)], [[], [7]], "main's own off-branch pin is settled, a commit older than the pull request's is not");
+
+    // The train takes the settled third commit of a resolved member whose own pin is off the branch, and refuses a pin that is not settled.
+    const car = async (tipPin: string) => await planRepin(git, { base: main, tip: await headAt(tipPin), members: [{ number: 7, head: await headAt(unmerged) }], carSide: new Set(), resolved: new Set([7]) }, up);
+    assert.deepEqual([(await car(both)).uncovered, (await car(tip)).uncovered, (await car(unmerged)).uncovered], [[], [], []], "a third commit that holds main's pin, and the pull request's own pin");
+    assert.deepEqual([(await car(first)).uncovered, (await car(side)).uncovered, (await car("f".repeat(40))).uncovered, (await car(second)).uncovered], [[7], [7], [7], [7]], "an older commit, one off the first-parent history, one that does not exist, main's side");
+
+    // The pull request pins one commit on the branch and one off it: a commit older than the first lacks the change the pull request's code needs.
+    const newer = await make(lib, { a: "2", b: "1", d: "1", e: "1" }, [tip]);
+    const later = { ...up, history: async () => ({ git: lib, head: newer }) };
+    const mixedHead = await make(git, { ...files(newer, "fn head_side() {}\n"), "tools/Cargo.toml": files(unmerged, "")["Cargo.toml"] }, [old]);
+    const mixed = await pinDisputes(git, later, main, mixedHead, ["Cargo.toml"], old);
+    assert.deepEqual(mixed.map((d) => [d.commit, d.onto, d.head.length]), [[null, [second], 2]]);
+    assert.deepEqual([await disputeProblems(git, later, await headAt(both), mixed)].map((p) => p.length), [1], "main's pin is held, the pull request's on-branch pin is not");
+    assert.deepEqual(await disputeProblems(git, later, await headAt(newer), mixed), [], "the pull request's own pin stands");
+
+    // A short rev is the commit it abbreviates: it settles as that commit does, and one that names none passes nowhere.
+    const abbreviated = await pinDisputes(git, up, main, await headAt(pr.slice(0, 12)), ["Cargo.toml"], old);
+    assert.deepEqual(abbreviated.map((d) => [d.commit, d.head]), [[both, [pr]]]);
+    assert.deepEqual(await pinDisputes(git, up, main, await headAt(second.slice(0, 12)), ["Cargo.toml"], old), [], "both sides pin one commit");
+    // A pin only one side changed since the merge base is the merge's, whichever side it is: no dispute, no clone, no gate check.
+    const pinned = await make(git, files(second, "fn old() {}\n"), []);
+    const movedBack = await make(git, files(first, "fn main_side() {}\n"), [pinned]);
+    assert.deepEqual(await pinDisputes(git, up, movedBack, await make(git, files(second, "fn head_side() {}\n"), [pinned]), ["Cargo.toml"], pinned), [], "main moved the pin back, the pull request kept the merge base's");
+    assert.deepEqual(await pinDisputes(git, up, main, await headAt(first), ["Cargo.toml"], old), [], "only main bumped the pin");
+    assert.deepEqual(await pinDisputes(git, up, old, head, ["Cargo.toml"], old), [], "only the pull request moved the pin");
+    const loose = await headAt("f".repeat(12));
+    assert.equal((await disputeProblems(git, up, loose, await pinDisputes(git, up, main, loose, ["Cargo.toml"], old))).length, 1);
+
+    const settled = await pinDisputes(git, up, main, head, ["Cargo.toml"], old);
+    assert.deepEqual(await disputeProblems(git, up, await headAt(both), settled), []);
+    const locked = (source: string) => `version = 4\n\n[[package]]\nname = "lib"\nversion = "0.1.0"\nsource = "git+https://github.com/acme/lib?${source}#${both}"\n`;
+    const pinnedBy = async (key: string, value: string) => await make(git, { "Cargo.toml": `[dependencies]\nlib = { git = "https://github.com/acme/lib", ${key} = "${value}" }\n`, "Cargo.lock": locked(`${key}=${value}`) }, [old]);
+    for (const d of [settled, disputes]) {
+      assert.deepEqual(await disputeProblems(git, up, await pinnedBy("rev", both), d), []);
+      assert.equal((await disputeProblems(git, up, await pinnedBy("branch", "main"), d)).length, 1, "a branch moves, also when the lockfile has the settled commit");
+    }
+    const rewritten = { ...up, history: async () => ({ git: lib, head: side }) };
+    assert.equal((await disputeProblems(git, rewritten, await headAt(both), settled)).length, 1, "the dependency's default branch lost the settled commit during the session");
+    const hidden = await make(git, { ...files(both, ""), "tools/Cargo.toml": `${files(first, "")["Cargo.toml"]}#${"x".repeat(1024 * 1024)}\n` }, [old]);
+    assert.match((await disputeProblems(git, up, hidden, settled)).join(), /tools\/Cargo\.toml/, "a manifest too large to read may hide another pin");
   } finally {
     await t.close();
     rmSync(root, { recursive: true, force: true });
