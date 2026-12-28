@@ -143,7 +143,6 @@ export function seenHeadOf(x: object): string | null {
   return typeof head === "string" && head ? head : null;
 }
 
-/** Commands after which the merge no longer waits for asked work that did not run: a merge, or new work in the person's words. */
 /**
  * The dropped work `list` does not send again. Each `do` stands for one entry; of entries with the same words, for one no refused
  * push still holds, since the question recommends only those.
@@ -158,6 +157,7 @@ function unsent(dropped: readonly DroppedWork[], list: readonly Command[], refus
   return dropped.filter((d) => left.includes(d));
 }
 
+/** Commands after which the merge no longer waits for asked work that did not run: a merge, or new work in the person's words. */
 const endsDropped = (c: Command): boolean => c.word === "merge" || c.word === "answer" || c.word === "implement" || (c.word === "do" && c.form === "push");
 
 /** Goal work a command sets: without an `after` beside it, it clears the `after` an earlier command set (ItemRow.after). */
