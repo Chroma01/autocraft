@@ -3,14 +3,17 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
-import type { By, ItemRow } from "../../item/contract.ts";
-import { itemRowsWithRepair } from "../item/index.ts";
+import type { By, ItemKey, ItemRow } from "../../item/contract.ts";
+import { hasInboxEvent, itemRowsWithRepair, loadItemRow } from "../item/index.ts";
 
 /** `building`: its branch is made; `open`: its pull request is; `ending`: `plan` is decided and being carried out; `ended`, `landed`: over. */
 export type BatchState = "building" | "open" | "ending" | "ended" | "landed";
 export type BatchMember = { number: number; head: string };
-/** How a batch ends: the members given back with why, and the sets the rest go on in. Stored before any of it is done. */
-export type BatchPlan = { why: string; failed: boolean; outs: { number: number; why: string }[]; next: number[][] };
+/**
+ * How a batch ends: the members given back with why, and the sets the rest go on in. Stored before any of it is done. `landed`: its pull
+ * request landed, so the members GitHub shows merged were merged by it; in any other end a merged member was merged by hand.
+ */
+export type BatchPlan = { why: string; failed: boolean; outs: { number: number; why: string }[]; next: number[][]; landed?: true };
 export type RepairBatch = {
   id: number; repo: string; origin: string; parent: number | null; state: BatchState; by: By; members: BatchMember[];
   /** The default branch's commit it is built on, its branch's commit, and the members that commit holds. */
@@ -42,6 +45,18 @@ export async function liveBatches(db: Db): Promise<RepairBatch[]> {
 
 /** The rows of the members of live batches, of the pull requests waiting for one, and of the batches' own pull requests. */
 export const repairRows = (db: Db): Promise<ItemRow[]> => itemRowsWithRepair(db);
+
+/**
+ * Where batch `id`'s pull request stands when repairRows did not return its row as the batch's: `opening` while its `repair-opened`
+ * waits in the inbox (or was applied since repairRows read), `ended` when its row is merged or closed, `unbatched` when the row holds no
+ * batch (`reopened` took it). The inbox is read first, so an event applied between the two reads shows in the row. 2 statements.
+ */
+export async function batchRowOf(db: Db, pr: ItemKey, id: number): Promise<"opening" | "ended" | "unbatched"> {
+  if (await hasInboxEvent(db, pr, "repair-opened")) return "opening";
+  const row = await loadItemRow(db, pr);
+  if (row?.repair?.kind !== "batch" || row.repair.id !== id) return "unbatched";
+  return row.state === "merged" || row.state === "closed" ? "ended" : "opening";
+}
 
 /** Whether a repair job has something to do by `now`: a batch is due, or a pull request waits for one since before `settled`. */
 export async function repairDue(db: Db, now: string, settled: string): Promise<boolean> {

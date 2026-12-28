@@ -24,7 +24,7 @@ import { loadLanding } from "../data/landing/index.ts";
 import { loadFiles, loadItems, loadRepos } from "../data/mirror/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import {
-  addBatches, failedSets, liveBatches, repairRows, saveBatch, setKey, type BatchMember, type BatchPatch, type BatchPlan, type NewBatch, type RepairBatch,
+  addBatches, batchRowOf, failedSets, liveBatches, repairRows, saveBatch, setKey, type BatchMember, type BatchPatch, type BatchPlan, type NewBatch, type RepairBatch,
 } from "../data/repair/index.ts";
 import { CARRY_REFUSED_PATHS } from "../item/carry.ts";
 import { holdsMerge, itemId, repairBranch, repairMember, type Facts, type ItemEvent, type ItemKey, type ItemRow, type Part, type RepairMember } from "../item/contract.ts";
@@ -201,6 +201,8 @@ function waitsFor(f: Facts | undefined): string | null {
 type Save = (p: BatchPatch, events?: readonly ItemEvent[], also?: () => Promise<void>) => Promise<void>;
 type End = (plan: BatchPlan, events?: readonly ItemEvent[]) => Promise<string>;
 
+const keyOfIn = (repo: string) => (m: BatchMember): ItemKey => ({ repo, number: m.number });
+
 /** A plan that ends the batch without a failure: `outs` go back, the others go on together in a new batch. */
 const without = (b: RepairBatch, why: string, outs: BatchPlan["outs"], stay: readonly number[]): BatchPlan => ({ why, failed: false, outs, next: stay.length && b.members.length > stay.length ? [[...stay]] : [] });
 
@@ -220,10 +222,14 @@ async function build(db: Db, b: RepairBatch, seen: Seen[], prs: Awaited<ReturnTy
     await save({ members: b.members.filter((m) => !outs.some((o) => o.m.number === m.number)) }, outs.map((o) => gaveBack(repo, o.m, b.id, o.why, now, String(b.id))));
   };
   await drop(gone.map((s) => ({ m: s.m, why: s.why || "it is merged" })));
-  // A job that stopped after it pushed a member's merge and before it stored it left the branch with that member's commits: put back
-  // where the batch stands, so the next push's lease holds and the pull request opens with its members only. A branch that does not
-  // exist is not made here: the next member's push expects none while no member is merged.
-  if (gone.length && b.tip !== null && b.members.length) await gh.push(db, { item: { repo, number: b.members[0]!.number }, id: b.id, sha: b.tip, expect: "first", moveOnly: true });
+  // A job that stopped after it pushed a member's merge and before it stored it left the branch with that member's commits. While the
+  // batch holds merged members, the branch is put back at its tip, so the next push's lease on the tip holds and the pull request opens
+  // with its members only. While it holds none, the next member's push expects no branch: the branch is deleted (one that is not there
+  // counts as deleted).
+  if (gone.length && b.tip !== null && b.members.length) {
+    if (b.merged.length) await gh.push(db, { item: { repo, number: b.members[0]!.number }, id: b.id, sha: b.tip, expect: "first", moveOnly: true });
+    else await gh.dropBranch(db, repo, b.id, b.members.map(keyOfIn(repo)));
+  }
   // Work a member's `batch and fix` cancelled may still be stopping; it can push no more, but its row says so only once it ended.
   if (b.tip === null && seen.some((s) => s.state === "in" && s.row?.state === "working")) {
     await save({ nextAt: later(now, BUILD_POLL_MS) });
@@ -387,7 +393,7 @@ async function watch(db: Db, b: RepairBatch, seen: Seen[], prs: Awaited<ReturnTy
     const open = seen.filter((s) => s.state === "in");
     if (!open.length) { await save({ state: "landed", why: null }); return `#${pr.number} landed`; }
     if (Date.parse(now) - Date.parse(item.merged_at ?? now) < LANDED_WAIT_MS) return await wait(`#${pr.number} landed; GitHub does not show ${list(open.map((s) => s.m.number))} merged yet`);
-    return await end({ why: "it landed", failed: false, outs: open.map((s) => ({ number: s.m.number, why: `#${pr.number} landed, but GitHub does not show this pull request merged` })), next: [] });
+    return await end({ why: "it landed", failed: false, outs: open.map((s) => ({ number: s.m.number, why: `#${pr.number} landed, but GitHub does not show this pull request merged` })), next: [], landed: true });
   }
   if (item && item.state !== "OPEN") {
     // Every member that did not land is given back, a draft that kept its place too: the reducer ignores it for one that left already.
@@ -397,12 +403,14 @@ async function watch(db: Db, b: RepairBatch, seen: Seen[], prs: Awaited<ReturnTy
   // A merge that is being made now ends by itself: the next look sees it landed, or takes the member out then.
   if (row?.mergeStarted) return await wait("its merge is being made", BUILD_POLL_MS);
   // Released, or closed and reopened, between two looks: nothing approves it for merge, so it lands nothing and its members come back.
-  // Reopening takes its place as a batch from the row (`reopened`), so the row is not found; one not found since its pull request was
-  // opened longer ago than its row takes (`repair-opened` is applied by the item job) is that.
+  // Reopening takes its place as a batch from the row (`reopened`), so the row is not found. Nor is it while the item job has not applied
+  // `repair-opened` yet, however long that takes, or once the row is merged or closed before the mirror shows it: the batch waits then.
   const asBatch = row?.repair?.kind === "batch" ? row : null;
-  const openedAt = Date.parse(item?.created_at ?? "");
-  const unbatched = !asBatch && Number.isFinite(openedAt) && Date.parse(now) - openedAt > TELL_MS;
-  if (unbatched || (asBatch && !asBatch.parked && (asBatch.goal !== "merge" || !asBatch.approved))) {
+  if (!asBatch) {
+    const how = await batchRowOf(db, pr, b.id);
+    if (how !== "unbatched") return await wait(how === "opening" ? `#${pr.number} is not told it holds the batch yet` : `#${pr.number} ended; GitHub does not show it yet`, BUILD_POLL_MS);
+  }
+  if (!asBatch || (!asBatch.parked && (asBatch.goal !== "merge" || !asBatch.approved))) {
     return await end({ why: `#${pr.number} is not approved for merge any more`, failed: false, outs: seen.filter((s) => s.state !== "merged").map((s) => ({ number: s.m.number, why: `#${pr.number}, which held it, is not approved for merge any more` })), next: [] });
   }
   // A member that left stopped the batch's pull request (`repair-left`), whatever it is by now: one merged by hand left it too.
@@ -462,7 +470,12 @@ async function finish(db: Db, b: RepairBatch, rows: readonly ItemRow[], now: str
   // The branch of a batch whose pull request never got its row (`repair-opened`) has none to delete it when that closes.
   if (!opened(b, rows)) await dropBranch(db, b, b.members, d);
   const next = await started(db, plan.next.map((set, i) => ({ repo: b.repo, parent: b.id, by: b.by, origin: `next:${b.id}:${i}`, members: set.map(of) })), now, d, b.id);
-  await save({ state: "ended" }, plan.outs.map((o) => gaveBack(b.repo, of(o.number), b.id, o.why, now, String(b.id))), next);
+  // The members the plan names neither way are those GitHub shows merged. Unless the batch landed, they were merged by hand, and the
+  // batch made none of the blockers it took over from them: told, they file them (src/item/reduce.ts, Part.inBatch). The reducer
+  // ignores the event for one that left the batch already.
+  const named = new Set([...plan.outs.map((o) => o.number), ...plan.next.flat()]);
+  const byHand = plan.landed ? [] : b.members.filter((m) => !named.has(m.number)).map((m) => gaveBack(b.repo, m, b.id, `the batch ended without landing: ${plan.why}`, now, String(b.id)));
+  await save({ state: "ended" }, [...plan.outs.map((o) => gaveBack(b.repo, of(o.number), b.id, o.why, now, String(b.id))), ...byHand], next);
   return `ended: ${plan.why}`;
 }
 

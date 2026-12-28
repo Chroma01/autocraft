@@ -18,7 +18,9 @@ import type { SimReportFull } from "../sim/check.ts";
 import { addCommit, holdsOf, pairKey, send, SIM_APP, SIM_CHECK, SIM_MENTION, sha, simWorld, type Sim } from "../sim/world.ts";
 import { testDatabase } from "../test-db.ts";
 
-const MIN = 60_000, DIED = "the job died here";
+const MIN = 60_000;
+/** What a job that dies in the middle throws (InfraError), as `dieAfter` does. */
+export const DIED = "the job died here";
 export const WHO = "mira";
 const START = "2026-12-01T08:00:00.000Z";
 export const failed = { outcome: "failed" as const, summary: "The test needs another design." };
@@ -56,6 +58,8 @@ export type Plan = {
   reviewed?: Set<number>;
   /** What people do after the command, at minutes from it. */
   then?: { at: number; act: (w: RepairWorld) => Promise<void> }[];
+  /** The members that conflict with the default branch itself: their conflict is resolved for the batch even when no other member is merged. */
+  baseConflicts?: number[];
   /** GitHub refuses to close the batch's pull request, for good. */
   closeRefused?: true;
   /** Right after the first push of a batch's branch, before the batch has stored it. */
@@ -98,7 +102,7 @@ export async function repairWorld(plan: Plan, check: (w: RepairWorld, r: SimRepo
       openOn: async (_db, _item, branch) => [...state.items.values()].filter((x) => x.branch === branch && x.state === "open").map((x) => ({ pr: { number: x.key.number, url: "" }, head: x.head! })),
       mirror: async () => true,
       mainHead: async () => state.repos.get("app")!.mainHead,
-      merge: async (_db, _repo, tip, m) => (conflicts(tip, m.number) ? null : merged(tip, m)),
+      merge: async (_db, _repo, tip, m) => (conflicts(tip, m.number) || (tip === state.repos.get("app")!.mainHead && plan.baseConflicts?.includes(m.number)) ? null : merged(tip, m)),
       mergeResolved: async (_db, _repo, { tip, member, resolution: r }) => (r.commit && state.resolutions.has(r.commit) && r.base === tip ? merged(tip, member) : null),
       push: async (_db, o) => {
         const branch = `autocraft/repair-${o.id}`, was = branches.get(branch) ?? null;
@@ -124,7 +128,7 @@ export async function repairWorld(plan: Plan, check: (w: RepairWorld, r: SimRepo
         return { number: pr.number, url: "" };
       },
       closeOwn: async (_db, pr) => { if (plan.closeRefused) throw new Error("HTTP 403: Resource not accessible by integration"); if (gh.item(pr).state === "open") { await gh.close(pr, SIM_APP); done(); } },
-      dropBranch: async (_db, _repo, id) => { deleted.push(`autocraft/repair-${id}`); },
+      dropBranch: async (_db, _repo, id) => { deleted.push(`autocraft/repair-${id}`); branches.delete(`autocraft/repair-${id}`); },
       blame: async (_db, _repo, o) => plan.blame?.(o.members.map((m) => m.number)) ?? new Map(),
     };
     const facts = async (on: Db, items: ItemKey[], now: string) => {

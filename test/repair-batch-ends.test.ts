@@ -1,7 +1,9 @@
 // How a repair batch (src/repair) ends or loses a member in the simulated world: a push, a hold, a close, a refused member, a job that dies.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { at, live, repairWorld, sound, stateOf, told, WHO } from "./helpers/repair-world.ts";
+import { InfraError } from "../src/effects/infra.ts";
+import { loadItemRow, writeItemRow } from "../src/data/item/index.ts";
+import { at, DIED, live, repairWorld, sound, stateOf, told, WHO } from "./helpers/repair-world.ts";
 import { SIM_MENTION } from "./sim/world.ts";
 
 test("a member its author pushes to, or a person holds, leaves the open batch, which merges nothing; the rest land in a new one", async () => {
@@ -104,5 +106,41 @@ test("a batch whose close GitHub keeps refusing gives every member back, and its
     const batch = w.opened[0]!.number;
     assert.equal(stateOf(r, batch), "waiting", told(r));
     assert.ok(!(await w.row(batch)).mergeQueued, "the pull request is not in the merge queue");
+  });
+});
+
+test("a job that dies after a member's resolved merge is pushed while no member is merged, then that member leaves: the others are still built", async () => {
+  await repairWorld({
+    prs: 3, settle: 120, baseConflicts: [1, 2, 3],
+    afterPush: async (w) => {
+      await w.world.github.comment(at(1), WHO, `${SIM_MENTION} hold`);
+      throw new InfraError("github", DIED);
+    },
+  }, async (w, r) => {
+    sound(r);
+    assert.deepEqual(w.opened.map((o) => o.members), [[2, 3]], told(r));
+    assert.ok(w.deleted.includes("autocraft/repair-1"), "the branch that held the member that left is deleted, not moved");
+    for (const n of [2, 3]) assert.equal(stateOf(r, n), "merged", told(r));
+    assert.equal(stateOf(r, 1), "parked", told(r));
+  });
+});
+
+test("a member merged by hand while its batch is open files the blocker the batch took over once the batch ends without landing", async () => {
+  let marked: number | undefined;
+  const confirmed = { n: 1, title: "The ruler jumps", source: "review" as const, blocking: true, class: "regression" as const, stop: "regression" as const, state: "listed" as const, verify: { want: "accept" as const, head: "", by: WHO, at: "2026-12-01T08:00:00.000Z", verdict: "confirmed" as const } };
+  await repairWorld({
+    prs: 2, settle: 60,
+    then: [
+      { at: -1, act: async (w) => { const row = (await loadItemRow(w.db, at(1)))!; assert.ok(await writeItemRow(w.db, { ...row, parts: [confirmed] }, row.version)); } },
+      { at: 4, act: async (w) => { marked = (await w.row(1)).parts[0]?.inBatch; await w.world.github.mergeByHand(at(1), WHO); } },
+      { at: 8, act: async (w) => { await w.world.github.close(at(w.opened[0]!.number), WHO); } },
+    ],
+  }, async (w, r) => {
+    sound(r);
+    assert.ok(marked !== undefined, "the batch took the blocker over");
+    assert.equal(stateOf(r, 1), "merged", told(r));
+    const q = w.world.state.q;
+    const filed = await q.all(q.k.selectFrom("main.effects").select("payload").where("number", "=", 1).where("kind", "=", "open-issue"));
+    assert.ok(filed.some((e) => (JSON.parse(String(e.payload)) as { part?: number }).part === 1), `the blocker is filed: ${told(r)}`);
   });
 });

@@ -155,6 +155,12 @@ export async function hasStoredEvents(db: Db, item: { repo: string; number: numb
     .where("tries", "=", 0).where("failed_at", "is", null).limit(1));
 }
 
+/** Whether an event of `kind` for the item waits in the inbox for the reducer, a failed one too. 1 statement. */
+export async function hasInboxEvent(db: Db, item: { repo: string; number: number }, kind: string): Promise<boolean> {
+  const q = queryDb(db), prefix = `${item.repo}#${item.number}|${kind}|`;
+  return !!await q.get(q.k.selectFrom("main.item_event_inbox").select("id").where((eb) => eb(eb.fn<string>("substr", ["event_key", eb.lit(1), eb.lit(prefix.length)]), "=", prefix)).limit(1), { label: "inbox.hasEvent" });
+}
+
 /** Re-checks applied in part: each row keeps where the next part goes on (`after`) and is due again at `nextAt`. */
 export async function resumeInbox(db: Db, rows: readonly { id: number; after: string | null }[], nextAt: string): Promise<void> {
   if (!rows.length) return;

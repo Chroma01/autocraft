@@ -845,7 +845,8 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
           return rest;
         });
       }
-      if (r.asked) it.asks.push({ ...r.asked, text: `A repair batch gave this pull request back: ${event.why.replace(/\s+/g, " ").trim()}\n\n${r.asked.text.replace(REPAIR_TRIED, "")}` });
+      // One merged by hand while the batch was open has nothing left to answer.
+      if (r.asked && !TERMINAL_STATES.includes(row.state)) it.asks.push({ ...r.asked, text: `A repair batch gave this pull request back: ${event.why.replace(/\s+/g, " ").trim()}\n\n${r.asked.text.replace(REPAIR_TRIED, "")}` });
       it.line = `Left the repair batch: ${event.why}`;
       break;
     }
@@ -3081,6 +3082,10 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
       const branch = repairBranch(row2.repair.id);
       effects.push({ item, as: null, key: `delete-branch:${itemId(item)}:${branch}`, kind: "delete-branch", branch });
     }
+    // A member merged by hand while its batch was open, which the batch gave back without landing: the blockers it took over are not
+    // made, so they are filed now as the merge would have (Part.inBatch); those filed already keep their effects' keys.
+    const unmarked = state === "merged" && !entering("merged") && original.parts.some((p) => p.inBatch !== undefined && !row2.parts.some((q) => q.n === p.n && q.inBatch === p.inBatch));
+    if (unmarked) effects.push(...(await d.followUpEffects(db, item, at, lows, samePlaces, unfiled, { row: stored })));
     if (entering("merged")) {
       effects.push(...(await d.followUpEffects(db, item, at, lows, samePlaces, unfiled, { row: stored })));
       const mergedEvent = [...evs].reverse().find((e) => e.kind === "merged");

@@ -5,6 +5,9 @@ import { test } from "node:test";
 import type { By, Facts, ItemEvent, ItemRow, Part, Question } from "../src/item/contract.ts";
 import { applyIntent } from "../src/item/reduce.ts";
 import { partsOf } from "../src/repair/step.ts";
+import { addInbox, ensureItemRow, removeInboxEvents, writeItemRow } from "../src/data/item/index.ts";
+import { batchRowOf } from "../src/data/repair/index.ts";
+import { testDatabase } from "./test-db.ts";
 
 const T0 = "2026-12-01T08:00:00.000Z", COMMENT = "2026-12-01T08:00:00.000Z", PROCESSED = "2026-12-01T08:07:00.000Z";
 const item = { repo: "org/app", number: 4 };
@@ -69,4 +72,22 @@ test("the listed blockers a batch's pull request took over are marked as the bat
   const ended: ItemEvent = { kind: "repair-ended", item, at: PROCESSED, key: "e1", batch: 7, head: "", why: "it could not be repaired" };
   assert.ok(applyIntent(told, ended, { facts: null }).row.parts.every((p) => p.inBatch === undefined));
   assert.ok(partsOf([told]).every((p) => p.inBatch === undefined), "the batch's own part carries no mark");
+});
+
+test("a batch's pull request whose row holds no batch is told from one whose `repair-opened` is not applied yet, however long ago it opened", async () => {
+  const t = await testDatabase();
+  try {
+    const db = await t.open({ app: true });
+    const pr = { repo: "org/app", number: 9 };
+    const opened: ItemEvent = { kind: "repair-opened", item: pr, at: T0, key: "repair-opened:3", batch: 3, head: "h", members: [4], by: by("amy", T0), fullReview: false, weight: 5, parts: [] };
+    await addInbox(db, [opened], T0, T0);
+    assert.equal(await batchRowOf(db, pr, 3), "opening", "its event waits in the inbox");
+    await removeInboxEvents(db, [opened]);
+    const r = await ensureItemRow(db, pr, "pr", T0);
+    assert.equal(await batchRowOf(db, pr, 3), "unbatched", "reopened: the row holds no batch");
+    assert.ok(await writeItemRow(db, { ...r, state: "merged", repair: { kind: "batch", id: 3, members: [4] } }, r.version));
+    assert.equal(await batchRowOf(db, pr, 3), "ended", "merged before the mirror shows it");
+  } finally {
+    await t.close();
+  }
 });
