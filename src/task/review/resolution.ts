@@ -174,7 +174,7 @@ export type ReviewSubject =
  * The review's input: the combined diff of the merge with 12 lines of context (a car fix's plain diff against its car), the extras,
  * the onto side's diff since the merge base in the files with extras, and the PR's own diff, each cut at its cap.
  */
-export async function resolutionReviewInput(git: GitRun, task: Task, o: { title: string; onto: string; own: string; extras: ResolutionExtras; subject: ReviewSubject }): Promise<ResolutionReviewInput> {
+export async function resolutionReviewInput(git: GitRun, task: Task, o: { title: string; onto: string; own: string; extras: ResolutionExtras; subject: ReviewSubject; pins?: true }): Promise<ResolutionReviewInput> {
   const s = o.subject;
   const diff = s.kind === "resolution"
     ? await git.git(["diff-tree", "--cc", "-U12", "-r", "--no-commit-id", ...DIFF_FLAGS, s.merge])
@@ -188,7 +188,7 @@ export async function resolutionReviewInput(git: GitRun, task: Task, o: { title:
   return {
     ref: `${task.item.repo}#${task.item.number}`, kind: s.kind, title: o.title, onto: o.onto,
     diff: cut(diff.code === 0 ? diff.stdout : "", RESOLUTION_DIFF_CAP), extras: o.extras,
-    ontoDiff: cut(ontoDiff, SIDE_DIFF_CAP), own: cut(o.own, SIDE_DIFF_CAP),
+    ontoDiff: cut(ontoDiff, SIDE_DIFF_CAP), own: cut(o.own, SIDE_DIFF_CAP), ...(o.pins ? { pins: "settled" as const } : {}),
   };
 }
 

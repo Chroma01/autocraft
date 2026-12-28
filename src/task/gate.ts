@@ -451,6 +451,11 @@ export type ChangeContext = {
    * `lockChanged`: the names of the lock's packages it adds or gives another version or source. Null or absent for any other change.
    */
   pinOnly?: { lockChanged: string[] } | null;
+  /**
+   * A merge that settles the pins of tracked repos (GateInput.settlesPins). `tracked`: the repos it may pin at a commit no parent pins.
+   * `lockChanged`: the names of the lock's packages that no parent has in that version and source.
+   */
+  settled?: { tracked: ReadonlySet<string>; lockChanged: string[] } | null;
 };
 
 type Side = string | null | "unreadable";
@@ -524,6 +529,33 @@ async function pinOnlyChange(input: GateInput, manifests: Map<string, Manifest |
   return { lockChanged: [...changed].sort() };
 }
 
+/** ChangeContext.settled of a merge that settles pins; null for any other change. A lockfile that could not be read is an error, never "no new package". */
+async function settledPins(input: GateInput, read: (sha: string, path: string) => Promise<string | undefined>, exists: (sha: string, path: string) => Promise<boolean>, tracked: ReadonlySet<string>): Promise<ChangeContext["settled"]> {
+  const settles = new Set((input.settlesPins ?? []).filter((slug) => tracked.has(slug)));
+  if (!settles.size || !input.parents?.length) return null;
+  const keys = async (sha: string, path: string): Promise<string[]> => {
+    const text = await read(sha, path);
+    if (text !== undefined) return lockPackageKeys(text, tracked);
+    if (await exists(sha, path)) throw new Error(`${path} at ${sha.slice(0, 8)} could not be read`);
+    return [];
+  };
+  const changed = new Set<string>();
+  for (const f of input.diff) {
+    if (!CARGO_LOCK.test(f.path) || f.status === "deleted") continue;
+    const had = new Set((await Promise.all([input.base, ...input.parents].map((sha) => keys(sha, f.path)))).flat());
+    for (const k of await keys(input.commit, f.path)) if (!had.has(k)) changed.add(k.split("\0")[0]!);
+  }
+  return { tracked: settles, lockChanged: [...changed].sort() };
+}
+
+/** `m` as the dependency and source checks read it: a merge that settles pins may move those of tracked repos, and nothing else of them. */
+function pinsApart(m: Manifest, ctx: ChangeContext): Manifest {
+  const tracked = ctx.settled?.tracked;
+  if (!tracked?.size) return m;
+  const blank = (t: string | null) => (t === null ? null : blankTrackedPins(t, tracked));
+  return { before: blank(m.before), after: blank(m.after), parents: m.parents.map((p) => (p === "unreadable" ? p : blank(p))) };
+}
+
 export async function changeContext(tree: TreeReader, input: GateInput, o: { node?: boolean; tracked?: ReadonlySet<string> } = {}): Promise<ChangeContext> {
   const node = o.node ?? false;
   const parents = input.parents ?? [];
@@ -576,8 +608,10 @@ export async function changeContext(tree: TreeReader, input: GateInput, o: { nod
   }
   const manifests = await sidesOf(MANIFEST);
   const pinOnly = o.tracked?.size && !node ? await pinOnlyChange(input, manifests, read, o.tracked) : null;
+  const exists = async (sha: string, path: string) => (await tree.git(["cat-file", "-e", `${sha}:${path}`])).code === 0;
+  const settled = o.tracked?.size && !node ? await settledPins(input, read, exists, o.tracked) : null;
   return {
-    pinOnly, node, scripts, manifests, lockfiles: node ? await sidesOf(PNPM_LOCK) : none, packageJsons: node ? await sidesOf(PACKAGE_JSON) : none,
+    pinOnly, settled, node, scripts, manifests, lockfiles: node ? await sidesOf(PNPM_LOCK) : none, packageJsons: node ? await sidesOf(PACKAGE_JSON) : none,
     workspaceYamls: node ? await sidesOf(PNPM_WORKSPACE) : none, rust,
   };
 }
@@ -827,7 +861,8 @@ export function mechanical(input: GateInput, ctx: ChangeContext): GateProblem[] 
     else if (m) {
       const dir = f.path.slice(0, -"Cargo.toml".length).replace(/\/$/, "");
       // A repin's manifests change only where they pin tracked repos.
-      const risks = ctx.pinOnly ? [] : onEverySide(m, (b) => riskChanges(b, m.after, dir));
+      const own = pinsApart(m, ctx);
+      const risks = ctx.pinOnly ? [] : onEverySide(own, (b) => riskChanges(b, own.after, dir));
       if (risks === null) add("protected-path", `${f.path} does not parse as a Cargo manifest`, { path: f.path });
       else for (const r of risks) add("protected-path", `${f.path} ${r.slice(0, 200)}: a build-time or source setting`, { path: f.path });
       for (const lint of onEverySide(m, (b) => lintsAllowed(b, m.after)) ?? [])
@@ -897,14 +932,15 @@ const failedCode = (f: LicenceFailure): GateProblemCode => f.tooLarge ? "too-lar
 /**
  * Step 3: a changed dependency only for do and implement, and only with an allowed licence. A Rust dependency is an entry of a
  * Cargo.toml; a Node one a direct dependency of an importer of pnpm-lock.yaml. Read from both sides of each manifest or lockfile, and for a merge only the changes against every parent; one the mechanical step could not read or parse is refused
- * there. The licence lookup runs whenever the kind may change dependencies, so one refusal names a disallowed licence beside
+ * there. A conflict resolution that settles pins (ChangeContext.settled) may also move the pin of a tracked repo. The licence lookup runs whenever the kind may change dependencies, so one refusal names a disallowed licence beside
  * the problems of the other steps.
  */
 export async function dependencies(input: GateInput, deps: Pick<GateDeps, "licences" | "npmLicences">, ctx: ChangeContext, db: Db): Promise<GateProblem[]> {
   // A repin changes no dependency of a manifest: the lock's added or changed packages are looked up instead.
   const changes = ctx.pinOnly ? [] : input.diff.flatMap((f) => {
-    const m = ctx.manifests.get(f.path);
-    if (!m || m === "unreadable") return [];
+    const read = ctx.manifests.get(f.path);
+    if (!read || read === "unreadable") return [];
+    const m = pinsApart(read, ctx);
     const changed = onEverySide(m, (b) => dependencyChanges(b, m.after), (d) => `${d.name}\0${d.crate}\0${d.kept}`);
     return (changed ?? []).map((d) => ({ ...d, path: f.path, ...lineAt(f.patch, d.name) }));
   });
@@ -914,7 +950,7 @@ export async function dependencies(input: GateInput, deps: Pick<GateDeps, "licen
     const changed = onEverySide(m, (b) => npmDependencyChanges(b, m.after), (d) => `${d.importer}\0${d.name}\0${d.kept}\0${d.version}`);
     return (changed ?? []).map((d) => ({ ...d, path: f.path, ...lockLineAt(f.patch, d.name) }));
   });
-  const locked = ctx.pinOnly?.lockChanged ?? [];
+  const locked = ctx.pinOnly?.lockChanged ?? ctx.settled?.lockChanged ?? [];
   if (!changes.length && !npm.length && !locked.length) return [];
   const kind = input.task.kind;
   if (!DEPENDENCY_KINDS.includes(kind) && (changes.length || npm.length)) {

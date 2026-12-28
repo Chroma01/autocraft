@@ -22,7 +22,7 @@ import { answeredQuestionsSince, openQuestionsIn } from "../../data/item/index.t
 import { addCarRepin, loadCarRepin, loadEndedRepins, updateCarRepin, type CarRepin, type RepinPlan, type RepinTarget } from "../../data/merge/index.ts";
 import type { Db } from "../../db/index.ts";
 import { blankCargoRevs } from "../../deps/cargo.ts";
-import { highestNeeded } from "../../deps/history.ts";
+import { firstHolding, highestNeeded, isAncestor } from "../../deps/history.ts";
 import { pinCommit } from "../../deps/on-default.ts";
 import { READERS, type DepPin, type DepReader } from "../../deps/reader.ts";
 import { absolute } from "../../build/artifacts.ts";
@@ -127,24 +127,25 @@ export type RepinEnv = {
 
 // ---- planning -----------------------------------------------------------------------
 
-/** The pins of the reader's files and of the manifests at `paths` (those that exist at `sha`), read together. */
-export async function pinsAt(git: Git, sha: string, reader: DepReader, paths: ReadonlySet<string>): Promise<DepPin[]> {
+/** The pins of the reader's files and of the manifests at `paths` (those that exist at `sha`), read together. `unread` hears of each that gave no text. */
+export async function pinsAt(git: Git, sha: string, reader: DepReader, paths: ReadonlySet<string>, unread?: (path: string, why: string) => void): Promise<DepPin[]> {
   const files = new Map<string, string>();
   for (const path of new Set([...reader.files, ...paths])) {
     const f = await git.file(sha, path);
     if (f.ok) files.set(path, f.content);
+    else unread?.(path, f.reason);
   }
   return reader.repin!.pins(files);
 }
 
 /** The paths between two commits that `reader` reads pins from: its own files and every manifest its repin edits. */
-async function pinPathsChanged(git: Git, from: string, to: string, reader: DepReader): Promise<string[]> {
+export async function pinPathsChanged(git: Git, from: string, to: string, reader: DepReader): Promise<string[]> {
   const changed = (await git.must(["diff", "--name-only", "--no-renames", "-z", from, to])).split("\0").filter(Boolean);
   return changed.filter((p) => reader.files.includes(p) || reader.repin!.manifest(p));
 }
 
 /** The commits `pins` build `slug` at; a pin with no known commit (a short `rev` with no lockfile) stands as `?<ref>`, so a change of it shows. */
-const commitsOn = (pins: readonly DepPin[], slug: string): string[] => [...new Set(pins.filter((p) => p.repo === slug).map((p) => pinCommit(p) ?? `?${p.ref ?? ""}`))].sort();
+export const commitsOn = (pins: readonly DepPin[], slug: string): string[] => [...new Set(pins.filter((p) => p.repo === slug).map((p) => pinCommit(p) ?? `?${p.ref ?? ""}`))].sort();
 
 /**
  * What the repin of a car moves: per reader with a repin, per tracked upstream that the base and the members that change its pin
@@ -155,7 +156,8 @@ const commitsOn = (pins: readonly DepPin[], slug: string): string[] => [...new S
  * change a moved pin. `uncovered`: car-side members (merged with the car's side of their pin conflicts) whose own pins the plan
  * does not move, so their pins would be lost. `resolved`: the members merged with a conflict resolution, which may have taken the car's
  * side of their pins, so the tip does not show whether a member changed one. Such a member is uncovered when the plan does not move a pin it
- * changes and the tip does not have its commit.
+ * changes and the tip does not have its commit, unless the pin has no target because a commit is off the upstream's default branch and
+ * the resolution settled it (settledOffBranch).
  */
 export async function planRepin(git: Git, car: { base: string; tip: string; members: readonly BuildPr[]; carSide: ReadonlySet<number>; resolved?: ReadonlySet<number> }, up: Upstreams): Promise<RepinPlan & { uncovered: number[] }> {
   const targets: RepinTarget[] = [];
@@ -183,6 +185,8 @@ export async function planRepin(git: Git, car: { base: string; tip: string; memb
     if (!slugs.size) continue;
     const base = await pinsAt(git, car.base, reader, paths);
     const tip = await pinsAt(git, car.tip, reader, paths);
+    // The upstreams with a pin off the default branch that the tip pins at one commit, which a resolution settled.
+    const settled = new Set<string>();
     for (const slug of [...slugs].sort()) {
       const name = up.tracked.get(slug);
       const changers = members.filter((m) => m.changes.has(slug));
@@ -196,6 +200,8 @@ export async function planRepin(git: Git, car: { base: string; tip: string; memb
         if (!h) continue;
         // A pin on a commit the upstream cache lacks gets no target either, and so stays a plain git merge.
         target = await highestNeeded(h.git, h.head, [...commits]);
+        // A resolution (checked by the conflict gate, disputeProblems) may have settled such a pin on a commit of its own: that stands.
+        if (!target && await settledOffBranch(h, [...commits], commitsOn(tip, slug), commitsOn(base, slug))) settled.add(slug);
       }
       if (!target) continue;
       covered.add(slug);
@@ -206,11 +212,32 @@ export async function planRepin(git: Git, car: { base: string; tip: string; memb
     for (const m of members) {
       const left = [...m.changes].filter((s) => !covered.has(s));
       // Of an upstream that is not tracked nobody knows which commit is the newer one: the resolution's choice stands.
-      const lost = (slug: string): boolean => { const has = commitsOn(tip, slug); return up.tracked.has(slug) && commitsOn(m.pins, slug).some((c) => !has.includes(c)); };
+      const lost = (slug: string): boolean => { const has = commitsOn(tip, slug); return up.tracked.has(slug) && !settled.has(slug) && commitsOn(m.pins, slug).some((c) => !has.includes(c)); };
       if (car.carSide.has(m.number) ? left.length : car.resolved?.has(m.number) && left.some(lost)) uncovered.add(m.number);
     }
   }
   return { targets, movers: [...moved].sort((a, b) => a - b), uncovered: [...uncovered].sort((a, b) => a - b) };
+}
+
+/**
+ * Whether a resolution settled a pin that has no target (one of `commits` is not on the upstream's default branch): the tip pins one full
+ * commit that is none of `commits`, is on the branch's first-parent history and holds every one of `commits` that is on the branch. That
+ * is the third commit the conflict gate takes (disputeProblems), so the train does not send such a resolution back to conflict. The base's
+ * own pin (`onto`) settles it too when that pin is itself off the branch: the gate takes only that one then, as no other commit is known
+ * to hold the base's code.
+ */
+async function settledOffBranch(h: { git: Git; head: string }, commits: readonly string[], at: readonly string[], onto: readonly string[]): Promise<boolean> {
+  const c = at.length === 1 ? at[0]! : "";
+  if (!/^[0-9a-f]{40}$/.test(c)) return false;
+  const onBranch = async (sha: string) => (await h.git.git(["cat-file", "-e", `${sha}^{commit}`])).code === 0 && await isAncestor(h.git, sha, h.head);
+  if (onto.includes(c) && !await onBranch(c)) return true;
+  // A pin the base or a member already had is no new settlement: a resolution that took the base's side still loses the member's pin.
+  if (commits.includes(c)) return false;
+  if (!await onBranch(c) || await firstHolding(h.git, c, h.head) !== c) return false;
+  for (const was of commits) {
+    if ((await h.git.git(["cat-file", "-e", `${was}^{commit}`])).code === 0 && await isAncestor(h.git, was, h.head) && !await isAncestor(h.git, was, c)) return false;
+  }
+  return true;
 }
 
 export function targetOf(reader: DepReader, upstream: string, slug: string, commit: string, pins: readonly DepPin[]): RepinTarget {
