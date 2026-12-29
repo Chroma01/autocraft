@@ -10,12 +10,14 @@ import { RadioRow } from "../../ui/molecules/RadioRow";
 import type { TaskItems } from "../../api/types";
 import { TipLines, Tooltip } from "../../ui/atoms/Tooltip";
 import { useWrite } from "../../lib/hooks";
+import { modelLabel } from "../../lib/modelLabel";
 import { Fold } from "./Fold";
 import { t } from "../../../../src/i18n/index.ts";
 import { SectionTitle } from "./SectionTitle";
 
-/** A model id as people say it: opus → Opus. */
-const modelName = (m: string) => m.charAt(0).toUpperCase() + m.slice(1);
+/** The models of the tier a prompt's model names, Claude's or Codex's by the Task Runner's harness: opus → Opus or Astra. */
+const TIER_MODELS: Record<string, string> = { opus: "Opus or Astra", sonnet: "Sonnet or Sol", haiku: "Haiku or Luna" };
+const modelName = (m: string) => TIER_MODELS[m] ?? modelLabel(m);
 
 const ITEMS_LABEL: Record<TaskItems, string> = { all: "All items", started: "Items someone started", mine: "Items I started" };
 

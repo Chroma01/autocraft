@@ -733,7 +733,7 @@ async function remoteNoTakerCheck({ f }: CheckCtx): Promise<Check[]> {
     brief: "Some repos have no Task Runner that may take their model calls" }];
 }
 
-const READINESS_WORDS: Record<string, string> = { "quota-held": "holding for its reserve", paused: "paused", "cooled-off": "cooling off", "sandbox-failed": "failing its sandbox check", "version-refused": "too old to run calls", "harness-missing": "missing its model tool", failing: "failing", "login-refresh": "waiting for its Claude login to refresh" };
+const READINESS_WORDS: Record<string, string> = { "quota-held": "holding for its reserve", paused: "paused", "cooled-off": "cooling off", "sandbox-failed": "failing its sandbox check", "version-refused": "too old to run calls", "harness-missing": "missing its model tool", failing: "failing", "login-refresh": "waiting for its model login to refresh" };
 
 /**
  * Whether a Task Runner can take Discord calls now, from the runner rows of maintainers and operators, and when not, why. A runner

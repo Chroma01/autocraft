@@ -288,6 +288,7 @@ const NO_CHANGE_LINES: Partial<Record<RunnerWhy, () => string>> = {
   "login-refresh": () => t("Nothing runs: no shared Task Runner takes changes here, and yours is renewing its model login. Send it again in a few minutes."),
   "no-model": () => t("Nothing runs: no shared Task Runner takes changes here, and yours offers no model they need."),
   version: () => t("Nothing runs: no shared Task Runner takes changes here, and yours is too old for workspace sessions. Update it to have changes made."),
+  "codex-off": () => t("Nothing runs: no shared Task Runner takes changes here, and yours runs Codex, which takes no pull request or issue work now."),
 };
 /** Why a sender's question cannot run: neither another user's Interactive slots nor their own Task Runner can take it. */
 const NO_ANSWER_LINES: Partial<Record<RunnerWhy, () => string>> = {
@@ -296,6 +297,7 @@ const NO_ANSWER_LINES: Partial<Record<RunnerWhy, () => string>> = {
   "login-refresh": () => t("Nothing runs: no other Task Runner takes questions here, and yours is renewing its model login. Send it again in a few minutes."),
   "no-model": () => t("Nothing runs: no other Task Runner takes questions here, and yours offers no model questions need."),
   version: () => t("Nothing runs: no other Task Runner takes questions here, and yours is too old for workspace sessions. Update it to ask the model."),
+  "codex-off": () => t("Nothing runs: no other Task Runner takes questions here, and yours runs Codex, which takes no pull request or issue work now."),
 };
 const noRunnerLine = (form: "push" | "read-only", why: RunnerWhy | undefined): string =>
   (why && (form === "push" ? NO_CHANGE_LINES : NO_ANSWER_LINES)[why]?.())

@@ -60,14 +60,14 @@ export const takesCalls = (r: RunnerRow): boolean => r.role === "maintainer" || 
  * calls and reported lately of a login refresh's or a usage hold's `until`, or a ready runner's harness login renewal
  * (RunnerRow.loginRenewsAt). With `o`, only the runners that would take a call of `o.tier` count: those whose models offer that tier
  * (tiersOf with `o.accepted`), other than a credential that declined the call (`o.refusedToken`), and for a workspace session's call
- * (`o.workspace`) only those of the claude harness whose helper is not too old for workspace calls (tooOldForWorkspaces); another
+ * (`o.workspace`) only those that take workspace calls (workspaceGap); another
  * runner's end does not keep the call, so a turn's hold with no known end on the counted runners leaves the 2-minute give-back in
  * force (src/runner/core-route.ts giveBackCheck). Null when none of them names one. Pure.
  */
 export function heldUntil(s: RunnerSnapshot, login: string, nowMs: number, o?: { tier: Tier; accepted: Record<Tier, string[]>; workspace: boolean; refusedToken: number | null }): number | null {
   const key = login.toLowerCase();
   const takes = (r: RunnerRow): boolean =>
-    !o || ((!o.workspace || (r.harness === "claude" && !tooOldForWorkspaces(r))) && r.tokenId !== o.refusedToken && tiersOf(r.models, o.accepted).has(o.tier));
+    !o || (runsCall(s, r, o) && r.tokenId !== o.refusedToken && tiersOf(r.models, o.accepted).has(o.tier));
   const ends = s.runners.filter((r) => r.login.toLowerCase() === key && takesCalls(r) && r.reportedAt !== null && r.reportedAt >= nowMs - STATUS_FRESH_MS && takes(r)).flatMap((r) => {
     if ((r.readiness === "login-refresh" || r.readiness === "quota-held") && r.until !== null) return [Date.parse(r.until)];
     if (r.readiness === "ready" && r.loginRenewsAt != null) return [r.loginRenewsAt];
@@ -92,8 +92,10 @@ export const isActive = (r: RunnerRow, now: number): boolean =>
 export const freeSlotsOf = (r: RunnerRow, o: { past?: boolean; max?: boolean } = {}): number =>
   Math.max(0, slotsLimitOf(r, o.max ?? true) - r.leased + (o.past ? r.yielding : 0));
 
-/** The oldest helper that may run a workspace call: earlier ones run the session with no tools, and bill it, when the MCP server fails to load (worker `claudeMcpProblem`). */
+/** The oldest helper that may run a workspace call in Claude Code: earlier ones run the session with no tools, and bill it, when the MCP server fails to load (worker `claudeMcpProblem`). */
 export const WORKSPACE_HELPER = "1.3.7";
+/** The oldest helper that may run a workspace call in Codex: earlier ones cannot give a current Codex model any tool. */
+export const CODEX_WORKSPACE_HELPER = "1.17.0";
 
 /** Whether dotted version `v` is older than `min` (numeric parts compared in order; a part that is not a number counts as 0). */
 export function olderVersion(v: string, min: string): boolean {
@@ -102,8 +104,35 @@ export function olderVersion(v: string, min: string): boolean {
   return false;
 }
 
-/** A runner whose helper is too old to run a workspace call (WORKSPACE_HELPER), as it last reported; an unreported version is not. */
-export const tooOldForWorkspaces = (r: Pick<RunnerRow, "helperVersion">): boolean => r.helperVersion !== null && olderVersion(r.helperVersion, WORKSPACE_HELPER);
+/**
+ * Why a runner takes no workspace call: its helper is older than the first that runs one in its harness (`version`), the setting
+ * `codex_workspaces` is off and its harness is Codex (`codex-off`), or it reported no harness that runs one (`harness`).
+ */
+export type WorkspaceGap = "version" | "codex-off" | "harness";
+
+/**
+ * The one rule for which runners take workspace calls (every task on a pull request or an issue), null for one that does: the claim, the
+ * routing, the taker rule, the waits and the queue view all ask it, so none of them waits for a runner another refuses. `r`: a runner
+ * as it last reported or as it claims. A Claude helper that reported no version counts as new enough, a Codex one as too old. Pure.
+ */
+export function workspaceGap(r: Pick<RunnerRow, "harness" | "helperVersion">, codexWorkspaces: boolean): WorkspaceGap | null {
+  if (r.harness === "claude") return r.helperVersion !== null && olderVersion(r.helperVersion, WORKSPACE_HELPER) ? "version" : null;
+  if (r.harness !== "codex") return "harness";
+  if (!codexWorkspaces) return "codex-off";
+  return r.helperVersion === null || olderVersion(r.helperVersion, CODEX_WORKSPACE_HELPER) ? "version" : null;
+}
+
+/** Whether a runner of the snapshot takes workspace calls (workspaceGap). */
+export const takesWorkspaces = (s: RunnerSnapshot, r: Pick<RunnerRow, "harness" | "helperVersion">): boolean => workspaceGap(r, s.codexWorkspaces) === null;
+
+/** Whether a runner's harness and helper run the call: any runner for one without a workspace, else takesWorkspaces. */
+export const runsCall = (s: RunnerSnapshot, r: Pick<RunnerRow, "harness" | "helperVersion">, c: { workspace?: boolean }): boolean => !c.workspace || takesWorkspaces(s, r);
+
+/** What a runner with a gap needs before it takes workspace calls, for the reasons shown to people. `r` names the harness. */
+export const workspaceNeeds = (gap: WorkspaceGap, r: Pick<RunnerRow, "harness">): string =>
+  gap === "version" ? `needs Task Runner ${r.harness === "codex" ? CODEX_WORKSPACE_HELPER : WORKSPACE_HELPER} or newer`
+  : gap === "codex-off" ? "runs Codex, which takes no pull request or issue work now (setting codex_workspaces)"
+  : "runs no harness that takes pull request or issue work";
 
 /** The calls a runner runs at once in its slots: the slots it reported (the fast lane not counted) up to its Max calls at once (`max`). */
 export const slotsLimitOf = (r: Pick<RunnerRow, "slots" | "maxCalls">, max = true): number => {

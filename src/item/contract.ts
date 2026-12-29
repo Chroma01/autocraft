@@ -311,10 +311,11 @@ export type CiWait = WaitBase<"ci", {
  * Why a runner wait waits: `busy` means no slot of a ready runner is free; `at-limit` that its runners have free slots but their
  * own Max calls at once are used up (by calls, and by claimed runs that will make one); `reserved` that its runners report free
  * slots, but runs already bound to them that have no call yet will take them; `no-model` that the runner offers no accepted model
- * of a tier the task needs; `version` that its claude runners are too old for workspace sessions. No `why`: a runner that may take
+ * of a tier the task needs; `version` that its runners are too old for workspace sessions; `codex-off`
+ * that its runners run Codex, which takes none now (setting codex_workspaces). No `why`: a runner that may take
  * the task has room, and the task waits for its claim.
  */
-export type RunnerWhy = "offline" | "busy" | "at-limit" | "reserved" | "quota-held" | "login-refresh" | "not-ready" | "no-model" | "version" | "not-opted-in" | "manual-only";
+export type RunnerWhy = "offline" | "busy" | "at-limit" | "reserved" | "quota-held" | "login-refresh" | "not-ready" | "no-model" | "version" | "codex-off" | "not-opted-in" | "manual-only";
 /**
  * `shared`: shared runners are tried first and are full; `login`'s runner is the fallback. `sharedAtLimit`: one of them is held by
  * its own Max calls at once, not by its slots; `sharedHeld`: none is, but one has free slots that runs bound to it will take.

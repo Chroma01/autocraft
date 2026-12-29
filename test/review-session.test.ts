@@ -10,7 +10,9 @@ import type { TurnAs } from "../src/task/session.ts";
 import { reviewPasses } from "../src/task/review/variant.ts";
 import { ITEM_PATH } from "../src/task/review/reviewers.ts";
 import { workspaceCallBundle } from "../src/build/workspace-call.ts";
+import { forHarness } from "../src/remote/calls.ts";
 import { REVIEW_TOOLS } from "../src/build/workspace-tool-specs.ts";
+import { LENS_TEXT } from "../src/prompts/tasks.ts";
 import { testDatabase } from "./test-db.ts";
 
 const hunk = (path: string, n: number): string => `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1,0 +1,${n} @@\n${"+let x = 1;\n".repeat(n)}`;
@@ -56,8 +58,14 @@ test("a large full review plans one session call with its reviewers, and the cal
 
     const { bundle } = workspaceCallBundle({
       workspaceId: 1, promptId: as.promptId, promptVersion: "1", model: as.model, tier: "top", effort: "high", stdin: plan.prompt, system: "SYSTEM", timeoutSeconds: 600,
-      maxTurns: as.maxTurns ?? 200, items: [{ repo: "demo", number: 9 }], servers: ["items"], tools: REVIEW_TOOLS, agents,
+      maxTurns: as.maxTurns ?? 200, items: [{ repo: "demo", number: 9 }], servers: ["items"], tools: REVIEW_TOOLS, agents, withoutSubagents: as.withoutSubagents,
     });
+    // Codex starts no subagents: the reviewers' part gives way to the same plan and lenses, done by the session itself.
+    const codex = forHarness(bundle, "codex").stdin;
+    assert.doesNotMatch(codex, /Agent tool|subagent|reviewer-(sonnet|haiku)/);
+    for (const p of placed.filter((x) => x.endsWith(".diff"))) assert.ok(codex.includes(p), `the plan names area diff ${p}`);
+    assert.ok(codex.includes(LENS_TEXT.lifecycle), "with each lens's instructions");
+    assert.equal(forHarness(bundle, "claude").stdin, plan.prompt);
     const args = bundle.hints.claude!.args;
     const after = (flag: string): string | undefined => args[args.indexOf(flag) + 1];
     assert.equal(after("--tools"), "Agent", "the Agent tool is the only built-in tool");

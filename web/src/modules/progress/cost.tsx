@@ -4,6 +4,7 @@ import { t } from "../../../../src/i18n/index.ts";
 import { useQuery } from "../../api/client";
 import type { CostResponse, RatesResponse, SpendTotals } from "../../api/v2";
 import { num } from "../../lib/format";
+import { modelLabel } from "../../lib/modelLabel";
 import { ErrorLine } from "../../ui/atoms/ErrorLine";
 import { Pending } from "../../ui/atoms/Pending";
 import { Th } from "../../ui/atoms/Th";
@@ -68,7 +69,7 @@ type Split = "step" | "model";
 /** Spend per UTC day, stacked by step or by model: the four with the most spend in the period get a colour each, the rest share one. */
 function SpendPerDay({ c }: { c: CostResponse }) {
   const [by, setBy] = useState<Split>("step");
-  const totals = by === "step" ? c.steps.map((s) => ({ key: s.step, label: s.title, usd: s.usd })) : c.models.map((m) => ({ key: m.model, label: m.model, usd: m.usd }));
+  const totals = by === "step" ? c.steps.map((s) => ({ key: s.step, label: s.title, usd: s.usd })) : c.models.map((m) => ({ key: m.model, label: modelLabel(m.model), usd: m.usd }));
   const shares = (d: CostResponse["perDay"][number]) => (by === "step" ? d.steps.map((x) => ({ key: x.step, usd: x.usd })) : d.models.map((x) => ({ key: x.model, usd: x.usd })));
   const top = totals.filter((s) => s.usd > 0).slice(0, SERIES.length);
   const topKeys = top.map((s) => s.key);
@@ -188,7 +189,7 @@ type Group = "model" | "step" | "repo";
 
 function SpendBy({ c }: { c: CostResponse }) {
   const [group, setGroup] = useState<Group>("model");
-  const rows = group === "model" ? c.models.map((m) => ({ key: m.model, name: m.model, s: m }))
+  const rows = group === "model" ? c.models.map((m) => ({ key: m.model, name: modelLabel(m.model), s: m }))
     : group === "step" ? c.steps.map((s) => ({ key: s.step, name: s.title, s }))
     : c.repos.map((r) => ({ key: r.repo ?? "", name: r.repo ?? t("No repo"), s: r }));
   const head = { model: t("Model"), step: t("Step"), repo: t("Repo") }[group];

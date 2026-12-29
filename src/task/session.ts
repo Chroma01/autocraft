@@ -46,7 +46,7 @@ import { wholeReplyJson } from "../core/reply-json.ts";
 import { InfraError, infraLayerOf } from "../effects/infra.ts";
 import { ITEM_SERVER } from "../itemtools/index.ts";
 import { relatedStatements } from "../memory/retrieve.ts";
-import { tierOfModel } from "../remote/mode.ts";
+import { familyOf, tierOfModel } from "../remote/mode.ts";
 import type { Tier } from "../remote/protocol.ts";
 import { cachedDiff, gh, ghDiff, type DiffResult } from "./review/diff.ts";
 import { baseRefOf } from "./review/base-ref.ts";
@@ -148,13 +148,14 @@ export type TurnRequest = {
 };
 /**
  * A turn's prompt in place of its task's: a registered task prompt, one of its models, an effort (the prompt's when absent), and
- * the harness turns the call may take (TURN_CALL.maxTurns when absent), and the subagents it may start (WorkspaceCallRequest.agents).
+ * the harness turns the call may take (TURN_CALL.maxTurns when absent), and the subagents it may start, with what a harness without
+ * them reads instead (WorkspaceCallRequest.agents, withoutSubagents).
  */
-export type TurnAs = { promptId: TaskPromptId; model: string; effort?: SessionPrompt["effort"]; maxTurns?: number; agents?: WorkspaceCallRequest["agents"] };
+export type TurnAs = { promptId: TaskPromptId; model: string; effort?: SessionPrompt["effort"]; maxTurns?: number; agents?: WorkspaceCallRequest["agents"]; withoutSubagents?: WorkspaceCallRequest["withoutSubagents"] };
 /** Where a run's last call is: `open` (queued, leased, or answered and unread), `read` (its reply was read), or `ended` (failed or gone). */
 export type EarlierCall = "open" | "read" | "ended";
 /**
- * A turn's reply: the report, or null with why the reply was not one; `model`: the model the turn ran on. `stopped`: the helper
+ * A turn's reply: the report, or null with why the reply was not one; `model`: the model the turn ran on. `cost`: null when the harness reported none. `stopped`: the helper
  * ended the turn before its reply, at a progress limit or a cut (TurnStopLimit), with the model's last text; the report is then null.
  * `cost`: what the turn's call reported, in USD; null when it reported none (a stopped turn: its tokens stay on its agent run).
  */
@@ -2000,7 +2001,7 @@ export async function turnCallRequest(db: Db, p: SessionPrompt, o: TurnRequest, 
     // Task Runner may lease them, and without the consumer tools, which read other repos than the review's public one.
     servers: [ITEM_SERVER, ...(o.reference && !o.task.restricted ? [REFERENCE_SERVER] : []), ...(o.consumers && !o.task.restricted ? [CONSUMERS_SERVER] : [])], keepSession: true, itemSession: true, forLogin: login, boundSlot: !own && !interactive, maxAttempts: 2,
     ...(o.task.restricted && { restricted: true }),
-    ...(parent !== null && { parentId: Number(parent) }), ...(tools && { tools }), ...(gatedTask(o.task) && { writersOnly: true }), ...(o.as?.agents && { agents: o.as.agents }),
+    ...(parent !== null && { parentId: Number(parent) }), ...(tools && { tools }), ...(gatedTask(o.task) && { writersOnly: true }), ...(o.as?.agents && { agents: o.as.agents }), ...(o.as?.withoutSubagents && { withoutSubagents: o.as.withoutSubagents }),
     ...(o.reference && !o.task.restricted && { referenceRepo: o.task.item.repo }), ...(o.sibling && { sibling: true }),
   };
 }
@@ -2114,9 +2115,13 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
       }
     } else {
       // A resume the run's runner could never take (another login's session, a removed credential, a session past the runner's
-      // keep) starts a fresh session at once instead of waiting in the queue first.
+      // keep, a runner that now runs another harness or takes no workspace calls) starts a fresh session at once instead of waiting in the queue first.
       const now = Date.now();
-      const refusal = o.resume === null ? null : resumeRefusal((await loadSessionParents(db, [Number(o.resume)], now)).get(Number(o.resume)), login, now);
+      let refusal: string | null = null;
+      if (o.resume !== null) {
+        const [parents, cfg] = await db.together(() => Promise.all([loadSessionParents(db, [Number(o.resume)], now), readConfig(db, [SETTINGS.codexWorkspaces.name])]));
+        refusal = resumeRefusal(parents.get(Number(o.resume)), login, now, cfg.codexWorkspaces);
+      }
       // A report asked again of a session the runner cannot resume is lost with it: a fresh call would hold neither the task nor the report.
       if (refusal !== null && o.askAgain) throw new InfraError("runner", `${REPORT_LOST} the session of call ${o.resume} cannot be resumed (${refusal}); the task tries again`);
       if (refusal !== null && o.noFresh) throw new InfraError("runner", `the session of call ${o.resume} cannot be resumed (${refusal}), and the follow-up starts no fresh session`);
@@ -2155,7 +2160,9 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
     throw new InfraError("call", `call ${id} failed: ${out.error.slice(0, 300)}`);
   }
   const parsed = parseReport(out.text);
-  return { callId: String(id), cost: out.costUsd ?? 0, model: p.model, ...("report" in parsed ? { report: parsed.report } : { report: null, error: parsed.error }), ended: out };
+  // The prompt's own name for a model of its family, else the model that ran (a Codex Task Runner's); a harness that reports no cost leaves it unreported.
+  const model = out.model && familyOf(out.model, [p.model]) === null ? out.model : p.model;
+  return { callId: String(id), cost: out.costUsd, model, ...("report" in parsed ? { report: parsed.report } : { report: null, error: parsed.error }), ended: out };
 }
 
 export const sessionDeps: SessionDeps = { turn: async (o) => await turnCall(o.db, await itemSessionPrompt(o.db, o.task, o.as, o.toolchains, o.toolchain), o), turnChecksTask: true };

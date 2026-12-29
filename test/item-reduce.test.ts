@@ -1674,7 +1674,7 @@ test("a woken wait's narrow check agrees with next() over the full facts while i
   });
   const aheadOf = (r: RunnerRow): AheadView => ({
     view: {
-      snapshot: { at: NOW_MS, runners: [r], settings: new Map(), cooled: new Map(), denied: new Set(), leasedByLogin: new Map([[r.login, { leased: r.leased, interactive: 0, bound: 0, asks: 0 }]]), started: { live: [], prs: [] } },
+      snapshot: { at: NOW_MS, runners: [r], settings: new Map(), cooled: new Map(), denied: new Set(), leasedByLogin: new Map([[r.login, { leased: r.leased, interactive: 0, bound: 0, asks: 0 }]]), started: { live: [], prs: [] }, codexWorkspaces: true },
       accepted: { top: ["opus"], mid: ["sonnet"], small: ["haiku"] }, pending: new Map(), interactivePending: new Map(), now: NOW_MS,
     },
     order: [],

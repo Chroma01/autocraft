@@ -8,6 +8,7 @@ import { TRAIN_NAME } from "../../../../src/core/scope.ts";
 import { useQuery } from "../../api/client";
 import type { OverviewCount, OverviewOldest, OverviewRebuildReason, OverviewResponse, OverviewSlots, OverviewWaitKind } from "../../api/v2";
 import { num, span } from "../../lib/format";
+import { harnessLabel } from "../../lib/modelLabel";
 import type { ViewProps } from "../../registry/types";
 import { Pending } from "../../ui/atoms/Pending";
 import { TimeAgo } from "../../ui/atoms/TimeAgo";
@@ -98,7 +99,7 @@ function Capacity({ c }: { c: OverviewResponse["capacity"] }) {
           <Sub>{t("By model family")}</Sub>
           <Facts>
             {c.families.map((f) => (
-              <Row key={f.harness} label={`${f.harness} · ${t("{n} Task Runners", { n: f.runners })}`} sub={t("{now} in use now · {h} last hour · {d} last 24 hours", { now: num(f.busy), h: avg(f.avg1h), d: avg(f.avg24h) })}>
+              <Row key={f.harness} label={`${harnessLabel(f.harness)} · ${t("{n} Task Runners", { n: f.runners })}`} sub={t("{now} in use now · {h} last hour · {d} last 24 hours", { now: num(f.busy), h: avg(f.avg1h), d: avg(f.avg24h) })}>
                 <span className="num font-semibold">{t("{n} slots", { n: num(f.total) })}</span>
               </Row>
             ))}

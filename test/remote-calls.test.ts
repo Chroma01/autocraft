@@ -844,13 +844,15 @@ describe("user-local remote calls", async () => {
 
   test("a resume is refused before it is queued when its runner could never take it", () => {
     const now = Date.now();
-    const parent = { id: 7, state: "done" as const, sessionId: "s1", userLogin: "bob", tokenId: 3, endedAt: now - 60_000, tokenLive: true };
-    assert.equal(resumeRefusal(parent, "Bob", now), null, "a recent session of the same login");
+    const parent = { id: 7, state: "done" as const, sessionId: "s1", harness: "codex", userLogin: "bob", tokenId: 3, endedAt: now - 60_000, tokenLive: true, runner: { harness: "codex", helperVersion: "1.17.0" } };
+    assert.equal(resumeRefusal(parent, "Bob", now, true), null, "a recent session of the same login");
     for (const [why, p] of [
       ["another login", { ...parent, userLogin: "alice" }], ["past the runner's session keep", { ...parent, endedAt: now - HELPER_SESSION_TTL_MS }],
       ["a removed credential", { ...parent, tokenLive: false }], ["a failed parent", { ...parent, state: "failed" as const }], ["no harness session", { ...parent, sessionId: null }],
-    ] as const) assert.notEqual(resumeRefusal(p, "bob", now), null, why);
-    assert.notEqual(resumeRefusal(undefined, "bob", now), null, "a parent that is gone");
+      ["a runner that now runs another harness", { ...parent, runner: { harness: "claude", helperVersion: "1.17.0" } }],
+    ] as const) assert.notEqual(resumeRefusal(p, "bob", now, true), null, why);
+    assert.notEqual(resumeRefusal(undefined, "bob", now, true), null, "a parent that is gone");
+    assert.notEqual(resumeRefusal(parent, "bob", now, false), null, "a Codex session while Codex takes no workspace calls");
   });
 
   test("each Task Runner of one user has room and leases up to its own Max calls at once", async () => {
