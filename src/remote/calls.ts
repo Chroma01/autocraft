@@ -693,6 +693,9 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
         const room = claim.maxTimeoutSeconds === undefined ? null : claim.maxTimeoutSeconds * 1000 - (now - nowMs);
         const cut = room !== null && r.timeoutMs > room;
         if (cut && room < LOGIN_CUT_MIN_MS) { tooLong++; continue; }
+        // leaseOne decides with the setting as it is then; this spares it reading a bundle for each call the runner cannot take.
+        const gap = r.workspace && r.parent_id === null ? workspaceGap(claim, w.view.snapshot.codexWorkspaces) : null;
+        if (gap) { unable++; needs = workspaceNeeds(gap, claim); continue; }
         const got = await leaseOne(db, caller, claim, r, cut ? Math.floor(room / 1000) * 1000 : null, {
           perRunner: lane || own ? null : r.parent_id !== null ? max + 1 : max, interactive: lane ? slots : null,
         }, started, started || took ? tierTokens(w.view, r.tier) : null, !fast && !own && !lane && f.idle, live);
@@ -769,6 +772,9 @@ async function withdrawLostSessions(db: Db, caller: Caller, sessionIds: readonly
   });
   if (lost.length) await runners.withdrawCalls(db, lost.map((r) => ({ id: r.id, reason: `${runners.SESSION_FALLBACK_PREFIX}the Task Runner no longer holds the session of call ${r.parent_id}` })), { states: ["queued"], now: nowMs });
 }
+
+/** A model id as harnesses and providers write one. A reply that names its model any other way is recorded under its family. */
+const MODEL_ID = /^[\w.:/@[\]-]{1,100}$/;
 
 /** Two renewal times this close are one renewal: a later claim of the same login names its room a little differently. */
 const RENEWAL_SAME_MS = 60_000;
@@ -1057,7 +1063,7 @@ export async function submitCall(db: Db, secret: string | undefined, raw: unknow
     const reported = { ...(usage ?? usageOf({})!), ...(Object.keys(byModel).length > 0 && { byModel }), ...(costUsd !== null && { costUsd }) };
     // The lease can end between the check above and this write (another process expired it): then the reply is not taken.
     const r = await runners.submitLease(db, l, {
-      reply: unrooted(s.text, l.root), model: s.model, usage: ownUsage(reported, base, { sessionId, reply: true, totals: sessionTotals(base?.harness ?? null, s) }),
+      reply: unrooted(s.text, l.root), model: MODEL_ID.test(s.model) ? s.model : family, usage: ownUsage(reported, base, { sessionId, reply: true, totals: sessionTotals(base?.harness ?? null, s) }),
       turns, sessionId, tools, durationMs: duration,
     }, nowMs);
     if (r.accepted) await keep("done");
@@ -1183,7 +1189,7 @@ export type Outcome =
   /** `byModel`: tokens per model id as the helper reported them (subagents included), when it did. `costUsd`: the harness's cost of the whole call, when it reported one. */
   | { state: "done"; text: string; usage: Usage; byModel: Record<string, { input: number; output: number; cacheRead: number; cacheWrite: number }> | null; costUsd: number | null; turns: number | null; sessionId: string | null; runId: number | null; /** The model id its Task Runner reported, when it did. */ model?: string | null }
   /** `stop`: the run ended at a progress limit (Submit.limit) or, for an item session's turn, at a turn or login cut, with the model's last text. */
-  | { state: "failed"; error: string; tokens: { input: number; output: number; cacheRead: number; cacheWrite: number } | null; runId: number | null; stop?: CallStop }
+  | { state: "failed"; error: string; tokens: { input: number; output: number; cacheRead: number; cacheWrite: number } | null; runId: number | null; stop?: CallStop; /** With `stop`: the model that ran. */ model?: string | null }
   /**
    * A follow-up turn that the session's helper did not take in time (STICKY_MS, STICKY_CAP_MS) or can no longer take
    * (withdrawLostSessions): it was withdrawn as a fallback (SESSION_FALLBACK_PREFIX), and `why` says why.
@@ -1573,7 +1579,7 @@ export function callEnd(r: PollRow | null): CallEnd | null {
   if (r.error?.startsWith(runners.ITEM_WITHDRAWN_PREFIX)) return { state: "withdrawn", error: r.error };
   if (r.error?.startsWith(runners.SESSION_FALLBACK_PREFIX)) return { state: "unclaimed", why: r.error.slice(runners.SESSION_FALLBACK_PREFIX.length) };
   const stop = r.stop ? parseJson(r.stop) as CallStop : null;
-  return { state: "failed", error: r.error ?? "failed", tokens: r.usage ? storedTokens(parseJson(r.usage)) : null, runId: r.runId, ...(stop?.limit && { stop }) };
+  return { state: "failed", error: r.error ?? "failed", tokens: r.usage ? storedTokens(parseJson(r.usage)) : null, runId: r.runId, ...(stop?.limit && { stop, model: r.reportedModel }) };
 }
 
 /**

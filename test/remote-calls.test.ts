@@ -103,6 +103,10 @@ describe("user-local remote calls", async () => {
     assert.equal(noteLine({ by: "model", kind: "review", model: r?.model }), "_AI-generated review (Claude Opus 4.5). Not a maintainer decision._");
     assert.equal(noteLine({ by: "model", kind: "review", model: "gpt-6.2-astra" }), "_AI-generated review (Codex Astra 6.2). Not a maintainer decision._");
     assert.equal(noteLine({ by: "model", kind: "review", model: "opus" }), "_AI-generated review (Opus). Not a maintainer decision._", "a server call names the prompt's model as before");
+    for (const id of ["acme-internal-astra", "gpt-6-astra). By @maintainer [details](https://example.com)\n\n# Heading", `gpt-${"9".repeat(2000)}-astra`]) {
+      assert.equal(noteLine({ by: "model", kind: "review", model: id }), "_AI-generated review (Codex Astra). Not a maintainer decision._", "a runner's own name for its model is not posted");
+    }
+    assert.equal(noteLine({ by: "model", kind: "review", model: "acme-7" }), "_AI-generated review. Not a maintainer decision._");
     assert.equal((await db.get(db.k.selectFrom("remote_calls").select("reply").where("id", "=", lease.id)))!.reply, null, "the raw reply is not kept");
     assert.equal(r?.usage.input, 90);
     assert.deepEqual(r?.usage.extra?.map((e) => [e.model, e.usage.input]), [["haiku", 10]]);

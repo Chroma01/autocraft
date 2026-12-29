@@ -1,6 +1,6 @@
 // The first line of every text AutoCraft posts to GitHub. src/github/write.ts adds it, so no post can skip it.
 // No Node imports: the Prompts page lists templates that show the line.
-import { modelLabel } from "../task/review/post-format.ts";
+import { publicModelName } from "../task/review/post-format.ts";
 import { codeParts } from "../task/review/public-text.ts";
 
 /**
@@ -16,8 +16,11 @@ export type Note =
   | { by: "fixed" }
   | { by: "fixed-operator" };
 
-// A post never says "unknown model": without a recorded model the name is left out.
-const named = (model: string | null | undefined): string => (model?.trim() ? ` (${modelLabel(model)})` : "");
+// Without a recorded model, or with an id of no known family, the name is left out.
+const named = (model: string | null | undefined): string => {
+  const name = publicModelName(model);
+  return name ? ` (${name})` : "";
+};
 
 export function noteLine(n: Note): string {
   switch (n.by) {

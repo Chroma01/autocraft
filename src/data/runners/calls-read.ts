@@ -136,7 +136,7 @@ export async function loadCallPolls(db: Db, ids: number[], nowMs: number): Promi
     // The reply only of a done call: it is up to 4 MB and every poll would carry it.
     q.all(q.k.selectFrom("main.remote_calls").select((eb) => ["id", "state", eb.case().when("state", "=", "done").then(eb.ref("reply")).end().as("reply"), "error", "progress", "run_id", "leased_at", "attempt", "consumed_at", "usage", "turns", "session_id", "stop",
       "parent_id", "queued_ms", "queued_since", "since", "prompt_id", "tier", "items", "repo", "repos", "room_seen_at", "refused_token", "ended_at",
-      eb.case().when("state", "=", "done").then(schemaEb(eb).selectFrom("main.agent_runs as ar").select("ar.reported_model").where("ar.id", "=", ref<number>("remote_calls.run_id"))).end().as("reported_model")])
+      eb.case().when(eb.or([eb("state", "=", "done"), eb("stop", "is not", null)])).then(schemaEb(eb).selectFrom("main.agent_runs as ar").select("ar.reported_model").where("ar.id", "=", ref<number>("remote_calls.run_id"))).end().as("reported_model")])
       .where(inList(db, "id", ids, "bigint"))),
     q.get(q.k.selectFrom("main.remote_liveness").select(["alive_at", "since"]).where("id", "=", 1)),
     q.all(q.k.selectFrom("main.remote_calls").select("id").where(inList(db, "id", ids, "bigint")).where((eb) => lostLeaseExpr(db, eb, nowMs))),
