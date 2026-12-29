@@ -18,11 +18,12 @@ import { loadItems, loadRepos } from "../data/mirror/index.ts";
 import { guardRepo, liveOf, type GuardedRepo, type Live } from "../github/guard.ts";
 import { ghCloseCarried, ghClosePr, ghOpenPr, httpStatus, pushCarryBranch, type Writer } from "../github/write.ts";
 import { forkOf } from "../github/fork.ts";
+import { isRateLimited } from "../github/unsent.ts";
 import { ownPrSelect } from "../github/adopt.ts";
 import { pipelineActor } from "../github/pipeline-account.ts";
-import { exec as realExec, fixupDir, Git, type Exec, type ExecResult } from "../github/git.ts";
+import { exec as realExec, failReason, fixupDir, Git, type Exec, type ExecResult } from "../github/git.ts";
 import { Client, ONE_QUERY, writeItemNode, type Querier } from "../mirror.ts";
-import { ownerOf, slugOf } from "../owners.ts";
+import { ghNameOf, ghRepo, ownerOf, slugOf } from "../owners.ts";
 import { emit } from "./events.ts";
 
 type CarryEffect = Extract<Effect, { kind: "carry-pr" }>;
@@ -244,7 +245,8 @@ export async function writeCarry(db: Db, e: CarryEffect, effect: EffectRow, d: C
     }
     return opened;
   } catch (x) {
-    if (last) await unwind(`the carry failed: ${x instanceof Error ? x.message : String(x)}`, made);
+    // A rate limit counts no try: the outbox keeps the row pending and the carry goes on with the PR it opened, so nothing unwinds.
+    if (last && !isRateLimited(x)) await unwind(`the carry failed: ${x instanceof Error ? x.message : String(x)}`, made);
     throw x;
   }
 }
@@ -258,10 +260,10 @@ export function carryWriters(deps?: Partial<CarryDeps>): Pick<EffectWriters, "ca
 // ---- GitHub ---------------------------------------------------------------------------------------------------------------
 
 const oneLine = (s: string): string => s.replace(/\s+/g, " ").trim().slice(0, 300);
-const PR_URL = /^https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]+\/pull\/(\d+)$/;
+export const PR_URL = /^https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]+\/pull\/(\d+)$/;
 
 /** A failed write: GitHub's refusal is final, anything else is retried by the outbox. */
-function failed(what: string, r: ExecResult): Error {
+export function failed(what: string, r: ExecResult): Error {
   const why = `${what}: ${oneLine(r.stderr || r.stdout) || `exit code ${r.code}`}`;
   const status = httpStatus(r);
   return status !== null && status >= 400 && status < 500 && status !== 429 ? new Error(why) : new InfraError("github", why);
@@ -271,7 +273,7 @@ function failed(what: string, r: ExecResult): Error {
  * The repo grant of the PR's merge, which the carry serves: it passes the switches while a person started or approved the PR.
  * `orOwn`: a read that also serves closing AutoCraft's own carrying PR falls back to the close-own grant, which passes them always.
  */
-async function grantOf(db: Db, item: ItemKey, o: { orOwn?: true } = {}): Promise<GuardedRepo> {
+export async function grantOf(db: Db, item: ItemKey, o: { orOwn?: true } = {}): Promise<GuardedRepo> {
   const row = await loadItemRow(db, item);
   const g = await guardRepo(db, item.repo, "merge", "pipeline", undefined, { members: [{ ok: !!row && startedByPerson(row) }] });
   if (!("refused" in g)) return g;
@@ -281,17 +283,29 @@ async function grantOf(db: Db, item: ItemKey, o: { orOwn?: true } = {}): Promise
 }
 
 /** The close-own grant, or null when refused. */
-async function ownGrant(db: Db, repo: string): Promise<GuardedRepo | null> {
+export async function ownGrant(db: Db, repo: string): Promise<GuardedRepo | null> {
   const g = await guardRepo(db, repo, "close-own", "pipeline");
   return "refused" in g ? null : g;
 }
 
 /** The commit `branch` of `remote` (owner/name) points at, or null when it does not exist. */
-async function branchAt(run: Exec, remote: string, branch: string): Promise<string | null> {
+export async function branchAt(run: Exec, remote: string, branch: string): Promise<string | null> {
   const r = await run("gh", ["api", `repos/${remote}/git/ref/heads/${branch}`, "--jq", ".object.sha"]);
   if (r.code === 0) return r.stdout.trim() || null;
   if (httpStatus(r) === 404) return null;
   throw failed(`${remote}: the branch ${branch} could not be read`, r);
+}
+
+/** The files the commits of `head` change since their merge base with the default branch `main` at `mainHead`; git only, both commits are in the clone. */
+export async function changedFrom(git: Pick<Git, "git">, item: ItemKey, o: { mainHead: string; main: string; head: string }): Promise<string[]> {
+  const { mainHead, main, head } = o;
+  const base = await git.git(["merge-base", mainHead, head]);
+  // A merge-base killed at its time limit also exits 1 with no output: it reaches the infra error below, not this one.
+  if (base.code === 1 && !base.signal && !base.stdout.trim()) throw new Error(`${itemId(item)}: the head ${short(head)} has no merge base with ${main}`);
+  if (base.code !== 0) throw new InfraError("github", `${itemId(item)}: git merge-base failed: ${failReason(base)}`);
+  const diff = await git.git(["diff", "--no-renames", "--name-only", "-z", base.stdout.trim(), head]);
+  if (diff.code !== 0) throw new InfraError("github", `${itemId(item)}: git diff failed: ${oneLine(diff.stderr) || `exit code ${diff.code}`}`);
+  return diff.stdout.split("\0").filter(Boolean);
 }
 
 /** GitHub through src/github/write.ts: the head is fetched into the cached bare clone and pushed to AutoCraft's own branch. */
@@ -299,7 +313,7 @@ export function githubOf(o: { exec?: Exec; root?: string; querier?: () => Querie
   const run = o.exec ?? realExec;
   const root = o.root ?? fixupDir();
   let client: Querier | undefined;
-  const querier = o.querier ?? (() => (client ??= new Client(1000)));
+  const querier = o.querier ?? (() => (client ??= new Client(1000, undefined, { waits: false })));
   const liveFor = o.live ?? ((db: Db) => liveOf(db, querier()));
   const w = (db: Db): Writer => ({ db, login: "carry" });
   /** AutoCraft's remote for the repo's branches (the base repository on the app identity) and its owner. */
@@ -310,7 +324,7 @@ export function githubOf(o: { exec?: Exec; root?: string; querier?: () => Querie
   const gitOf = async (repo: string, head: string, item: ItemKey): Promise<Git> => {
     const git = new Git(run, root, repo);
     await git.init();
-    if (!(await git.fetchCommit(ownerOf(repo), repo, head))) throw new InfraError("github", `${itemId(item)}: the head ${short(head)} could not be fetched`);
+    if (!(await git.fetchCommit(ownerOf(repo), ghNameOf(repo), head))) throw new InfraError("github", `${itemId(item)}: the head ${short(head)} could not be fetched`);
     return git;
   };
   const list = async (db: Db, item: ItemKey, branch: string): Promise<{ pr: CarryOpened; head: string }[]> => {
@@ -339,16 +353,11 @@ export function githubOf(o: { exec?: Exec; root?: string; querier?: () => Querie
       // A failed fetch or git read is retried; only a head with no merge base with the default branch is the head's own.
       let mainHead: string;
       try {
-        mainHead = await git.fetchBase(ownerOf(repo), repo, main);
+        mainHead = await git.fetchBase(ownerOf(repo), ghNameOf(repo), main);
       } catch (x) {
         throw x instanceof InfraError ? x : new InfraError("github", `${itemId(item)}: ${main} could not be fetched: ${x instanceof Error ? x.message : String(x)}`);
       }
-      const base = await git.git(["merge-base", mainHead, head]);
-      if (base.code === 1 && !base.stdout.trim()) throw new Error(`${itemId(item)}: the head ${short(head)} has no merge base with ${main}`);
-      if (base.code !== 0) throw new InfraError("github", `${itemId(item)}: git merge-base failed: ${oneLine(base.stderr) || `exit code ${base.code}`}`);
-      const diff = await git.git(["diff", "--no-renames", "--name-only", "-z", base.stdout.trim(), head]);
-      if (diff.code !== 0) throw new InfraError("github", `${itemId(item)}: git diff failed: ${oneLine(diff.stderr) || `exit code ${diff.code}`}`);
-      return diff.stdout.split("\0").filter(Boolean);
+      return await changedFrom(git, item, { mainHead, main, head });
     },
 
     openOn: list,
@@ -383,7 +392,7 @@ export function githubOf(o: { exec?: Exec; root?: string; querier?: () => Querie
       const has = async () => !!(await loadItems(db, [pr], "pr")).get(itemId(pr))?.head_oid;
       if (await has()) return true;
       const sentAt = new Date();
-      const data = await querier().query(ONE_QUERY, { owner: ownerOf(pr.repo), name: pr.repo, number: pr.number }) as { repository?: { issueOrPullRequest?: Parameters<typeof writeItemNode>[2] } };
+      const data = await querier().query(ONE_QUERY, { ...ghRepo(pr.repo), number: pr.number }) as { repository?: { issueOrPullRequest?: Parameters<typeof writeItemNode>[2] } };
       await writeItemNode(db, pr.repo, data.repository?.issueOrPullRequest, sentAt);
       return await has();
     },

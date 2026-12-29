@@ -1,17 +1,32 @@
-// Query-count records (M07 jobs).
+// Query-count records (M07 jobs) and the per-path minute records (db_stats, src/db/path-meter.ts).
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
-import type { StatRow, StepQueryStat } from "./types.ts";
+import type { JobTripsRow, PathStatRow, StatRow, StepQueryStat } from "./types.ts";
 
-/** `INSERT ... ON CONFLICT (scope, minute) DO UPDATE` adding to the counters; the runner flushes once a minute, unmetered. Rows of one scope and minute are added up first. */
+/** The columns addStats keeps at their largest value instead of adding up. */
+const LARGEST = ["queue_p95_ms", "queue_oldest_ms", "loop_use", "idle_rtt_ms"] as const;
+
+/**
+ * `INSERT ... ON CONFLICT (scope, minute) DO UPDATE` adding to the counters (statements, round trips, ms, calls, units) and keeping the
+ * largest queue ages and process readings; each process flushes once a minute, unmetered (src/db/path-meter.ts). Rows of one scope
+ * and minute are merged first, so one flush is one statement up to BATCH_ROWS rows.
+ */
 export async function addStats(db: Db, rows: StatRow[]): Promise<void> {
   if (!rows.length) return;
   const q = queryDb(db);
-  const merged = new Map<string, StatRow>();
+  const merged = new Map<string, Required<StatRow>>();
   for (const r of rows) {
     const k = `${r.scope}\0${r.minute}`, m = merged.get(k);
-    if (m) { m.statements += r.statements; m.round_trips += r.round_trips; m.ms += r.ms; m.calls += r.calls; } else merged.set(k, { ...r });
+    const full: Required<StatRow> = { units: 0, queue_p95_ms: 0, queue_oldest_ms: 0, loop_use: 0, idle_rtt_ms: 0, ...r };
+    for (const c of LARGEST) full[c] = Math.max(0, Math.round(full[c]));
+    full.ms = Math.round(full.ms);
+    if (!m) {
+      merged.set(k, full);
+      continue;
+    }
+    m.statements += full.statements; m.round_trips += full.round_trips; m.ms += full.ms; m.calls += full.calls; m.units += full.units;
+    for (const c of LARGEST) m[c] = Math.max(m[c], full[c]);
   }
   const parts = kx.batches([...merged.values()]);
   const write = async () => {
@@ -19,10 +34,43 @@ export async function addStats(db: Db, rows: StatRow[]): Promise<void> {
       await q.run(q.k.insertInto("db_stats").values(part).onConflict((oc) => oc.columns(["scope", "minute"]).doUpdateSet((eb) => ({
         statements: eb("db_stats.statements", "+", eb.ref("excluded.statements")), round_trips: eb("db_stats.round_trips", "+", eb.ref("excluded.round_trips")),
         ms: eb("db_stats.ms", "+", eb.ref("excluded.ms")), calls: eb("db_stats.calls", "+", eb.ref("excluded.calls")),
+        units: eb("db_stats.units", "+", eb.ref("excluded.units")),
+        queue_p95_ms: kx.greatest(db, [eb.ref("db_stats.queue_p95_ms"), eb.ref("excluded.queue_p95_ms")]).$castTo<number>(),
+        queue_oldest_ms: kx.greatest(db, [eb.ref("db_stats.queue_oldest_ms"), eb.ref("excluded.queue_oldest_ms")]).$castTo<number>(),
+        loop_use: kx.greatest(db, [eb.ref("db_stats.loop_use"), eb.ref("excluded.loop_use")]).$castTo<number>(),
+        idle_rtt_ms: kx.greatest(db, [eb.ref("db_stats.idle_rtt_ms"), eb.ref("excluded.idle_rtt_ms")]).$castTo<number>(),
       }))));
     }
   };
   if (parts.length === 1) await write(); else await db.write(write);
+}
+
+/**
+ * The db_stats rows of the minutes at or after `since` (`YYYY-MM-DDTHH:MM`), oldest first; with `prefix`, only scopes that start
+ * with it, and with `notPrefix`, none that do.
+ */
+export async function loadPathStats(db: Db, since: string, o: { prefix?: string; notPrefix?: string } = {}): Promise<PathStatRow[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("db_stats").select(["scope", "minute", "statements", "round_trips", "ms", "calls", "units", "queue_p95_ms", "queue_oldest_ms", "loop_use", "idle_rtt_ms"])
+    .where("minute", ">=", since)
+    .$if(o.prefix !== undefined, (b) => b.where("scope", ">=", o.prefix!).where("scope", "<", afterPrefix(o.prefix!)))
+    .$if(o.notPrefix !== undefined, (b) => b.where((eb) => eb.or([eb("scope", "<", o.notPrefix!), eb("scope", ">=", afterPrefix(o.notPrefix!))])))
+    .orderBy("minute").orderBy("scope"));
+  return rows.map((r) => ({
+    scope: r.scope, minute: r.minute, statements: Number(r.statements), round_trips: Number(r.round_trips), ms: Number(r.ms), calls: Number(r.calls), units: Number(r.units),
+    queue_p95_ms: Number(r.queue_p95_ms), queue_oldest_ms: Number(r.queue_oldest_ms), loop_use: Number(r.loop_use), idle_rtt_ms: Number(r.idle_rtt_ms),
+  }));
+}
+
+/** The first text after every text that starts with `prefix` (its last character moved up by one), for a range scan. */
+const afterPrefix = (prefix: string): string => `${prefix.slice(0, -1)}${String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1)}`;
+
+/** Milliseconds one `SELECT 1` took, as the caller's process sends it now; for the idle round-trip reading (src/db/path-meter.ts). */
+export async function timeRoundTrip(db: Db): Promise<number> {
+  const q = queryDb(db);
+  const t = performance.now();
+  await q.get(q.k.selectNoFrom((eb) => eb.lit(1).as("one")));
+  return performance.now() - t;
 }
 
 /** Jobs with a query count started in the last `sinceDays` days, oldest first; for the `query-growth` health check. */
@@ -32,6 +80,27 @@ export async function loadStepQueryStats(db: Db, sinceDays: number): Promise<Ste
   const rows = await q.all(q.k.selectFrom("jobs").select(["id", "step", "items", "effects", "db_statements", "db_round_trips", "db_ms", "started_at"])
     .where("started_at", ">=", since).where("db_statements", "is not", null).where("state", "in", ["done", "failed"]).orderBy("id"));
   return rows.map((r) => ({ step: r.step, items: Number(r.items ?? 0), effects: Number(r.effects ?? 0), statements: Number(r.db_statements), round_trips: Number(r.db_round_trips ?? 0), ms: Number(r.db_ms ?? 0), started_at: r.started_at! }));
+}
+
+/**
+ * The steps with a job over `limit` round trips among the jobs that ended at or after `since`, the worst job first. One read of the
+ * window (on Postgres 18 through jobs_user_ended, on SQLite over the table); only the worst job's sites are read, and each step returns its worst and its median row.
+ */
+export async function loadJobTrips(db: Db, since: string, limit: number): Promise<JobTripsRow[]> {
+  const q = queryDb(db);
+  const ranked = q.k.selectFrom("jobs as j").select((eb) => ["j.id", "j.step", "j.db_round_trips as trips", "j.db_sites",
+    eb.fn.agg<number>("row_number").over((o) => o.partitionBy("j.step").orderBy("j.db_round_trips", "desc").orderBy("j.id", "desc")).as("rn"),
+    eb.fn.countAll<number>().over((o) => o.partitionBy("j.step")).as("n"),
+    eb.fn.sum<number>(eb.case().when("j.db_round_trips", ">", limit).then(1).else(0).end()).over((o) => o.partitionBy("j.step")).as("over_n"),
+    eb.fn.min<string | null>(eb.case().when("j.db_round_trips", ">", limit).then(eb.ref("j.ended_at")).end()).over((o) => o.partitionBy("j.step")).as("over_since")])
+    .where("j.ended_at", ">=", since).where("j.db_round_trips", "is not", null);
+  // The median is the lower middle job: rn counts down from the worst. The 2 is a literal: SQLite binds a parameter as REAL, which divides without rounding down.
+  const rows = await q.all(q.k.selectFrom(ranked.as("r")).select((eb) => ["r.id", "r.step", "r.trips", "r.rn", "r.n", "r.over_n", "r.over_since", eb.case().when("r.rn", "=", 1).then(eb.ref("r.db_sites")).end().as("sites")])
+    .where("r.over_n", ">", 0).where((eb) => eb.or([eb("r.rn", "=", 1), eb("r.rn", "=", eb(eb("r.n", "/", eb.lit(2)), "+", eb.lit(1)))])));
+  const median = new Map(rows.filter((r) => Number(r.rn) === Math.floor(Number(r.n) / 2) + 1).map((r) => [r.step, Number(r.trips)]));
+  return rows.filter((r) => Number(r.rn) === 1)
+    .map((r) => ({ step: r.step, jobs: Number(r.n), over: Number(r.over_n), median: median.get(r.step)!, worst: Number(r.trips), worstJob: Number(r.id), since: r.over_since!, sites: r.sites }))
+    .sort((a, b) => b.worst - a.worst || a.step.localeCompare(b.step));
 }
 
 /** Deletes records older than the keep window. */

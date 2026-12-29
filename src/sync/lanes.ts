@@ -1,0 +1,438 @@
+// The sync lanes of the periodic process (`autocraft-server periodic`, src/periodic.ts): three loops, each with its own GitHub
+// client and its own share of the rate budget, so webhook re-reads and new items never wait behind a bulk poll.
+//  - re-read: every REREAD_EVERY_MS the items webhook deliveries named are read again (src/github/webhooks.ts drainSyncRequests),
+//    and every NEW_ITEMS_EVERY_MS the new items the mirror lacks are queued first (mirror.ts queueNewItems); the drain reads
+//    items the mirror does not have yet first. It reads down to SYNC_RESERVE.
+//  - bulk: the poll (search pages and the hourly catch-up, under the incremental sync's lock), then REST_MS of rest; beside it, in a
+//    loop of its own, the daily reconcile of one repo when one is due (every RECONCILE_CHECK_MS), which gives way to the poll. Its requests stop at BULK_RESERVE, so the re-read lane keeps REREAD_SHARE points
+//    the bulk work cannot spend, and pause while the re-read lane is behind (rereadBehind): the oldest request the drain takes
+//    first is older than REREAD_TARGET_MS. They go on once it caught up.
+//  - chores: the chores after the old sync run (mirror.ts syncChores) with the default-branch CI poll on its own 30 s timer, every
+//    CHORES_EVERY_MS after the last round ends, and on SQLite the daily snapshot (deploy/backup.sh) once the newest is a day old.
+// No wait inside a lane is without a limit: GitHub requests and commands have theirs, the item core's work on a page is waited for at
+// most APPLY_WAIT_MS (src/mirror.ts), and the pause for the re-read lane ends after BEHIND_MAX_MS. Should one stall all the same,
+// the watchdog (Watch) says what it waits on and ends runLanes with LaneStuck: the process exits and starts again, or its standby
+// takes over, so two rounds of a lane never run at once.
+// Each round is metered as a path (`lane:reread`, `lane:bulk`, `lane:chores`, src/db/path-meter.ts) with the lane's queue age:
+// for the re-read lane the oldest request it takes first, for the others the time since their previous round started.
+import { execFile } from "node:child_process";
+import { readdirSync, statSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import type { Db } from "../db/index.ts";
+import { isFenced } from "../db/fence.ts";
+import { metered, noteUnits } from "../db/path-meter.ts";
+import { exclusive } from "../async-seq.ts";
+import { BULK_RESERVE, lanePath, LANES, type LaneName } from "./lane-names.ts";
+import { SYNC_REQUESTS_CHANNEL, syncQueue } from "../data/mirror/index.ts";
+import { longCommands } from "../github/exec.ts";
+import {
+  acquireLock, Client, fullLockPath, lateApplying, lockHeld, lockPath, lowPriority, MAIN_CI_CHECK_MS, POLL_BUDGET_MS, pollPass, queueNewItems, reconcileNext,
+  seedRate, SYNC_RESERVE, syncChores, type Chore, type Querier, type WaitingQuerier,
+} from "../mirror.ts";
+
+/** The queue age the re-read lane keeps its oldest request under: bulk work pauses while it is over. */
+export const REREAD_TARGET_MS = 60_000;
+
+/** How often the re-read lane looks for requests; a drain that stopped at its row limit goes on at once. */
+export const REREAD_EVERY_MS = 5_000;
+/** How long one drain reads at most, and how many rows it takes at most. */
+const REREAD_BUDGET_MS = 20_000;
+const REREAD_ROWS = 100;
+/**
+ * Longest wait for one GitHub read of the re-read lane (an item, or the new items of an owner), which take a second or two: a
+ * connection GitHub stopped answering ends as a transient failure that leaves its request queued for the next round, instead of
+ * holding every request behind it.
+ */
+const REREAD_READ_MS = 30_000;
+/** How often the re-read lane first checks GitHub for new items the mirror lacks. */
+export const NEW_ITEMS_EVERY_MS = 60_000;
+/** How long the bulk lane rests after a round; a poll is due at most once a minute (mirror.ts pollReason). */
+const REST_MS = 60_000;
+/** How often the bulk lane checks for a repo due for its daily reconcile. */
+export const RECONCILE_CHECK_MS = 5 * 60_000;
+/** How long the chores lane rests after a round. */
+const CHORES_EVERY_MS = 60_000;
+/** Longest one chore holds the chores lane: one still running after it is left to finish, and not started again until it has. */
+const CHORE_MS = 15 * 60_000;
+/** How long one reading of whether the re-read lane is behind serves the bulk lane's requests. */
+const BEHIND_CACHE_MS = 2_000;
+/** How long a paused bulk request waits before it asks again. */
+const BEHIND_POLL_MS = 2_000;
+/** Longest a poll request pauses for the re-read lane before it goes out all the same. */
+const BEHIND_MAX_MS = 5 * 60_000;
+/** The same for a reconcile request, which also gives way to the poll: longer than a poll takes. */
+const RECONCILE_BEHIND_MAX_MS = 15 * 60_000;
+/** The re-read lane counts as running while it finished a round this recently: a stopped lane never holds bulk work. */
+const REREAD_ALIVE_MS = 2 * 60_000;
+/**
+ * Requests first queued longer ago than this hold no bulk work: the re-read lane has not managed to read them (a read that keeps
+ * failing), and the poll reads their items anyway.
+ */
+const YIELD_WINDOW_MS = 10 * 60_000;
+/** How often the watchdog looks at the lanes. */
+const WATCH_EVERY_MS = 30_000;
+/**
+ * How long each loop may go without the progress its Watch notes, a few minutes past what its own limits allow: a re-read round
+ * ends within 2 minutes; a poll or reconcile request within its pause, its time limit and its longest backoff; a chore is left
+ * behind after CHORE_MS; the default-branch poll reads failed logs between its requests.
+ */
+const STUCK_MS = { reread: 5 * 60_000, bulk: 15 * 60_000, reconcile: 25 * 60_000, chores: CHORE_MS + 5 * 60_000, "main-ci": 30 * 60_000 } as const;
+/** How long a chore left behind may run on; one with `besideMs` has limits of its own. */
+const LEFT_BEHIND_STUCK_MS = 60 * 60_000;
+/** How old the newest daily snapshot may be before the chores lane takes another. */
+const BACKUP_EVERY_MS = 86_400_000;
+/** How long a snapshot may take. */
+const BACKUP_MAX_MS = 2 * 60 * 60_000;
+
+const ROOT = fileURLToPath(new URL("../..", import.meta.url));
+
+export type LaneOptions = {
+  /** Ends every loop: a round in progress finishes, and runLanes resolves once all have. */
+  signal: AbortSignal;
+  /** Each lane's GitHub client (tests); default a mirror Client keeping the lane's reserve. */
+  clients?: Partial<Record<LaneName, WaitingQuerier & { remaining: number | null; resetAt?: Date | null }>>;
+  /** The lanes to run (default all). */
+  lanes?: readonly LaneName[];
+  /** Whether the chores lane takes the daily SQLite snapshot (default true; `periodic --no-backup` for a host whose timer does). */
+  backup?: boolean;
+  log?: (line: string) => void;
+  /** Why the bulk lane polls (tests; default mirror.ts whyPoll). */
+  pollReason?: () => Promise<string | null>;
+  /** The chores (tests; default syncChores). */
+  chores?: (db: Db, client: WaitingQuerier) => Chore[];
+  /** Shorter waits (tests). */
+  every?: Partial<{ reread: number; rest: number; chores: number; behindCache: number; behindPoll: number; watch: number; stuck: number; beside: number }>;
+};
+
+/** A lane that made no progress for longer than its waits allow; ends runLanes. */
+export class LaneStuck extends Error {}
+
+/** What the watchdog knows of one loop: what it does now and since when, null while it rests. */
+class Watch {
+  since: number | null = null;
+  step = "";
+  readonly name: keyof typeof STUCK_MS;
+  private readonly clients: readonly object[];
+  /** `clients`: a wait for their rate limit's reset (Client.sleepingUntil) is not a stall. */
+  constructor(name: keyof typeof STUCK_MS, clients: readonly object[]) {
+    this.name = name;
+    this.clients = clients;
+  }
+  at(step: string): void {
+    this.step = step;
+    this.since = Date.now();
+  }
+  rests(): void {
+    this.since = null;
+  }
+  stuck(limitMs: number, now = Date.now()): boolean {
+    return this.since !== null && now - Math.max(this.since, ...this.clients.map((c) => (c as Partial<Client>).sleepingUntil ?? 0)) > limitMs;
+  }
+}
+
+/** `q` with each request, and the work on its answer until the next one, noted as progress of `w`. */
+const watched = (q: Querier, w: Watch): Querier => ({
+  get spent() { return q.spent; },
+  get remaining() { return q.remaining; },
+  get resetAt() { return q.resetAt ?? null; },
+  ...(q.repoMovedTo && { repoMovedTo: (owner: string, name: string) => q.repoMovedTo!(owner, name) }),
+  async query(query: string, variables: object) {
+    w.at("a GitHub request, or its pause for the re-read lane");
+    try { return await q.query(query, variables); } finally { w.at("storing what GitHub answered"); }
+  },
+});
+
+/** What the bulk lane knows of the re-read lane: when it last finished a round, and whether it stopped there below its reserve. */
+type RereadState = { at: number; low: boolean };
+
+const msg = (e: unknown): string => String((e as Error)?.message ?? e).slice(0, 200);
+
+/** Waits `ms`, or less when `signal` ends it. */
+async function rest(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal.aborted) return;
+  try { await sleep(ms, undefined, { signal }); } catch { /* aborted */ }
+}
+
+/** Runs `round` until `signal` ends it, resting `gap(result)` after each; a failed round is logged, a fenced one ends the loop. */
+async function loop<T>(name: string, w: Watch, signal: AbortSignal, log: (line: string) => void, round: () => Promise<T>, gap: (r: T | undefined) => number): Promise<void> {
+  while (!signal.aborted) {
+    let r: T | undefined;
+    w.at("its round");
+    try {
+      r = await round();
+    } catch (e) {
+      if (isFenced(e)) throw e;
+      log(`${name}: ${msg(e)}`);
+    } finally {
+      w.rests();
+    }
+    await rest(gap(r), signal);
+  }
+}
+
+/**
+ * Whether the bulk lane gives way now: the re-read lane finished a round within REREAD_ALIVE_MS and did not stop below its
+ * reserve, and the oldest request it takes first (first queued within YIELD_WINDOW_MS) is older than REREAD_TARGET_MS. One
+ * statement per reading, each reading kept for `cacheMs`. Where queued requests are announced (Postgres, SYNC_REQUESTS_CHANNEL),
+ * a reading that found the queue empty is kept until one is: an empty queue costs no reads. A queue that holds requests is read
+ * again each time, since a request starts to count with time (a CI request after CI_WAIT_CAP_MS) and as its `first_at` moves.
+ */
+export function rereadBehind(db: Db, state: () => RereadState | null, o: { signal: AbortSignal; cacheMs?: number; log?: (line: string) => void }): () => Promise<boolean> {
+  let kept: { at: number; behind: boolean; none: boolean } | null = null;
+  let paused = false;
+  // Whether a request may have been queued since the last reading: one was announced, or the listener started or stopped
+  // hearing announcements (one sent meanwhile is lost).
+  let heard = true;
+  const sub = db.listen(SYNC_REQUESTS_CHANNEL, () => { heard = true; }, { background: true, onListening: () => { heard = true; } });
+  if (sub) o.signal.addEventListener("abort", () => sub.off(), { once: true });
+  return async () => {
+    const s = state();
+    let behind = false;
+    if (!o.signal.aborted && s && Date.now() - s.at <= REREAD_ALIVE_MS && !s.low) {
+      const quiet = kept?.none && !heard && !!sub?.listening();
+      if (kept && (quiet || Date.now() - kept.at < (o.cacheMs ?? BEHIND_CACHE_MS))) behind = kept.behind;
+      else {
+        heard = false;
+        const now = new Date();
+        const { oldest, queued } = await syncQueue(db, now, { after: new Date(now.getTime() - YIELD_WINDOW_MS) });
+        behind = oldest !== null && now.getTime() - Date.parse(oldest) > REREAD_TARGET_MS;
+        kept = { at: Date.now(), behind, none: !queued };
+      }
+    }
+    if (behind !== paused) o.log?.(behind ? "bulk: paused while the re-read lane is behind" : "bulk: the re-read lane caught up; going on");
+    paused = behind;
+    return behind;
+  };
+}
+
+/**
+ * One round of the re-read lane, metered as `lane:reread` with the age of the oldest request it takes first: with `newItems` it
+ * first queues the new items the mirror lacks (queueNewItems), then, when requests are queued, drains them (drainSyncRequests;
+ * the drain reads items the mirror lacks first) for at most REREAD_BUDGET_MS or REREAD_ROWS rows. Returns the items it read, and
+ * whether the drain took all its rows, so a backlog may remain.
+ */
+export async function rereadRound(db: Db, c: Querier, o: { newItems: boolean; log: (line: string) => void }): Promise<{ read: number; full: boolean }> {
+  const { log } = o;
+  return await metered(db, lanePath("reread"), async () => {
+    const now = new Date();
+    const { oldest, queued } = await syncQueue(db, now);
+    noteUnits(0, { oldest: oldest === null ? 0 : Math.max(0, now.getTime() - Date.parse(oldest)) });
+    let requests = queued;
+    if (o.newItems) {
+      // A failed check never keeps this round's re-reads back; the next one is a minute on.
+      const added = await metered(db, "new-items", () => queueNewItems(db, c, new Date(), log)).catch((e: unknown): string[] => {
+        if (isFenced(e)) throw e;
+        log(`re-read: new items not checked: ${msg(e)}`);
+        return [];
+      });
+      if (added.length) {
+        log(`re-read: queued ${added.length} new items the mirror lacked: ${added.slice(0, 10).join(" ")}`);
+        requests = true;
+      }
+    }
+    if (!requests) return { read: 0, full: false };
+    const { drainSyncRequestsCounted } = await import("../github/webhooks.ts");
+    const { done, full } = await metered(db, "rereads", () => drainSyncRequestsCounted(db, c, { limit: REREAD_ROWS, budgetMs: REREAD_BUDGET_MS, reserve: SYNC_RESERVE, log }));
+    noteUnits(done);
+    if (done) log(`re-read: read ${done} items again`);
+    return { read: done, full };
+  });
+}
+
+/** The directory deploy/backup.sh writes to, or null on Postgres, whose provider keeps the backups. */
+export function backupDir(env: NodeJS.ProcessEnv = process.env): string | null {
+  // An empty value counts as unset, as in deploy/backup.sh and the shell loop this replaced (`:-`), also for the older name.
+  const set = (name: string): string | undefined => env[`AUTOCRAFT_${name}`] || env[`CRAFT_AUTO_${name}`] || undefined;
+  if (set("DB_URL")) return null;
+  const data = set("DATA_DIR");
+  const db = set("DB") || (data ? join(data, "mirror.db") : "");
+  return set("BACKUP_DIR") ?? join(dirname(db || "."), "backups");
+}
+
+/** When the newest daily snapshot in `dir` was written (epoch ms), 0 when there is none: a restart keeps the schedule. */
+export function lastBackupMs(dir: string): number {
+  let names: string[];
+  try { names = readdirSync(dir); } catch { return 0; }
+  let last = 0;
+  for (const n of names) {
+    if (!/^daily-.*\.db\./.test(n)) continue;
+    try { last = Math.max(last, statSync(join(dir, n)).mtimeMs); } catch { /* gone meanwhile */ }
+  }
+  return last;
+}
+
+/** Takes the daily snapshot (deploy/backup.sh daily 7, keeping 7); its failure is logged. */
+async function takeBackup(log: (line: string) => void): Promise<void> {
+  await new Promise<void>((resolve) => {
+    execFile("bash", [join(ROOT, "deploy/backup.sh"), "daily", "7"], { cwd: ROOT, maxBuffer: 1 << 20, timeout: BACKUP_MAX_MS }, (e, out, err) => {
+      const text = `${out}${err}`.trim();
+      if (e) log(`backup: exited ${(e as { code?: unknown }).code ?? "?"}${text ? `: ${text.slice(-300)}` : ""}`);
+      else if (text) log(`backup: ${text.slice(-300)}`);
+      resolve();
+    });
+  });
+}
+
+/**
+ * Runs the sync lanes until `o.signal` ends them; resolves once every loop has ended. A fenced write (this copy lost the periodic
+ * lease) rejects at once, and so does a lane the watchdog finds stuck (LaneStuck): the caller exits.
+ */
+export async function runLanes(db: Db, o: LaneOptions): Promise<void> {
+  const log = o.log ?? ((l: string) => console.log(l));
+  const { signal } = o;
+  const lanes = new Set(o.lanes ?? LANES);
+  const every = o.every ?? {};
+  const clientOf = (lane: LaneName, reserve: number) => o.clients?.[lane] ?? new Client(reserve);
+  let reread: RereadState | null = null;
+  const watches: Watch[] = [];
+  const watch = (name: keyof typeof STUCK_MS, ...clients: object[]): Watch => {
+    const w = new Watch(name, clients);
+    watches.push(w);
+    return w;
+  };
+  // Chores past the lane's wait for them, by name: not started again until they end.
+  const running = new Map<string, { w: Watch; own: boolean; told: boolean }>();
+
+  const rereadLane = async (): Promise<void> => {
+    const c = o.clients?.reread ?? new Client(SYNC_RESERVE, undefined, { timeoutMs: REREAD_READ_MS });
+    let newItemsAt = 0;
+    await loop("re-read", watch("reread", c), signal, log, async () => {
+      await seedRate(db, c);
+      const newItems = Date.now() - newItemsAt >= NEW_ITEMS_EVERY_MS && (c.remaining === null || c.remaining >= SYNC_RESERVE);
+      if (newItems) newItemsAt = Date.now();
+      try {
+        return await rereadRound(db, c, { newItems, log });
+      } finally {
+        reread = { at: Date.now(), low: c.remaining !== null && c.remaining < SYNC_RESERVE };
+      }
+    }, (r) => (r?.full ? 0 : every.reread ?? REREAD_EVERY_MS));
+  };
+
+  const bulkLane = async (): Promise<void> => {
+    const c = clientOf("bulk", BULK_RESERVE);
+    const behind = rereadBehind(db, () => (lanes.has("reread") ? reread : null), { signal, cacheMs: every.behindCache, log });
+    const pollMs = every.behindPoll ?? BEHIND_POLL_MS;
+    const poller = lowPriority(c, { busy: behind, minRemaining: BULK_RESERVE, pollMs, maxWaitMs: BEHIND_MAX_MS });
+    // The reconcile runs beside the poll in a loop of its own, so a long one never holds the next poll back. It gives way to the
+    // poll while that holds the sync lock, to a sync run by hand and to a full re-sync, as it always did, with a client of its own:
+    // a client's rate figures follow one request at a time.
+    const rc = o.clients?.bulk ?? new Client(BULK_RESERVE);
+    const reconciler = lowPriority(rc, { busy: async () => lockHeld(lockPath()) || lockHeld(fullLockPath()) || await behind(), minRemaining: BULK_RESERVE, pollMs, maxWaitMs: RECONCILE_BEHIND_MAX_MS });
+    const pollWatch = watch("bulk", c), reconcileWatch = watch("reconcile", rc);
+    let started: number | null = null;
+    const polling = loop("bulk", pollWatch, signal, log, async () => {
+      await seedRate(db, c);
+      await metered(db, lanePath("bulk"), async () => {
+        const t = Date.now();
+        noteUnits(1, { oldest: started === null ? null : t - started });
+        started = t;
+        const release = acquireLock(lockPath());
+        if (!release) log("poll: a sync run holds the sync lock; this pass leaves the poll to it");
+        else {
+          try {
+            const deadline = Date.now() + POLL_BUDGET_MS;
+            await pollPass(db, watched(poller, pollWatch), { pastBudget: () => signal.aborted || Date.now() >= deadline, ...(o.pollReason && { reason: o.pollReason }) });
+          } catch (e) {
+            if (isFenced(e)) throw e;
+            log(`poll: ${msg(e)}`);
+          } finally {
+            release();
+          }
+        }
+      });
+    }, () => every.rest ?? REST_MS);
+    // Every RECONCILE_CHECK_MS the repo due for its daily reconcile, if any.
+    const reconciling = loop("reconcile", reconcileWatch, signal, log, async () => {
+      await seedRate(db, rc);
+      await reconcileNext(db, watched(reconciler, reconcileWatch), new Date(), log);
+    }, () => RECONCILE_CHECK_MS);
+    await Promise.all([polling, reconciling]);
+  };
+
+  const choresLane = async (): Promise<void> => {
+    const c = clientOf("chores", BULK_RESERVE);
+    // The default-branch poll, and the warm builds it queues, keep their own cadence while a long chore runs. Its own client:
+    // a client's rate figures follow one request at a time.
+    const mainCiClient = o.clients?.chores ?? new Client(BULK_RESERVE);
+    const mainCiWatch = watch("main-ci", mainCiClient);
+    const mainCi = exclusive(async () => {
+      mainCiWatch.at("the default-branch poll");
+      try {
+        await (await import("../mainci/index.ts")).pollMainCiIfDue(db, watched(await seedRate(db, mainCiClient), mainCiWatch));
+      } catch (e) {
+        // A failed read of the default branches never fails the lane; the next check asks again.
+        log(`main-ci: ${msg(e)}`);
+      } finally {
+        mainCiWatch.rests();
+      }
+    });
+    const timer = setInterval(() => void mainCi.skip(), MAIN_CI_CHECK_MS);
+    timer.unref();
+    const chores = [...(o.chores ? o.chores(db, c) : syncChores(db, c, c, mainCi, { compact: true }))];
+    const w = watch("chores", c);
+    const dir = o.backup === false ? null : backupDir();
+    if (o.backup !== false && dir === null) log("backup: AUTOCRAFT_DB_URL is set; no snapshots here, the database provider keeps the backups");
+    if (dir !== null) chores.push({ name: "backup", besideMs: 60_000, run: async () => { if (Date.now() - lastBackupMs(dir) >= BACKUP_EVERY_MS) await takeBackup(log); } });
+    let started: number | null = null;
+    try {
+      await loop("chores", w, signal, log, async () => {
+        await seedRate(db, c);
+        await metered(db, lanePath("chores"), async () => {
+          const t = Date.now();
+          noteUnits(1, { oldest: started === null ? null : t - started });
+          started = t;
+          for (const ch of chores) {
+            if (signal.aborted) return;
+            const before = running.get(ch.name);
+            if (before) {
+              if (!before.told) log(`${ch.name}: still running from an earlier round; not started again until it ends`);
+              before.told = true;
+              continue;
+            }
+            w.at(`the chore ${ch.name}`);
+            // A chore's failure is its own; one that lost the lease ends the process (src/periodic.ts).
+            const p = ch.run().catch((e: unknown) => log(`${ch.name}: ${msg(e)}`)).finally(() => running.delete(ch.name));
+            const alone = new Watch("chores", [c]);
+            alone.at(`the chore ${ch.name}`);
+            running.set(ch.name, { w: alone, own: ch.besideMs !== undefined, told: false });
+            const waitMs = ch.besideMs === undefined ? CHORE_MS : every.beside ?? ch.besideMs;
+            let t2: NodeJS.Timeout | undefined;
+            const late = new Promise<false>((r) => { t2 = setTimeout(() => r(false), waitMs); });
+            try {
+              if (!(await Promise.race([p.then(() => true), late]))) log(`${ch.name}: still running after ${Math.round(waitMs / 1000)} s; the lane goes on without it`);
+            } finally {
+              clearTimeout(t2);
+            }
+          }
+        });
+      }, () => every.chores ?? CHORES_EVERY_MS);
+    } finally {
+      clearInterval(timer);
+    }
+  };
+
+  const loops: Promise<void>[] = [];
+  if (lanes.has("reread")) loops.push(rereadLane());
+  if (lanes.has("bulk")) loops.push(bulkLane());
+  if (lanes.has("chores")) loops.push(choresLane());
+  let timer: NodeJS.Timeout | undefined;
+  const stuck = new Promise<never>((_, reject) => {
+    timer = setInterval(() => {
+      // Once stopped, the caller gives the rounds their time to end.
+      if (signal.aborted) return;
+      const now = Date.now();
+      const stalled = watches.find((x) => x.stuck(every.stuck ?? STUCK_MS[x.name], now))
+        ?? [...running.values()].find((r) => !r.own && r.w.stuck(LEFT_BEHIND_STUCK_MS, now))?.w;
+      if (!stalled) return;
+      const waits = [...longCommands().map((x) => `running ${x}`), ...lateApplying(db).map((x) => `events unapplied of ${x}`)];
+      reject(new LaneStuck(`the ${stalled.name} loop has made no progress for ${Math.round((now - stalled.since!) / 1000)} s in ${stalled.step}${waits.length ? ` (${waits.slice(0, 8).join("; ")})` : ""}; the process ends so that the lanes start again`));
+    }, every.watch ?? WATCH_EVERY_MS);
+  });
+  try {
+    await Promise.race([Promise.all(loops), stuck]);
+  } finally {
+    clearInterval(timer);
+  }
+}

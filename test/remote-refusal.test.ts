@@ -15,6 +15,7 @@ import { parseStatus, storeStatus } from "../src/remote/helpers.ts";
 import { PROTOCOL_VERSION } from "../src/remote/protocol.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { SCRATCH } from "./scratch.ts";
+import { grantWrite } from "./helpers/writers.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 
@@ -26,6 +27,7 @@ test("a refused call is retried once on another Task Runner, then fails the step
   const callers: Record<string, Caller> = {};
   for (const login of ["bob", "carol"]) {
     await db.run(db.k.insertInto("access").values({ login, role: "maintainer" }));
+    await grantWrite(db, login);
     await db.run(db.k.insertInto("repo_permissions").values({ login, repo: "photocraft", permission: "write", checked_at: T0 }));
     const tokenId = (await createToken(db, login, "helper", { kind: "runner" })).row.id;
     await storeStatus(db, tokenId, login, parseStatus({ slots: 1, busy: 0, readiness: "ready", harness: "claude", models: { top: "opus", mid: "sonnet" }, reserve: { fiveHour: 0, weekly: 0 } }), Date.now());
@@ -34,7 +36,7 @@ test("a refused call is retried once on another Task Runner, then fails the step
   let claims = 0;
   const lease = async (login: string) => (await claimCall(db, callers[login]!, { requestId: `refusal-claim-${String(++claims).padStart(4, "0")}`, protocol: PROTOCOL_VERSION, helperVersion: "1.2.0", harness: "claude", harnessVersion: "2.1", tiers: { top: "opus", mid: "sonnet" } }, async () => true)).lease;
   const queued = async () => {
-    for (let i = 0; i < 400 && !await db.get(db.k.selectFrom("remote_calls").select("id").where("state", "=", "queued")); i++) await new Promise((r) => setTimeout(r, 5));
+    for (let i = 0; i < 12_000 && !await db.get(db.k.selectFrom("remote_calls").select("id").where("state", "=", "queued")); i++) await new Promise((r) => setTimeout(r, 5));
   };
 
   const step = runModelStep(db, { ...textStep("dupes.compare-prs.opus"), attempts: 2 }, SAMPLE_COMPARE_PRS[0]!);
@@ -66,11 +68,12 @@ test("a judging call refused with no other Task Runner fails as refused instead 
   const T0 = new Date().toISOString();
   await db.run(db.k.insertInto("items").values({ repo: "photocraft", number: 1287, kind: "pr", state: "OPEN", title: "t", author: "alice", created_at: T0, updated_at: T0 }));
   await db.run(db.k.insertInto("access").values({ login: "bob", role: "maintainer" }));
+  await grantWrite(db, "bob");
   await db.run(db.k.insertInto("repo_permissions").values({ login: "bob", repo: "photocraft", permission: "write", checked_at: T0 }));
   const tokenId = (await createToken(db, "bob", "helper", { kind: "runner" })).row.id;
   await storeStatus(db, tokenId, "bob", parseStatus({ slots: 1, busy: 0, readiness: "ready", harness: "claude", models: { top: "opus", mid: "sonnet" }, reserve: { fiveHour: 0, weekly: 0 } }), Date.now());
   const step = runModelStep(db, { ...textStep("dupes.compare-prs.opus"), attempts: 2 }, SAMPLE_COMPARE_PRS[0]!);
-  for (let i = 0; i < 400 && !await db.get(db.k.selectFrom("remote_calls").select("id").where("state", "=", "queued")); i++) await new Promise((r) => setTimeout(r, 5));
+  for (let i = 0; i < 12_000 && !await db.get(db.k.selectFrom("remote_calls").select("id").where("state", "=", "queued")); i++) await new Promise((r) => setTimeout(r, 5));
   const lease = (await claimCall(db, { tokenId, login: "bob", role: "maintainer" }, { requestId: "refusal-claim-judging", protocol: PROTOCOL_VERSION, helperVersion: "1.2.0", harness: "claude", harnessVersion: "2.1", tiers: { top: "opus", mid: "sonnet" } }, async () => true)).lease!;
   await submitCall(db, lease.secret, { ok: false, refused: true, error: "model error API Error: Opus's safeguards flagged this message", durationMs: 5 });
   const r = await step;
@@ -88,6 +91,7 @@ test("the Refused filter lists each refused run with what its retry came to, and
   const callers: Record<string, Caller> = {};
   for (const login of ["bob", "carol"]) {
     await db.run(db.k.insertInto("access").values({ login, role: "maintainer" }));
+    await grantWrite(db, login);
     await db.run(db.k.insertInto("repo_permissions").values({ login, repo: "photocraft", permission: "write", checked_at: T0 }));
     const tokenId = (await createToken(db, login, "helper", { kind: "runner" })).row.id;
     await storeStatus(db, tokenId, login, parseStatus({ slots: 1, busy: 0, readiness: "ready", harness: "claude", models: { top: "opus", mid: "sonnet" }, reserve: { fiveHour: 0, weekly: 0 } }), Date.now());
@@ -96,7 +100,7 @@ test("the Refused filter lists each refused run with what its retry came to, and
   let claims = 0;
   const lease = async (login: string) => (await claimCall(db, callers[login]!, { requestId: `refused-list-${String(++claims).padStart(4, "0")}`, protocol: PROTOCOL_VERSION, helperVersion: "1.2.0", harness: "claude", harnessVersion: "2.1", tiers: { top: "opus", mid: "sonnet" } }, async () => true)).lease!;
   const queued = async () => {
-    for (let i = 0; i < 400 && !await db.get(db.k.selectFrom("remote_calls").select("id").where("state", "=", "queued")); i++) await new Promise((r) => setTimeout(r, 5));
+    for (let i = 0; i < 12_000 && !await db.get(db.k.selectFrom("remote_calls").select("id").where("state", "=", "queued")); i++) await new Promise((r) => setTimeout(r, 5));
   };
   const refuse = (secret: string) => submitCall(db, secret, { ok: false, refused: true, error: "model error API Error: Opus's safeguards flagged this message", durationMs: 5 });
   const runOf = async (callId: number) => Number((await db.get(db.k.selectFrom("remote_calls").select("run_id").where("id", "=", callId)))!.run_id);

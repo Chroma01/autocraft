@@ -32,6 +32,9 @@ export function infraLayerOf(error: unknown): InfraLayer | null {
   // A write GitHub's write budget held back (src/github/write.ts WritePacedError, named so this module loads no writer): the
   // github layer's, never a failed try of the work.
   if (error instanceof Error && error.name === "WritePacedError") return "github";
+  // A git command ended by any signal (src/github/git.ts GitKilledError, named likewise): the github layer's, the layer mergeSource
+  // and authorChanges already use for git failures, never the work's. Other non-zero git exits are plain Errors, not covered here.
+  if (error instanceof Error && error.name === "GitKilledError") return "github";
   // A serializable write that kept meeting other writes (src/db/write-mode.ts SerializationGaveUp): contention, which a later
   // try outlives, never AutoCraft's own fault.
   return error instanceof Error && error.name === "SerializationGaveUp" ? "database" : null;
@@ -93,12 +96,12 @@ async function tryWorkspace(db: Db, api: KubeApi, id: number): Promise<boolean |
  */
 async function workspaceExecs(db: Db): Promise<boolean> {
   if (!(await sessionEnvUsable(db))) return false;
-  const [{ sessionEnv }, { loadWorkspaces }, { inClusterApi }] = await Promise.all([
-    import("../task/workspace.ts"), import("../data/build/index.ts"), import("../build/kube-api.ts"),
+  const [{ sessionEnv }, { loadWorkspaces }, { inClusterApi }, { kubeletMarker }] = await Promise.all([
+    import("../task/workspace.ts"), import("../data/build/index.ts"), import("../build/kube-api.ts"), import("../build/lost-nodes.ts"),
   ]);
   const ready = [...(await loadWorkspaces(db, { env: await sessionEnv(db), states: ["ready"] })).keys()].sort((a, b) => b - a).slice(0, 2);
   if (!ready.length) return true;
-  const api = inClusterApi();
+  const api = inClusterApi({ onKubeletUnreachable: kubeletMarker(db) });
   if (!api) return false;
   let failed = false;
   for (const id of ready) {
@@ -118,8 +121,8 @@ async function workspaceExecs(db: Db): Promise<boolean> {
  */
 const probes = new Map<InfraLayer, LayerProbe>([
   ["database", async (db) => {
-    const { freshConfig, SETTINGS } = await import("../data/control/index.ts");
-    await freshConfig(db, [SETTINGS.coreV2.name]);
+    const { settingFresh, SETTINGS } = await import("../data/control/index.ts");
+    await settingFresh(db, SETTINGS.coreV2.name);
     return true;
   }],
   ["cluster", async (db) => {
@@ -137,8 +140,8 @@ const probes = new Map<InfraLayer, LayerProbe>([
     return await api.canI(ns, "create", "pods");
   }],
   ["github", async (db) => {
-    const [{ loadTrackedRepos }, { coreRate }] = await Promise.all([import("../data/control/index.ts"), import("../task/review/diff.ts")]);
-    const owner = [...(await loadTrackedRepos(db)).keys()].find((r) => r.includes("/"))?.split("/")[0];
+    const [{ loadTrackedRepos }, { coreRate }, { knownOwner }] = await Promise.all([import("../data/control/index.ts"), import("../task/review/diff.ts"), import("../owners.ts")]);
+    const owner = [...(await loadTrackedRepos(db)).keys()].map(knownOwner).find((o) => o !== null);
     return owner === undefined || (await coreRate(owner)) !== null;
   }],
   ["workspace", workspaceExecs],

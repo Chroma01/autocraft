@@ -16,7 +16,7 @@ const { enqueue, getJob, jobDetail } = await import("../src/runner/jobs.ts");
 const { Runner, deadlineError, noProgressError } = await import("../src/runner/runner.ts");
 const { ackDeadline, deadlineStops, isDraining, isEnabled, setEnabled } = await import("../src/runner/autopilot.ts");
 const { failureBackoff, DEADLINE_BACKOFF_MS } = await import("../src/runner/autopilot.ts");
-const { STEP_PLANS, stepBoundMin, stepDeadlineMin } = await import("../src/runner/deadlines.ts");
+const { STEP_PLANS, stepBoundMin, stepDeadlineMin, stepNoProgressMin } = await import("../src/runner/deadlines.ts");
 const { loadSteps } = await import("../src/runner/steps.ts");
 const { guardRepo } = await import("../src/github/guard.ts");
 
@@ -41,10 +41,10 @@ test("a job past its step's deadline is stopped and failed, and warns until ackn
   assert.equal(j.error, deadlineError(0.02));
   assert.deepEqual((await deadlineStops(db)).map((d) => d.step), ["test-sleep"]);
   assert.match((await jobDetail(db, slow.id)).log ?? "", /may finish its current item/);
-  // The stopped paid work is not started again for an hour, whatever the input does.
+  // A stop that handled nothing is not started again for an hour, whatever the input does.
   await db.run(db.k.updateTable("jobs").set({ requested_by: "pipeline" }).where("id", "=", slow.id));
   const b = await failureBackoff(db, "test-sleep", Date.now(), { fp: "changed" });
-  assert.ok(b && b.until - Date.parse(j.endedAt!) >= DEADLINE_BACKOFF_MS);
+  assert.ok(b && b.until !== null && b.until - Date.parse(j.endedAt!) >= DEADLINE_BACKOFF_MS);
   // Every step with model calls gets at least the time the code lets its job work.
   const known = await loadSteps();
   for (const step of Object.keys(STEP_PLANS)) {
@@ -94,4 +94,23 @@ test("draining keeps a running job's writes and starts nothing; off blocks the w
   await setEnabled(pipe, true, "op");
   assert.ok(await isEnabled(pipe) && !await isDraining(pipe));
   assert.equal(await refused(), undefined);
+});
+
+test("the sweep's deadline follows its recent run times: never under its floor, raised by slow runs, inside the core check's staleness window", async () => {
+  const { SWEEP_EVERY_MS } = await import("../src/item/sweep.ts");
+  const floor = stepDeadlineMin("sweep");
+  const limits = (sweepMs: number[]) => ({ sessionCapMinutes: 60, sweepMs });
+  const runs = (n: number, min: number) => Array.from({ length: n }, () => min * 60_000);
+  assert.equal(stepDeadlineMin("sweep", undefined, limits(runs(2, 10 * floor))), floor, "too few runs to go by");
+  assert.equal(stepDeadlineMin("sweep", undefined, limits(runs(20, floor / 4))), floor, "quick runs keep the floor");
+  assert.equal(stepDeadlineMin("sweep", undefined, limits([...runs(1, 10 * floor), ...runs(23, floor / 4)])), floor, "one slow run among quick ones is no reason");
+  const slow = stepDeadlineMin("sweep", undefined, limits(runs(20, floor)));
+  assert.ok(slow > floor, "runs as long as the floor raise it");
+  const slower = stepDeadlineMin("sweep", undefined, limits(runs(20, 10 * floor)));
+  assert.ok(slower >= slow && slower * 60_000 < 3 * SWEEP_EVERY_MS, "up to a ceiling inside the staleness window");
+  assert.equal(stepDeadlineMin("effects", undefined, limits(runs(20, 10 * floor))), stepDeadlineMin("effects"), "other steps do not follow the sweep's runs");
+  for (const sweepMs of [[], runs(2, 10 * floor), runs(20, floor), runs(20, 10 * floor)]) {
+    assert.equal(stepNoProgressMin("sweep", limits(sweepMs)), stepDeadlineMin("sweep", undefined, limits(sweepMs)), "a sweep may be silent as long as its deadline");
+  }
+  assert.equal(stepNoProgressMin("sweep"), floor, "without history, the floor");
 });

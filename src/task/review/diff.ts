@@ -1,4 +1,4 @@
-// PR diffs: GitHub's compare at a head, cached by head commit, and cut down to
+// PR diffs: GitHub's compare at a head with its merge base, cached by head commit and base branch (and checked against the merge base), and cut down to
 // the code a reviewer reads (tests and lockfiles are listed, not shown).
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { envVar } from "../../env.ts";
 import { slugOf } from "../../owners.ts";
 import { readEnv, readEnvFor } from "../../github/read.ts";
+import { diffName } from "../../itemtools/server/diff-name.ts";
 
 // gh picks its account from the working directory, so it runs in this repo.
 const REPO_DIR = fileURLToPath(new URL("../../..", import.meta.url));
@@ -17,32 +18,84 @@ export function diffCacheDir(): string {
 }
 
 /**
- * `at`: on a diff GitHub does not serve after it read the pull request at the wanted head (over its size limit, `tooLarge`, or a
- * failed compare), the PR's head and base commits it would have compared, for git to diff instead. `moved`: the PR's head when it
- * is no longer the wanted one, which no later read changes.
+ * What git diffs when GitHub does not serve a PR's diff: `head` against its merge base with the base branch `branch` as it is now (an
+ * open PR), or against its merge base with the base commit `base` GitHub stored (a PR that is no longer open, whose head the base branch
+ * may hold by now).
  */
-export type DiffResult = { ok: true; text: string } | { ok: false; tooLarge: boolean; error: string; at?: { head: string; base: string }; moved?: string };
-/** `head`: the commit the diff must be of; the fetch fails when the PR is no longer at it. */
-export type DiffFetcher = (repo: string, number: number, head?: string) => Promise<DiffResult>;
+export type DiffAt = { head: string; branch: string } | { head: string; base: string };
+/**
+ * `at`: on a diff GitHub does not serve after it read the pull request at the wanted head (over its size limit, `tooLarge`, or a
+ * failed compare), what it would have compared, for git to diff instead. `moved`: the PR's head when it
+ * is no longer the wanted one, which no later read changes. `retargeted`: the wanted base branch and the one the PR merges into, when it is
+ * another. `mergeBase`: the commit the diff is against, when the read knows it (cachedDiff keeps it to tell a cached diff from a stale one).
+ * `base`: the base branch the diff was read against, when the reader that asked for it says so (the session's own read, src/task/session.ts
+ * InputDeps.prDiff), for a review to keep (TaskResult.base).
+ */
+export type DiffResult = { ok: true; text: string; mergeBase?: string; base?: string } | { ok: false; tooLarge: boolean; error: string; at?: DiffAt; moved?: string; retargeted?: { from: string; to: string } };
+/** `head`, `base`: the commit the diff must be of and the branch it must be against; the fetch fails when the PR is no longer at them. */
+export type DiffFetcher = (repo: string, number: number, head?: string, base?: string) => Promise<DiffResult>;
 
-/** The diff of a PR at one commit: GitHub's comparison of the PR's base commit with that commit, so a push after the read cannot change it. */
-export const ghDiff: DiffFetcher = async (repo, number, head) => {
+const SHA = /^[0-9a-f]{40}$/;
+/** GitHub refuses diffs over 20,000 lines or 300 files with HTTP 406. */
+const TOO_LARGE = /too_large|too large|406|maximum number of (lines|files)/i;
+
+type Failed = Extract<DiffResult, { ok: false }>;
+/** What GitHub's compare of the PR's base with its head says: the merge base, and the number of files and of added and removed lines. */
+type Compared = { ok: true; at: DiffAt; mergeBase: string; files: number; lines: number } | { ok: false; failed: Failed };
+
+/**
+ * The PR as GitHub shows it now, at `head` and against the branch `base` when given, and its head's merge base with its base branch as
+ * it is now (an open PR), or with the base commit GitHub stored for it (a PR that is no longer open, whose head the base branch may
+ * hold by now). The stored base commit is not used for an open PR: it can be older than a merge of the base branch into the PR, whose
+ * changes would then count as the PR's.
+ */
+async function comparedWithBase(repo: string, number: number, head?: string, base?: string): Promise<Compared> {
   const slug = slugOf(repo);
-  const view = await gh(["api", `repos/${slug}/pulls/${number}`, "--jq", '[.head.sha, .base.sha, .base.ref, .changed_files, .additions, .deletions] | join(" ")']);
-  if (view.code !== 0) return { ok: false, tooLarge: false, error: `the pull request: ${view.err.trim()}`.slice(0, 300) };
-  const [liveHead, baseSha, baseRef, changedFiles, additions, deletions] = view.out.trim().split(" ");
-  if (!liveHead || !baseSha || !baseRef) return { ok: false, tooLarge: false, error: "the pull request could not be read" };
-  if (head && liveHead !== head) return { ok: false, tooLarge: false, error: `head moved to ${liveHead.slice(0, 7)} since ${head.slice(0, 7)}`, moved: liveHead };
-  // `gh pr diff` failed over 300 files or 20,000 lines; the compare endpoint may cut the diff short instead, so the size is judged from the pull request.
-  const files = Number(changedFiles), lines = Number(additions) + Number(deletions);
-  const at = { head: liveHead, base: baseSha };
-  if (files > 300 || lines > 20000) return { ok: false, tooLarge: true, error: "the diff is over GitHub's size limit", at };
-  const r = await gh(["api", "-H", "Accept: application/vnd.github.diff", `repos/${slug}/compare/${baseSha}...${liveHead}`]);
-  // GitHub refuses diffs over 20,000 lines or 300 files with HTTP 406.
-  if (r.code !== 0) return { ok: false, tooLarge: /too_large|too large|406|maximum number of (lines|files)/i.test(r.err), error: r.err.trim().slice(0, 300), at };
-  if (Number.isFinite(files) && (r.out.match(/^diff --git /gm) ?? []).length < files) return { ok: false, tooLarge: true, error: `the compared diff has ${(r.out.match(/^diff --git /gm) ?? []).length} files, the pull request ${files}`, at };
-  return { ok: true, text: r.out };
+  const fail = (failed: Failed): Compared => ({ ok: false, failed });
+  const view = await gh(["api", `repos/${slug}/pulls/${number}`, "--jq", '[.head.sha, .base.ref, .state, .base.sha] | join(" ")']);
+  if (view.code !== 0) return fail({ ok: false, tooLarge: false, error: `the pull request: ${view.err.trim()}`.slice(0, 300) });
+  const [liveHead, baseRef, state, baseSha] = view.out.trim().split(" ");
+  if (!liveHead || !baseRef || !state || !baseSha) return fail({ ok: false, tooLarge: false, error: "the pull request could not be read" });
+  if (head && liveHead !== head) return fail({ ok: false, tooLarge: false, error: `head moved to ${liveHead.slice(0, 7)} since ${head.slice(0, 7)}`, moved: liveHead });
+  if (base !== undefined && baseRef !== base) return fail({ ok: false, tooLarge: false, error: `the base branch is ${baseRef}, not ${base}`, retargeted: { from: base, to: baseRef } });
+  const open = state === "open";
+  const at: DiffAt = open ? { head: liveHead, branch: baseRef } : { head: liveHead, base: baseSha };
+  // `gh pr diff` failed over 300 files or 20,000 lines; the compare endpoint may cut the diff short instead, so the size is judged
+  // from the same compare's files (GitHub lists at most 300).
+  const from = open ? baseRef.split("/").map(encodeURIComponent).join("/") : baseSha;
+  const facts = await gh(["api", `repos/${slug}/compare/${from}...${liveHead}`, "--jq", '[.merge_base_commit.sha, (.files | length), ([.files[]? | .additions + .deletions] | add // 0)] | join(" ")']);
+  if (facts.code !== 0) return fail({ ok: false, tooLarge: TOO_LARGE.test(facts.err), error: `the compare with the base: ${facts.err.trim()}`.slice(0, 300), at });
+  const [mergeBase, fileCount, lineCount] = facts.out.trim().split(" ");
+  if (!mergeBase || !SHA.test(mergeBase)) return fail({ ok: false, tooLarge: false, error: "the compare with the base gave no merge base", at });
+  return { ok: true, at, mergeBase, files: Number(fileCount), lines: Number(lineCount) };
+}
+
+/**
+ * The diff of a PR at one commit, as GitHub shows the PR: the commit against its merge base with the base branch as it is now
+ * (comparedWithBase), so the PR's size is that of its own change. The merge base is read first and the diff is of it, so a push after
+ * the read cannot change it; `mergeBase` says which it was, for cachedDiff.
+ */
+export const ghDiff: DiffFetcher = async (repo, number, head, base) => {
+  const c = await comparedWithBase(repo, number, head, base);
+  if (!c.ok) return c.failed;
+  const { at, mergeBase, files, lines } = c;
+  if (!Number.isFinite(files) || files >= 300 || !Number.isFinite(lines) || lines > 20000) return { ok: false, tooLarge: true, error: "the diff is over GitHub's size limit", at };
+  const r = await gh(["api", "-H", "Accept: application/vnd.github.diff", `repos/${slugOf(repo)}/compare/${mergeBase}...${at.head}`]);
+  if (r.code !== 0) return { ok: false, tooLarge: TOO_LARGE.test(r.err), error: r.err.trim().slice(0, 300), at };
+  const shown = (r.out.match(/^diff --git /gm) ?? []).length;
+  if (shown < files) return { ok: false, tooLarge: true, error: `the compared diff has ${shown} files, the compare ${files}`, at };
+  return { ok: true, text: r.out, mergeBase };
 };
+
+/**
+ * Where the PR's head's merge base with its base branch is now, for a cached diff to be checked against; `retargeted` when GitHub shows
+ * the PR on another branch than `base`. Null when GitHub did not say (a failed read, or a head that moved on): the cached diff stands.
+ */
+async function liveMergeBase(repo: string, number: number, head: string, base: string): Promise<{ mergeBase: string } | { retargeted: { from: string; to: string } } | null> {
+  const c = await comparedWithBase(repo, number, head, base);
+  if (c.ok) return { mergeBase: c.mergeBase };
+  return c.failed.retargeted ? { retargeted: c.failed.retargeted } : null;
+}
 
 export const isNewFile = (f: FileDiff): boolean => f.head.some((l) => l.startsWith("new file mode ")) || f.head.includes("--- /dev/null");
 export const isDeletedFile = (f: FileDiff): boolean => f.head.some((l) => l.startsWith("deleted file mode ")) || f.head.includes("+++ /dev/null");
@@ -82,28 +135,65 @@ export function wholeInDiff(f: FileDiff, side: "before" | "after"): string | nul
   return f.body.filter((l) => l.startsWith(mark)).map((l) => l.slice(1)).join("\n");
 }
 
-/** The diff of `repo#number` at `head`, from the cache when present. The fetch is of that commit, and a diff is stored only under it. */
-/**
- * `from`: `git` caches a diff read from git (src/task/review/own-diffs.ts cachedOrGit) apart from GitHub's, so a kind that reads
- * only GitHub's never gets it.
- */
-export async function cachedDiff(repo: string, number: number, head: string, fetch: DiffFetcher, from: "github" | "git" = "github"): Promise<DiffResult> {
-  const dir = join(diffCacheDir(), repo);
-  const file = join(dir, `${number}-${head}${from === "git" ? ".git" : ""}.diff`);
-  if (existsSync(file)) return { ok: true, text: readFileSync(file, "utf8") };
-  const r = await fetch(repo, number, head);
-  if (r.ok) {
-    mkdirSync(dir, { recursive: true });
-    const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
-    writeFileSync(tmp, r.text);
-    renameSync(tmp, file);
-  }
-  return r;
+/** Writes `text` to `file` whole or not at all. */
+function writeAtomic(file: string, text: string): void {
+  const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+  writeFileSync(tmp, text);
+  renameSync(tmp, file);
 }
 
-/** Forgets the cached diff of a head, so the next read fetches it against the PR's current base. */
-export function dropCachedDiff(repo: string, number: number, head: string): void {
-  for (const name of [`${number}-${head}.diff`, `${number}-${head}.git.diff`]) rmSync(join(diffCacheDir(), repo, name), { force: true });
+/** The cached diff's file and the file that holds its merge base (cachedDiff). */
+function cacheFiles(repo: string, number: number, head: string, base: string, from: "github" | "git"): { dir: string; file: string; marker: string } {
+  const dir = join(diffCacheDir(), repo), file = join(dir, `${diffName(number, head, base)}${from === "git" ? ".git" : ""}.diff`);
+  return { dir, file, marker: `${file}.merge-base` };
+}
+
+/**
+ * The merge base recorded with the diff of `head` against the branch `base` in this process's diff cache: GitHub's diff's, else git's (which is
+ * read, and then replaces GitHub's, only when GitHub does not serve one: own-diffs.ts cachedOrGit). Null when the cache holds no such
+ * diff, or one without its merge base. Reads two small files at most, never GitHub.
+ */
+export function recordedMergeBase(repo: string, number: number, head: string, base: string): string | null {
+  for (const from of ["github", "git"] as const) {
+    const { file, marker } = cacheFiles(repo, number, head, base, from);
+    if (!existsSync(file)) continue;
+    try { return readFileSync(marker, "utf8").trim() || null; } catch { return null; }
+  }
+  return null;
+}
+
+/** Drops GitHub's cached diff of `head` against `base`, with its merge base: git's was read in its place. */
+export function dropGithubDiff(repo: string, number: number, head: string, base: string): void {
+  const { file, marker } = cacheFiles(repo, number, head, base, "github");
+  for (const f of [file, marker]) rmSync(f, { force: true });
+}
+
+/**
+ * The diff of `repo#number` at `head` against the branch `base`, from the cache when present and not stale. The fetch is of that commit
+ * and branch, and a diff is stored only under them. `from`: `git` caches a diff read from git (src/task/review/own-diffs.ts cachedOrGit)
+ * apart from GitHub's, so a kind that reads only GitHub's never gets it.
+ * A diff is against the merge base of the head and the branch as it was then, which moves when the branch gains commits the head
+ * already holds (a PR stacked on another that lands). The stored diff keeps that merge base beside it (`<file>.merge-base`), and a hit is
+ * served only while GitHub still gives the same one: another is a miss, and the diff is read again and replaces the stored one. A read
+ * that gives no merge base (GitHub could not be read, or the head moved on) leaves the stored diff standing, as does a diff stored with
+ * none (a fetcher that does not know it). A PR GitHub now shows on another branch than `base` is `retargeted`, as the fetch gives it.
+ */
+export async function cachedDiff(repo: string, number: number, head: string, base: string, fetch: DiffFetcher, from: "github" | "git" = "github"): Promise<DiffResult> {
+  const { dir, file, marker } = cacheFiles(repo, number, head, base, from);
+  if (existsSync(file)) {
+    const stored = existsSync(marker) ? readFileSync(marker, "utf8").trim() : null;
+    const live = stored === null ? null : await liveMergeBase(repo, number, head, base);
+    if (live && "retargeted" in live) return { ok: false, tooLarge: false, error: `the base branch is ${live.retargeted.to}, not ${live.retargeted.from}`, retargeted: live.retargeted };
+    if (!live || live.mergeBase === stored) return { ok: true, text: readFileSync(file, "utf8"), ...(stored && { mergeBase: stored }) };
+  }
+  const r = await fetch(repo, number, head, base);
+  if (r.ok) {
+    mkdirSync(dir, { recursive: true });
+    writeAtomic(file, r.text);
+    if (r.mergeBase) writeAtomic(marker, r.mergeBase);
+    else rmSync(marker, { force: true });
+  }
+  return r;
 }
 
 /** Diff characters above which a diff is more than one read holds: a review then works through it by its file index (diffIndex). */

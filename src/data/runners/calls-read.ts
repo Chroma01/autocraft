@@ -1,7 +1,8 @@
 // Call reads (package runners-a).
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
-import { indexedBy, inList, literal, ref, schemaEb } from "../../db/kx.ts";
+import { indexedBy, inList, literal, ref, schemaEb, type AnyEb } from "../../db/kx.ts";
+import type { Expression, SqlBool } from "kysely";
 import type { ItemRef } from "../../../web/src/api/types.ts";
 import { aliveOf, goneCallExpr } from "./calls-expiry.ts";
 import { loadQueueFor } from "./calls-queue-load.ts";
@@ -13,11 +14,22 @@ const items = (text: string): ItemRef[] => JSON.parse(text) as ItemRef[];
 /** Summaries of calls by id. 1 statement. */
 export async function loadCalls(db: Db, ids: number[]): Promise<Map<number, CallSummary>> {
   if (!ids.length) return new Map();
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.remote_calls").select(["id", "state", "error", "prompt_id", "items", "user_login", "own_lane", "run_id", "since", "queued_since", "consumed_at", "job_id", "leased_at"]).where(inList(db, "id", ids, "bigint")));
+  return callsOf(await queryDb(db).all(callsQuery(db, ids)));
+}
+
+/** The calls a query reads: by id, or those a condition on `remote_calls.id` names (a subquery of another statement's rows). */
+export type CallIds = readonly number[] | ((eb: AnyEb) => Expression<SqlBool>);
+const callIdsWhere = (db: Db, ids: CallIds) => (typeof ids === "function" ? ids : inList(db, "id", [...ids], "bigint"));
+
+/** The query of loadCalls, for a statement that reads it beside its own; callsOf maps its rows. */
+export const callsQuery = (db: Db, ids: CallIds) => queryDb(db).k.selectFrom("main.remote_calls")
+  .select(["id", "state", "error", "prompt_id", "items", "user_login", "own_lane", "run_id", "since", "queued_since", "consumed_at", "job_id", "leased_at", "parent_id"]).where(callIdsWhere(db, ids) as never);
+
+/** Call summaries by id, as loadCalls gives them. Pure. */
+export function callsOf(rows: readonly Record<string, any>[]): Map<number, CallSummary> {
   return new Map(rows.map((r) => [Number(r.id), { id: Number(r.id), state: r.state as CallState, error: r.error, promptId: r.prompt_id, items: items(r.items), userLogin: r.user_login, ownLane: Number(r.own_lane) === 1,
-    runId: r.run_id, since: Number(r.since), queuedSince: r.queued_since === null ? null : Number(r.queued_since), consumedAt: r.consumed_at, jobId: r.job_id,
-    leasedAt: r.leased_at === null ? null : Number(r.leased_at) }]));
+    runId: r.run_id === null ? null : Number(r.run_id), since: Number(r.since), queuedSince: r.queued_since === null ? null : Number(r.queued_since), consumedAt: r.consumed_at === null ? null : Number(r.consumed_at), jobId: r.job_id === null ? null : Number(r.job_id),
+    leasedAt: r.leased_at === null ? null : Number(r.leased_at), parentId: r.parent_id === null ? null : Number(r.parent_id) }]));
 }
 
 /** The parents of follow-up turns by id (SessionParent), with whether the credential that ran each still lives at `nowMs`. 1 statement. */
@@ -33,6 +45,26 @@ export async function loadSessionParents(db: Db, ids: number[], nowMs: number): 
   }]));
 }
 
+/**
+ * What follow-up `callId` of call `parentId` takes its own share of its harness session's totals from (src/remote/calls.ts
+ * ownUsage): the parent's session and stored usage, the tokens and cost the follow-up's earlier attempts counted on their runs (all
+ * but `runId`, the attempt now ending), and the harness of the follow-up's lease. Null when the parent is gone. 1 statement.
+ */
+export async function loadSessionBase(db: Db, parentId: number, callId: number, runId: number | null): Promise<{ sessionId: string | null; usage: string | null; harness: string | null; earlier: { input: number; output: number; cacheRead: number; cacheWrite: number }; earlierCost: number } | null> {
+  const q = queryDb(db);
+  const sum = (eb: any, col: string) => eb.selectFrom("main.agent_runs as a").select((e: any) => e.fn.coalesce(e.fn.sum(`a.${col}`), e.lit(0)).as("s"))
+    .where("a.call_id", "=", callId).$if(runId !== null, (b: any) => b.where("a.id", "!=", runId));
+  const r = await q.get(q.k.selectFrom("main.remote_calls as p").select((eb) => ["p.session_id", "p.usage",
+    eb.selectFrom("main.remote_calls as c").select("c.harness").where("c.id", "=", callId).as("harness"),
+    sum(eb, "input_tokens").as("input"), sum(eb, "output_tokens").as("output"), sum(eb, "cache_read_tokens").as("cache_read"), sum(eb, "cache_write_tokens").as("cache_write"), sum(eb, "cost_usd").as("cost")]).where("p.id", "=", parentId), { label: "runners.loadSessionBase" });
+  if (!r) return null;
+  const n = (v: unknown): number => Number(v ?? 0) || 0;
+  return {
+    sessionId: r.session_id, usage: r.usage, harness: (r.harness as string | null) ?? null,
+    earlier: { input: n(r.input), output: n(r.output), cacheRead: n(r.cache_read), cacheWrite: n(r.cache_write) }, earlierCost: n(r.cost),
+  };
+}
+
 /** The prompt version and system prompt a call was queued with, or null; `alone` because the bundle holds the whole stdin. */
 export async function loadCallPrompt(db: Db, id: number): Promise<{ promptVersion: string; system: string | null } | null> {
   const q = queryDb(db);
@@ -40,6 +72,40 @@ export async function loadCallPrompt(db: Db, id: number): Promise<{ promptVersio
   if (!r) return null;
   const system = (JSON.parse(r.bundle) as { system?: unknown }).system;
   return { promptVersion: r.prompt_version, system: typeof system === "string" ? system : null };
+}
+
+/**
+ * The session call `id` continues (`parentId`, null for a fresh call) and the prompt it was queued with (`stdin`: as queued, before
+ * a lease rewrote it), or null when the call is gone. 1 statement.
+ */
+export async function loadCallOrigin(db: Db, id: number): Promise<CallOrigin | null> {
+  const q = queryDb(db);
+  const r = await q.get(callOriginsQuery(db, [id]), { alone: true, label: "runners.loadCallOrigin" });
+  return r ? callOriginOf(r) : null;
+}
+
+/** What loadCallOrigin gives for a call. */
+export type CallOrigin = { parentId: number | null; stdin: string | null };
+
+/**
+ * The query of loadCallOrigin for calls `ids`, for a statement that reads it beside its own; callOriginOf maps a row. The bundle,
+ * which holds the whole stdin, is read only for a call queued with no base_stdin.
+ */
+export const callOriginsQuery = (db: Db, ids: CallIds) => queryDb(db).k.selectFrom("main.remote_calls")
+  .select((eb) => ["id", "parent_id", "base_stdin", eb.case().when("base_stdin", "is", null).then(eb.ref("bundle")).end().as("bundle")]).where(callIdsWhere(db, ids) as never);
+
+/** A row of callOriginsQuery as loadCallOrigin gives it: the prompt from the bundle when no base_stdin was kept. Pure. */
+export function callOriginOf(r: { parent_id: unknown; base_stdin: string | null; bundle: string | null }): CallOrigin {
+  let stdin = r.base_stdin;
+  if (stdin === null) {
+    try {
+      const s = (JSON.parse(r.bundle ?? "") as { stdin?: unknown }).stdin;
+      stdin = typeof s === "string" ? s : null;
+    } catch {
+      stdin = null;
+    }
+  }
+  return { parentId: r.parent_id === null || r.parent_id === undefined ? null : Number(r.parent_id), stdin };
 }
 
 /** The reply and its call; `alone` because the reply is up to 4 MB. */
@@ -68,32 +134,37 @@ export async function loadCallPolls(db: Db, ids: number[], nowMs: number): Promi
   const [rows, stamp, lost, gone, parentLive] = await db.together(async () => await Promise.all([
     // The reply only of a done call: it is up to 4 MB and every poll would carry it.
     q.all(q.k.selectFrom("main.remote_calls").select((eb) => ["id", "state", eb.case().when("state", "=", "done").then(eb.ref("reply")).end().as("reply"), "error", "progress", "run_id", "leased_at", "attempt", "consumed_at", "usage", "turns", "session_id", "stop",
-      "parent_id", "queued_ms", "queued_since", "since", "prompt_id", "tier", "items", "repo", "repos"])
+      "parent_id", "queued_ms", "queued_since", "since", "prompt_id", "tier", "items", "repo", "repos", "room_seen_at", "refused_token", "ended_at",
+      eb.case().when("state", "=", "done").then(schemaEb(eb).selectFrom("main.agent_runs as ar").select("ar.reported_model").where("ar.id", "=", ref<number>("remote_calls.run_id"))).end().as("reported_model")])
       .where(inList(db, "id", ids, "bigint"))),
     q.get(q.k.selectFrom("main.remote_liveness").select(["alive_at", "since"]).where("id", "=", 1)),
     q.all(q.k.selectFrom("main.remote_calls").select("id").where(inList(db, "id", ids, "bigint")).where((eb) => lostLeaseExpr(db, eb, nowMs))),
     q.all(q.k.selectFrom("main.remote_calls").select("id").where(inList(db, "id", ids, "bigint")).where((eb) => goneCallExpr(db, eb, nowMs))),
-    // A queued follow-up: the helper that ran its parent holds a lease that heartbeats, or reported a ready status lately (connected,
-    // between calls or catching up after a restart; a paused, held or failing runner does not claim).
-    q.all(q.k.selectFrom("main.remote_calls as c").innerJoin("main.remote_calls as p", "p.id", "c.parent_id").select("c.id").where(inList(db, "c.id", ids, "bigint")).where("c.state", "=", "queued")
-      .where((eb) => eb.or([
+    // A queued follow-up: whether the helper that ran its parent holds a lease that heartbeats, or reported a ready status lately
+    // (connected, between calls or catching up after a restart; a paused, held or failing runner does not claim); and whether
+    // another lease of that helper runs in the path root (a macOS slot) its parent ran in, which only that slot's claims offer.
+    q.all(q.k.selectFrom("main.remote_calls as c").innerJoin("main.remote_calls as p", "p.id", "c.parent_id").where(inList(db, "c.id", ids, "bigint")).where("c.state", "=", "queued")
+      .select((eb) => ["c.id", eb.or([
         eb.exists(schemaEb(eb).selectFrom(indexedBy(db, "main.remote_calls", "remote_calls_leased", "l")).select(eb.lit(1).as("one")).where("l.state", "=", literal("leased")).where("l.heartbeat_at", ">=", nowMs - STICKY_LIVE_MS)
           .where("l.token_id", "=", ref<number>("p.token_id"))),
         eb.exists(schemaEb(eb).selectFrom("main.remote_helpers as h").select(eb.lit(1).as("one")).where("h.token_id", "=", ref<number>("p.token_id")).where("h.readiness", "=", "ready").where("h.reported_at", ">=", nowMs - STATUS_FRESH_MS)),
-      ]))),
+      ]).as("live"),
+      eb.exists(schemaEb(eb).selectFrom(indexedBy(db, "main.remote_calls", "remote_calls_leased", "s")).select(eb.lit(1).as("one")).where("s.state", "=", literal("leased"))
+        .where("s.token_id", "=", ref<number>("p.token_id")).where("s.root", "=", ref<string>("p.root"))).as("slot_busy")])),
   ]));
   const liveness = aliveOf(stamp, nowMs);
-  const lostIds = new Set(lost.map((r) => Number(r.id))), goneIds = new Set(gone.map((r) => Number(r.id))), parentIds = new Set(parentLive.map((r) => Number(r.id)));
+  const lostIds = new Set(lost.map((r) => Number(r.id))), goneIds = new Set(gone.map((r) => Number(r.id)));
+  const parentIds = new Set(parentLive.filter((r) => !!Number(r.live)).map((r) => Number(r.id))), slotBusyIds = new Set(parentLive.filter((r) => !!Number(r.slot_busy)).map((r) => Number(r.id)));
   const out = new Map<number, CallPoll>();
-  for (const id of ids) out.set(id, { call: null, liveness, lost: false, gone: false, parentLive: false, queued: null });
+  for (const id of ids) out.set(id, { call: null, liveness, lost: false, gone: false, parentLive: false, parentSlotBusy: false, queued: null });
   for (const r of rows) {
     const id = Number(r.id);
-    const call: PollRow = { id, state: r.state as CallState, reply: r.reply, error: r.error, progress: r.progress, runId: r.run_id, leasedAt: r.leased_at, attempt: Number(r.attempt), consumedAt: r.consumed_at, usage: r.usage, turns: r.turns, sessionId: r.session_id, stop: r.stop };
+    const call: PollRow = { id, state: r.state as CallState, reply: r.reply, error: r.error, progress: r.progress, runId: r.run_id, leasedAt: r.leased_at, attempt: Number(r.attempt), consumedAt: r.consumed_at, usage: r.usage, turns: r.turns, sessionId: r.session_id, stop: r.stop, reportedModel: r.reported_model ?? null, endedAt: r.ended_at === null ? null : Number(r.ended_at) };
     const queued: QueuedWait | null = r.state !== "queued" ? null : {
       parentId: r.parent_id === null ? null : Number(r.parent_id), queuedMs: Number(r.queued_ms), queuedSince: r.queued_since === null ? null : Number(r.queued_since), since: Number(r.since),
-      promptId: r.prompt_id, tier: r.tier as Tier, repos: callRepos({ repos: r.repos, refs: items(r.items), repo: r.repo }),
+      promptId: r.prompt_id, tier: r.tier as Tier, repos: callRepos({ repos: r.repos, refs: items(r.items), repo: r.repo }), roomSeenAt: r.room_seen_at === null ? null : Number(r.room_seen_at), refusedToken: r.refused_token === null ? null : Number(r.refused_token),
     };
-    out.set(id, { call, liveness, lost: lostIds.has(id), gone: goneIds.has(id), parentLive: parentIds.has(id), queued });
+    out.set(id, { call, liveness, lost: lostIds.has(id), gone: goneIds.has(id), parentLive: parentIds.has(id), parentSlotBusy: slotBusyIds.has(id), queued });
   }
   return out;
 }
@@ -101,9 +172,12 @@ export async function loadCallPolls(db: Db, ids: number[], nowMs: number): Promi
 /** Marks the done and failed calls that were read and clears their replies, so each is handed out once, a done one can no longer be adopted, and a failed one no longer wakes a park. 1 statement. */
 export async function takeReplies(db: Db, ids: number[], nowMs: number): Promise<void> {
   if (!ids.length) return;
-  const q = queryDb(db);
-  await q.run(q.k.updateTable("main.remote_calls").set({ reply: null, consumed_at: nowMs }).where(inList(db, "id", ids, "bigint")).where("state", "in", ["done", "failed"]).where("consumed_at", "is", null));
+  await queryDb(db).run(takeRepliesQuery(db, ids, nowMs));
 }
+
+/** takeReplies's statement, for a write that sends it with its own (a compare-and-set on the calls' own rows). */
+export const takeRepliesQuery = (db: Db, ids: readonly number[], nowMs: number) =>
+  queryDb(db).k.updateTable("main.remote_calls").set({ reply: null, consumed_at: nowMs }).where(inList(db, "id", [...ids], "bigint")).where("state", "in", ["done", "failed"]).where("consumed_at", "is", null);
 
 /** `GROUP BY job_id`: whether each job has queued calls (for a caller that polls) and when the last lease was taken. */
 export async function loadRemoteQueueStates(db: Db, jobIds: number[], now: number): Promise<Map<number, { queued: boolean; lastLeaseAt: number | null }>> {
@@ -158,6 +232,14 @@ export async function loadLiveCallItems(db: Db): Promise<{ jobId: number | null;
   return rows.map((r) => ({ jobId: r.job_id === null ? null : Number(r.job_id), items: items(r.items) }));
 }
 
+/** Model calls queued and not leased, of the repos `repos` (not those of no repository), with the oldest one's queued time (ms). 1 statement. */
+export async function countQueuedCalls(db: Db, repos: readonly string[]): Promise<{ n: number; oldestMs: number | null }> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("main.remote_calls").select((eb) => [eb.fn.countAll<number>().as("n"), eb.fn.min<number | null>("queued_since").as("oldest")])
+    .where("state", "=", "queued").where(inList(db, "repo", repos.length ? [...repos] : [""])));
+  return { n: Number(r?.n ?? 0), oldestMs: r?.oldest == null ? null : Number(r.oldest) };
+}
+
 /** Interactive-lane calls other than Discord's (src/remote/interactive-slots.ts) queued and not leased. 1 statement. */
 export async function countQueuedInteractive(db: Db): Promise<number> {
   const q = queryDb(db);
@@ -178,15 +260,30 @@ export async function loadRunHelperVersion(db: Db, runId: number): Promise<strin
  * (`--allowedTools`); null when the run has no call or its arguments name no tool list. 1 statement.
  */
 export async function loadRunAllowedTools(db: Db, runId: number): Promise<string[] | null> {
+  return argsOf(await latestBundle(db, runId, "runners.loadRunAllowedTools"));
+}
+
+/** Whether the latest call of agent run `runId` starts subagents of its own (its `claude` hints carry `--agents` definitions). 1 statement. */
+export async function loadRunHasSubagents(db: Db, runId: number): Promise<boolean> {
+  const b = await latestBundle(db, runId, "runners.loadRunHasSubagents");
+  return typeof b?.hints?.claude?.agents === "string";
+}
+
+type StoredHints = { hints?: { claude?: { args?: unknown; agents?: unknown } } };
+/** The bundle of agent run `runId`'s latest call, parsed; null when it has none or it does not parse. */
+async function latestBundle(db: Db, runId: number, label: string): Promise<StoredHints | null> {
   const q = queryDb(db);
-  const r = await q.get(q.k.selectFrom("main.remote_calls").select("bundle").where("run_id", "=", runId).orderBy("id", "desc").limit(1), { label: "runners.loadRunAllowedTools" });
+  const r = await q.get(q.k.selectFrom("main.remote_calls").select("bundle").where("run_id", "=", runId).orderBy("id", "desc").limit(1), { label });
   if (!r) return null;
-  let args: unknown;
   try {
-    args = (JSON.parse(r.bundle) as { hints?: { claude?: { args?: unknown } } }).hints?.claude?.args;
+    return JSON.parse(r.bundle) as StoredHints;
   } catch {
     return null;
   }
+}
+
+function argsOf(b: StoredHints | null): string[] | null {
+  const args = b?.hints?.claude?.args;
   if (!Array.isArray(args)) return null;
   const i = args.indexOf("--allowedTools");
   return i >= 0 && typeof args[i + 1] === "string" ? (args[i + 1] as string).split(",") : null;

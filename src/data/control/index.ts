@@ -1,4 +1,5 @@
 export * from "./settings.ts";
+export { confirmedApp, confirmedPrompts, confirmHeld, heldMarksQuery, heldSlug, holdSlug, type HeldMarks } from "./held.ts";
 export * from "./repos.ts";
 export * from "./hidden.ts";
 export * from "./ping.ts";

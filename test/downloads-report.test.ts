@@ -143,7 +143,7 @@ test("container image pulls count as Linux Flatpak downloads of the newest relea
   const { db, poll, set } = await setup();
   const r1 = release(1, "v1.0.0", "2026-10-01T00:00:00Z", [asset(11, "photocraft-1.0.0-linux-x86_64.deb", 100)]);
   const images = (ghcr: number | null, hub: number | null): RepoReleases["images"] =>
-    [{ registry: "ghcr", image: "ghcr.io/storytold/photocraft", pulls: ghcr }, { registry: "dockerhub", image: "docker.io/storytold/photocraft", pulls: hub }];
+    [{ registry: "ghcr", image: "ghcr.io/home-org/photocraft", pulls: ghcr }, { registry: "dockerhub", image: "docker.io/home-org/photocraft", pulls: hub }];
   set({ stars: 1, releases: [r1], images: images(3000, 200) });
   await poll(T0);
   assert.equal((await dl(db, "all", T0)).totals.downloads, 3300);
@@ -163,7 +163,7 @@ test("an image whose registry read failed for longer than STALE_MS starts a new 
   const { db, poll, set } = await setup();
   const r1 = release(1, "v1.0.0", "2026-10-01T00:00:00Z", [asset(11, "photocraft-1.0.0-linux-x86_64.deb", 100)]);
   const images = (ghcr: number, hub: number | null): RepoReleases["images"] =>
-    [{ registry: "ghcr", image: "ghcr.io/storytold/photocraft", pulls: ghcr }, { registry: "dockerhub", image: "docker.io/storytold/photocraft", pulls: hub }];
+    [{ registry: "ghcr", image: "ghcr.io/home-org/photocraft", pulls: ghcr }, { registry: "dockerhub", image: "docker.io/home-org/photocraft", pulls: hub }];
   set({ stars: 1, releases: [r1], images: images(3000, 200) });
   await poll(T0);
   // Docker Hub fails for 8 hours, read every 2 hours, so the repo itself is never stale.
@@ -189,7 +189,86 @@ test("an image whose registry read failed for longer than STALE_MS starts a new 
 test("image pulls are read from the GHCR package page and the Docker Hub API, and a failed read is null", async () => {
   const page = '<span class="d-block color-fg-muted text-small tmp-mb-1">Total downloads</span>\n            <h3 title="3010">3.01K</h3>';
   const get = (async (url: string) => url.startsWith("https://github.com/") ? new Response(page) : new Response("{}", { status: 404 })) as typeof fetch;
-  assert.deepEqual((await imagePulls("storytold", "PhotoCraft", get)).map((i) => [i.image, i.pulls]), [["ghcr.io/storytold/photocraft", 3010], ["docker.io/storytold/photocraft", null]]);
+  assert.deepEqual((await imagePulls("home-org", "PhotoCraft", get)).map((i) => [i.image, i.pulls]), [["ghcr.io/home-org/photocraft", 3010], ["docker.io/home-org/photocraft", null]]);
   const hub = (async (url: string) => url.startsWith("https://hub.docker.com/") ? Response.json({ pull_count: 255 }) : Promise.reject(new Error("down"))) as typeof fetch;
-  assert.deepEqual((await imagePulls("storytold", "photocraft", hub)).map((i) => i.pulls), [null, 255]);
+  assert.deepEqual((await imagePulls("home-org", "photocraft", hub)).map((i) => i.pulls), [null, 255]);
+});
+
+test("image pulls stay with the release that was newest when they were read", async () => {
+  const { db, poll, set } = await setup();
+  const r1 = release(1, "v1.0.0", "2026-10-01T00:00:00Z", [asset(11, "photocraft-1.0.0-linux-x86_64.deb", 100)]);
+  const images = (ghcr: number): RepoReleases["images"] => [{ registry: "ghcr", image: "ghcr.io/home-org/photocraft", pulls: ghcr }];
+  set({ stars: 1, releases: [r1], images: images(5000) });
+  await poll(T0);
+  set({ stars: 1, releases: [r1], images: images(5100) });
+  await poll(T0 + H);
+  const r2 = release(2, "v1.1.0", "2026-11-01T11:30:00Z", [asset(21, "photocraft-1.1.0-linux-x86_64.deb", 0)]);
+  set({ stars: 1, releases: [r1, r2], images: images(5150) });
+  const t = T0 + 2 * H;
+  await poll(t);
+  const all = await dl(db, "all", t);
+  const version = (tag: string) => all.versions.find((b) => b.label === `PhotoCraft ${tag}`)?.count ?? 0;
+  assert.ok(version("v1.0.0") > version("v1.1.0"), "the older release keeps the pulls read while it was newest");
+  assert.equal(version("v1.1.0"), 5150 - 5100, "the newer release counts only the pulls since it appeared");
+  assert.equal(all.totals.downloads, 100 + 5150, "the image's rows add up to its running count");
+  const today = await dl(db, "today", t);
+  assert.deepEqual(today.releases.map((x) => [x.tag, x.downloads]), [["v1.1.0", 5150 - 5100], ["v1.0.0", 5100 - 5000]]);
+});
+
+test("a nightly-only app's image pulls stay nightly once a full release appears", async () => {
+  const { db, poll, set } = await setup();
+  const nightly: GhRelease = { id: 2, tag_name: "v1.0.1-nightly.20261101.1", name: "photocraft Nightly v1.0.1-nightly.20261101.1", draft: false, prerelease: true,
+    published_at: "2026-11-01T09:00:00Z", assets: [asset(21, "photocraft-1.0.1-nightly.20261101.1-linux-x86_64.deb", 0)] };
+  const images = (ghcr: number): RepoReleases["images"] => [{ registry: "ghcr", image: "ghcr.io/home-org/photocraft", pulls: ghcr }];
+  set({ stars: 1, releases: [nightly], images: images(1000) });
+  await poll(T0);
+  set({ stars: 1, releases: [nightly], images: images(1100) });
+  await poll(T0 + H);
+  const today = async (t: number) => { const r = await dl(db, "today", t); return [r.totals.downloads, r.totals.nightlyDownloads]; };
+  assert.deepEqual(await today(T0 + H), [0, 100]);
+  const stable = release(3, "v1.0.1", "2026-11-01T11:40:00Z", [asset(31, "photocraft-1.0.1-linux-x86_64.deb", 0)]);
+  set({ stars: 1, releases: [stable, nightly], images: images(1100) });
+  await poll(T0 + 2 * H);
+  assert.deepEqual(await today(T0 + 2 * H), [0, 100], "a full release does not take the nightly pulls");
+  set({ stars: 1, releases: [stable, nightly], images: images(1130) });
+  await poll(T0 + 3 * H);
+  assert.deepEqual(await today(T0 + 3 * H), [30, 100], "pulls read after the full release appeared count as its downloads");
+  const all = await dl(db, "all", T0 + 3 * H);
+  assert.deepEqual([all.totals.downloads, all.totals.nightlyDownloads], [30, 1100]);
+});
+
+test("image pulls of a release that is no longer a full release move to the newest one, and earlier rows return after a poll that lists none", async () => {
+  const r1 = release(1, "v1.0.0", "2026-10-01T00:00:00Z", [asset(11, "photocraft-1.0.0-linux-x86_64.deb", 0)]);
+  const r2 = release(2, "v1.1.0", "2026-11-01T10:30:00Z", [asset(21, "photocraft-1.1.0-linux-x86_64.deb", 0)]);
+  const images = (ghcr: number): RepoReleases["images"] => [{ registry: "ghcr", image: "ghcr.io/home-org/photocraft", pulls: ghcr }];
+  for (const [how, after] of [["deleted", [r1]], ["drafted", [r1, { ...r2, draft: true }]], ["pre-release", [r1, { ...r2, prerelease: true }]], ["none listed", []]] as const) {
+    const { db, poll, set } = await setup();
+    const read = async (releases: readonly GhRelease[], pulls: number, t: number) => { set({ stars: 1, releases: [...releases], images: images(pulls) }); await poll(t); };
+    const health = async (t: number) => (await dl(db, "all", t)).releases.map((x) => [x.tag, x.latest, x.downloads]);
+    await read([r1], 5000, T0);
+    await read([r1, r2], 5010, T0 + H);
+    await read(after, 5010, T0 + 2 * H);
+    if (after.length) assert.deepEqual(await health(T0 + 2 * H), [["v1.0.0", true, 5010]], how);
+    await read([r1, r2], 5020, T0 + 3 * H);
+    assert.deepEqual(await health(T0 + 3 * H), [["v1.1.0", true, 20], ["v1.0.0", false, 5000]], how);
+  }
+});
+
+test("image pulls keep being counted after the registry's count drops or the owner is renamed", async () => {
+  const { db, poll, set } = await setup();
+  const r1 = release(1, "v1.0.0", "2026-10-01T00:00:00Z", [asset(11, "photocraft-1.0.0-linux-x86_64.deb", 0)]);
+  const r2 = release(2, "v1.1.0", "2026-11-01T10:30:00Z", [asset(21, "photocraft-1.1.0-linux-x86_64.deb", 0)]);
+  const read = async (releases: GhRelease[], pulls: number, t: number, owner = "home-org") => {
+    set({ stars: 1, releases, images: [{ registry: "ghcr", image: `ghcr.io/${owner}/photocraft`, pulls }] });
+    await poll(t);
+  };
+  const totals = async (t: number) => [(await dl(db, "all", t)).totals.downloads, (await dl(db, "today", t)).totals.downloads];
+  await read([r1], 5000, T0);
+  await read([r1, r2], 5010, T0 + H);
+  await read([r1, r2], 100, T0 + 2 * H);
+  assert.deepEqual(await totals(T0 + 2 * H), [100, 10], "All follows the lower count; the recorded increases stay");
+  await read([r1, r2], 600, T0 + 3 * H);
+  assert.deepEqual(await totals(T0 + 3 * H), [600, 510]);
+  await read([r1, r2], 630, T0 + 4 * H, "craft");
+  assert.deepEqual(await totals(T0 + 4 * H), [630, 540]);
 });

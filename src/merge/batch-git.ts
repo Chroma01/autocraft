@@ -1,8 +1,25 @@
 // Git side of an integration batch, in the same locked-down bare cache repository as the fix-up step: merges
 // are computed in memory with `git merge-tree`, so no working tree exists and no hook, filter or repo code runs.
-import { failReason, Git } from "../github/git.ts";
+import { failReason, Git, GitKilledError } from "../github/git.ts";
 
 export class BatchGit extends Git {
+  private ready: Promise<void> | null = null;
+
+  /**
+   * Git.git, on a clone that is made first where this process has none, or half of one: each process may have clones of its own, so any command can be
+   * the first on one. A pass that runs no git makes no clone, and one that finds its clone starts no process for it.
+   */
+  override async git(...a: Parameters<Git["git"]>): ReturnType<Git["git"]> {
+    this.ready ??= this.configured().then((whole) => (whole ? undefined : this.init()));
+    try {
+      await this.ready;
+    } catch (e) {
+      this.ready = null;
+      throw e;
+    }
+    return super.git(...a);
+  }
+
   /** Fetches the default branch and returns its head commit. */
   async fetchMain(org: string, repo: string, branch: string): Promise<string> {
     await this.init();
@@ -13,8 +30,20 @@ export class BatchGit extends Git {
   /** The tree of merging commit `b` into `a`, or null when they conflict. */
   async mergeTree(a: string, b: string): Promise<string | null> {
     const r = await this.git(["merge-tree", "--write-tree", "--no-messages", a, b]);
+    // A kill also exits 1 (exec.ts), so the signal is read before code 1 counts as a conflict.
+    if (r.signal) {
+      const lines = r.stderr.split("\n").map((l) => l.trim()).filter(Boolean);
+      // failReason names the kill and the run time; git's stderr lines come first, and failReason gets none so the last is not repeated.
+      const note = failReason({ ...r, stderr: "" });
+      throw new GitKilledError(`git merge-tree failed: ${lines.length === 0 ? note : `${lines.join("; ")}; ${note}`}`);
+    }
     if (r.code === 1) return null;
-    if (r.code !== 0) throw new Error(`git merge-tree failed: ${failReason(r)}`);
+    // The whole of git's stderr, not its last line: a missing object is named on an earlier line ("error: Could not read <id>")
+    // than the fatal one git 2.43 ends on ("refusing to merge unrelated histories"), and the caller tells a read error by it.
+    if (r.code !== 0) {
+      const lines = r.stderr.split("\n").map((l) => l.trim()).filter(Boolean);
+      throw new Error(`git merge-tree failed: ${lines.length === 0 ? failReason(r) : lines.join("; ")}`);
+    }
     return r.stdout.split("\n")[0]!.trim();
   }
 
@@ -49,6 +78,14 @@ export class BatchGit extends Git {
   /** Whether commit `sha` is in the cache. */
   async hasCommit(sha: string): Promise<boolean> {
     return (await this.git(["cat-file", "-e", `${sha}^{commit}`])).code === 0;
+  }
+
+  /** The commits of `shas` that are not in the cache, read with one git process. Throws when git cannot tell. */
+  async missing(shas: readonly string[]): Promise<string[]> {
+    const all = [...new Set(shas)];
+    if (!all.length) return [];
+    const lines = (await this.must(["cat-file", "--batch-check"], { input: all.map((s) => `${s}^{commit}\n`).join("") })).split("\n");
+    return all.filter((_, i) => / missing$/.test(lines[i] ?? ""));
   }
 
   /**
@@ -91,7 +128,8 @@ export class BatchGit extends Git {
    * rebuilt on the same base with the same heads is the same commit and keeps its CI run.
    */
   async fixedDate(parents: readonly string[]): Promise<string> {
-    const out = await this.must(["show", "-s", "--format=%ct", ...parents]);
+    // `git log --no-walk` reads only the commits; `git show` of a merge reads its parents' trees, which a partial fetch may lack.
+    const out = await this.must(["log", "--no-walk=unsorted", "--format=%ct", ...parents]);
     const latest = Math.max(0, ...out.split("\n").map((l) => Number(l.trim())).filter(Number.isFinite));
     return `${latest} +0000`;
   }

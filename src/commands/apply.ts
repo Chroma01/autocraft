@@ -3,9 +3,11 @@
 import { t } from "../i18n/index.ts";
 import { parsePinRef, parsePrRef, repinTarget } from "../task/kinds/repin-manifest.ts";
 import { trackedDep } from "../owners.ts";
-import { AUTO_RULE, itemId, proposalOf, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN, type By, type Facts, type Goal, type ItemKey, type ItemRow, type LiveTasks, type OffDefaultPin, type Part, type Question, type Recommendation } from "../item/contract.ts";
+import { commentPieces, GITHUB_COMMENT_MAX } from "../github/note.ts";
+import { scrub } from "../runner/scrub.ts";
+import { ANSWERS_KEPT, askedWork, AUTO_RULE, droppedOf, itemId, proposalOf, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN, sameApproval, type By, type DroppedRefusal, type DroppedWork, type Facts, type Goal, type ItemKey, type ItemRow, type LiveTasks, type OffDefaultPin, type Part, type Question, type Recommendation } from "../item/contract.ts";
 import type { Effect } from "../effects/contract.ts";
-import { ownedBy } from "../owners.ts";
+import { writtenRepo } from "../owners.ts";
 import { isIssueReview, pushesOf, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
 import type { Command } from "./contract.ts";
 import { partsMatching } from "./parts.ts";
@@ -25,6 +27,12 @@ export type Applied = {
   queuedBehind: number | null;
   /** The one-line confirmation, the same on every surface. */
   line: string;
+  /** Whether the row's approval is the one it had, or the automatic rule's taken over by the sender: no command withdrew it or gave another. */
+  approvalStands?: boolean;
+  /** The commands ask for a full review before the merge. */
+  asksReview?: boolean;
+  /** The parts a `fix` planned, also those that were planned already. */
+  fixes?: number[];
 };
 
 export type ApplyContext = {
@@ -43,6 +51,11 @@ export type ApplyContext = {
   replyRef?: string;
   /** The event key of the command or answer being applied: kept in the trigger of each task it asks for (TaskTrigger.said). */
   said?: string;
+  /**
+   * The written reason a merge gives over a blocker a fresh check confirmed (Part.verify): the person's message text, which must
+   * say more than the command (reasonGiven). Absent: no reason.
+   */
+  reason?: string;
   /** The links the item waits on (LinkFacts.waitsOn), with the head a pin was read at: what an `ignore` names. */
   linked?: readonly Linked[];
   /** The pins not on their repo's default branch (LinkFacts.offDefault): what an `ignore <repo>@<commit>` names. */
@@ -53,6 +66,10 @@ export type ApplyContext = {
   reviewed?: Reviewed;
   /** The update the row's goal work waits on (ItemRow.updateFirst) will not reach the head (PrFacts.afterUpdate dropped). */
   updateDropped?: boolean;
+  /** The PR's approver has no write access, or it cannot be read (approverOutOn): a merge command approves it in its sender's name. */
+  approverOut?: boolean;
+  /** The refused pushes that still hold dropped work (src/item/carry-accept.ts refusedHere): a yes that sends the rest keeps their work. */
+  refused?: readonly DroppedRefusal[];
   /** The task whose end asked the open question (Facts.asker): what an `answer` runs again. */
   asker?: Task | null;
   /**
@@ -65,6 +82,8 @@ export type ApplyContext = {
    * (Part.handedTo), and the request plans them on the PR.
    */
   implementationPr?: number | null;
+  /** The issue's labels call for an investigation, whoever asked for one (IssueFacts.bug). */
+  bug?: boolean;
 };
 
 /** Commands that set or change an item's goal work, which waits for an `update` earlier in the same message (ItemRow.updateFirst). */
@@ -109,10 +128,13 @@ export function recommendedImplement(rec: Recommendation | null | undefined): Ex
   return implement && !commands.some((c) => STOPS_IMPLEMENT.has(c.word)) ? implement : null;
 }
 
-/** The parts with instructions for the implementation added as a person's planned part, once. */
-export function withInstructions(parts: readonly Part[], instructions: string | undefined): Part[] {
+/**
+ * The parts with instructions for the implementation added as a person's planned part, once, numbered after the parts and `floor`
+ * (the item's highest outside finding number, ItemRow.outsideN).
+ */
+export function withInstructions(parts: readonly Part[], instructions: string | undefined, floor = 0): Part[] {
   if (!instructions || parts.some((p) => p.source === "person" && p.title === instructions)) return [...parts];
-  return [...parts, { n: Math.max(0, ...parts.map((p) => p.n)) + 1, title: instructions, source: "person", blocking: false, state: "planned" }];
+  return [...parts, { n: Math.max(0, floor, ...parts.map((p) => p.n)) + 1, title: instructions, source: "person", blocking: false, state: "planned" }];
 }
 
 /** The head the person saw (`head` of a request, a command or an answer event); null when the surface did not give one. */
@@ -121,14 +143,28 @@ export function seenHeadOf(x: object): string | null {
   return typeof head === "string" && head ? head : null;
 }
 
+/**
+ * The dropped work `list` does not send again. Each `do` stands for one entry; of entries with the same words, for one no refused
+ * push still holds, since the question recommends only those.
+ */
+function unsent(dropped: readonly DroppedWork[], list: readonly Command[], refused: readonly DroppedRefusal[]): DroppedWork[] {
+  const holds = (d: DroppedWork): boolean => refused.some((x) => x.taskId === d.refused?.taskId && x.head === d.refused.head && x.why === d.refused.why);
+  const left = [...dropped.filter((d) => !holds(d)), ...dropped.filter(holds)];
+  for (const c of list) {
+    const i = c.word === "do" ? left.findIndex((d) => d.words === c.instructions) : -1;
+    if (i >= 0) left.splice(i, 1);
+  }
+  return dropped.filter((d) => left.includes(d));
+}
+
 /** Commands after which the merge no longer waits for asked work that did not run: a merge, or new work in the person's words. */
 const endsDropped = (c: Command): boolean => c.word === "merge" || c.word === "answer" || c.word === "implement" || (c.word === "do" && c.form === "push");
 
 /** Goal work a command sets: without an `after` beside it, it clears the `after` an earlier command set (ItemRow.after). */
-const CLEARS_AFTER: ReadonlySet<Command["word"]> = new Set(["review", "merge", "fix", "implement", "plan", "release", "close"]);
+const CLEARS_AFTER: ReadonlySet<Command["word"]> = new Set(["review", "merge", "fix", "implement", "plan", "release", "close", "batch-and-fix"]);
 
-/** Commands that leave an open question open: they change the priority, park the item, take it over, or only ask about it. */
-const ASIDE: ReadonlySet<Command["word"]> = new Set(["weight", "hold", "backlog", "take", "update"]);
+/** Commands that leave an open question open: they change the priority, park the item, take it over, or only ask about it; `batch and fix` leaves it until the batch's pull request holds the item. */
+const ASIDE: ReadonlySet<Command["word"]> = new Set(["weight", "hold", "backlog", "take", "update", "batch-and-fix"]);
 
 /** Whether the commands answer the item's open question; otherwise they apply beside it and it stays open. */
 export function answersQuestion(commands: readonly Command[]): boolean {
@@ -165,14 +201,34 @@ function chosen(c: Command): Command {
 }
 
 /** The instruction of a task a chosen command runs: the person's choice, never the option's words (TaskTrigger.chose). */
-export const choiceLine = (login: string): string => `${login} chose the recommended option of the open question.`;
+export const choiceLine = (by: Pick<By, "login">, approver: string | null = null): string => (by.login === AUTO_RULE
+  ? `AutoCraft took the recommended option of its question; ${approver ?? "the approver"} approved the merge and did not read the option.`
+  : `${by.login} chose the recommended option of the open question.`);
 
-/** Task kinds whose decision question a person answers in their own words: the same task runs again with them. */
+/** Task kinds whose decision or failed-twice question a person answers in their own words: the same task runs again with them. */
 export const ANSWERED_KINDS: ReadonlySet<TaskKind> = new Set<TaskKind>(["fix", "ci-fix", "conflict", "implement", "plan", "do"]);
 
-/** The task an `answer` to `q` runs again: the task whose end asked it, when it asked a decision and is of ANSWERED_KINDS. */
+/**
+ * The task an `answer` to `q` runs again: the task whose end asked it, when it is of ANSWERED_KINDS and asked a decision or failed
+ * twice (the question names it, Cause `failed-twice` taskId).
+ */
 export function taskAgain(q: Question | null | undefined, asker: Task | null | undefined): Task | null {
-  return q && asker && q.cause.kind === "decision" && q.taskId === asker.id && ANSWERED_KINDS.has(asker.kind) ? asker : null;
+  return q && asker && (q.cause.kind === "decision" || q.cause.kind === "failed-twice") && q.taskId === asker.id && ANSWERED_KINDS.has(asker.kind) ? asker : null;
+}
+
+/** Task kinds that carry the item's kept answers (ItemRow.answers): the pushing work. */
+const CARRY_KINDS: ReadonlySet<TaskKind> = new Set<TaskKind>(["fix", "ci-fix", "conflict", "implement", "do"]);
+
+/**
+ * The spec as a task is made from it: a pushing work task carries the item's kept answers (TaskTrigger.answers), without one its
+ * own instruction holds already (a task run again with that answer, a `do` in the answer's words). A car's CI fix works on other
+ * PRs' code too, so it carries none. Pure; the one place both the session's prompt and the gate get them from.
+ */
+export function withAnswers(spec: TaskSpec, row: Pick<ItemRow, "answers">): TaskSpec {
+  const own = spec.instruction ?? "";
+  const answers = (row.answers ?? []).filter((a) => a.questionId === null || a.questionId !== spec.trigger.questionId).filter((a) => !own.includes(a.words.trim()));
+  if (!spec.pushes || !CARRY_KINDS.has(spec.kind) || spec.trigger.carFix || !answers.length) return spec;
+  return { ...spec, trigger: { ...spec.trigger, answers: answers.map((a) => ({ login: a.login, words: a.words })) } };
 }
 
 /**
@@ -187,13 +243,14 @@ export function answeredInstruction(given: string | null, login: string, words: 
 const withLine = (given: string | null, line: string): string => (given?.trim() ? `${given.trim()}\n\n${line}` : line);
 
 /**
- * What a task run again keeps of the asking task's trigger: the work it names, not who asked, how it was routed or the update it
- * waited on. An update's conflict keeps its key: it is the same update, and the work asked for after it waits on this run's merge
+ * What a task run again keeps of the asking task's trigger: the work it names, not who asked, how it was routed, the update it
+ * waited on or the answers it carried (withAnswers adds the item's current ones). An update's conflict keeps its key: it is the same update, and the work asked for after it waits on this run's merge
  * (facts.ts updateHeld).
  */
 function againTrigger(trigger: TaskTrigger): TaskTrigger {
-  const { said: _said, replyTo: _replyTo, questionId: _q, asked: _asked, chose: _chose, afterUpdate: _after, routeAs: _route, ...kept } = trigger;
-  return kept;
+  const { said: _said, replyTo: _replyTo, questionId: _q, asked: _asked, chose: _chose, afterUpdate: _after, routeAs: _route, answers: _answers, owed: _owed, ...kept } = trigger;
+  // A resolution for a car is judged by its own faults and its tests by the file it leaves, also when the task that asked was from before those rules.
+  return kept.batchResolve && kept.base !== undefined ? { ...kept, ownFaults: true, testsByFile: true } : kept;
 }
 
 const refText = (row: ItemRow): string => `${row.item.repo}#${row.item.number}`;
@@ -204,20 +261,25 @@ export type Linked = { item: ItemKey; head: string | null; after?: true };
 /** The links an `ignore` may name, from the item's facts (LinkFacts.waitsOn). */
 export const linkedOf = (f: Facts | null): Linked[] => (f?.links?.waitsOn ?? []).map((l) => ({ item: l.item, head: l.head, ...(l.source === "after" ? { after: true as const } : {}) }));
 
+/** Whether the PR's approval does not carry its merge: the approver has no write access (MergeFacts.approverCanWrite), or it cannot be read (approverUnread). */
+export const approverOutOn = (f: Facts | null): boolean => f?.kind === "pr" && (!!f.merge.approverUnread || f.merge.approverCanWrite === false);
+
 /** The dependencies that hold the item's work and have not landed (ApplyContext.holds), from its facts. */
 export const holdsOf = (f: Facts | null): { item: ItemKey; source: "after" | "body" }[] =>
   (f?.links?.waitsOn ?? []).flatMap((l) => (l.hold && (l.state === "open" || l.state === "closed") ? [{ item: l.item, source: l.source === "after" ? "after" as const : "body" as const }] : []));
 
-/** The pins among `pins` a target `[owner/]<repo>@<commit>` names, by the repo's name and, when written, its owner (parsePinRef). */
+/** The pins among `pins` a target `[owner/]<repo>@<commit>` names (parsePinRef; writtenRepo's rules for the repo). */
 function pinsNamed(pins: readonly OffDefaultPin[], target: string): OffDefaultPin[] {
   const m = parsePinRef(target);
-  return m ? pins.filter((p) => p.upstream.toLowerCase() === m.name.toLowerCase() && (m.owner === null || ownedBy(p.upstream, m.owner)) && p.commit.startsWith(m.commit)) : [];
+  const repo = m && writtenRepo(m.owner, m.name);
+  return m && repo ? pins.filter((p) => p.upstream === repo && p.commit.startsWith(m.commit)) : [];
 }
 
-/** The links among `linked` to the pull request a target as written names. */
+/** The links among `linked` to the pull request a target as written names (writtenRepo's rules for the repo). */
 function linkedNamed(linked: readonly Linked[], target: string): Linked[] {
   const ref = parsePrRef(target);
-  return ref ? linked.filter((l) => l.item.repo.toLowerCase() === ref.name.toLowerCase() && l.item.number === ref.number) : [];
+  const repo = ref && writtenRepo(ref.owner, ref.name);
+  return ref && repo ? linked.filter((l) => l.item.repo === repo && l.item.number === ref.number) : [];
 }
 
 /** An autorepin target's upstream in a tracked repo and its `via` branch, for the task's trigger; none for `off` or another repo. */
@@ -229,6 +291,11 @@ function repinOf(target: string | null, tracked: readonly string[] | undefined):
 const isRepin = (s: Pick<TaskSpec, "kind" | "trigger">): boolean => s.kind === "do" && s.trigger.preset === "autorepin";
 const listOf = (ns: readonly number[]): string => (ns.length === 1 ? String(ns[0]) : `${ns.slice(0, -1).join(", ")} and ${ns.at(-1)}`);
 const isOpen = (p: Part): boolean => p.state === "planned" || p.state === "listed";
+/** A blocker with a class a fresh check decides before a person may merge it as is or drop it (Part.verify). */
+export const verifiedClass = (p: Pick<Part, "blocking" | "class">): boolean => p.blocking && (p.class === "regression" || p.class === "security" || p.class === "data-loss");
+/** The fewest words a written reason has: a bare `merge` gives none. */
+const REASON_WORDS = 5;
+export const reasonGiven = (text: string | undefined): boolean => !!text && text.trim().split(/\s+/).length >= REASON_WORDS;
 
 /** The parts a part reference names: its number, or words of its title among the open parts. */
 function partNamed(row: ItemRow, part: number | string): Part[] {
@@ -272,6 +339,19 @@ export function applicable(row: ItemRow, commands: Command[], linked: readonly L
           return no(t("{ref} merges into {base}, not the default branch {branch}; update merges only the default branch into a pull request.", { ref, base: branches.base, branch: branches.defaultBranch }));
         }
         break;
+      case "batch-and-fix": {
+        if (row.kind === "issue") return no(t("{ref} is an issue; batch and fix is for pull requests.", { ref }));
+        if (words.length > 1) return no(t("batch and fix is sent alone, or with a weight: AutoCraft makes every other step on the batch's own pull request."));
+        if (branches?.base && branches.defaultBranch && branches.base !== branches.defaultBranch) {
+          return no(t("{ref} merges into {base}, not the default branch {branch}; batch and fix merges only into the default branch.", { ref, base: branches.base, branch: branches.defaultBranch }));
+        }
+        if (row.repair?.kind === "batch") return no(t("{ref} is a repair batch's own pull request already.", { ref }));
+        if (row.repair?.kind === "member") {
+          return no(row.repair.pr ? t("{ref} is being fixed in #{pr} already.", { ref, pr: row.repair.pr }) : t("{ref} is being put into a repair batch already.", { ref }));
+        }
+        if (row.mergeStarted || row.mergeRiding) return no(t("{ref} is being merged already.", { ref }));
+        break;
+      }
       case "ignore": {
         if (row.kind === "issue" && !linkedNamed(linked, c.target).length) return no(t("{ref} is an issue; ignore is for pull requests, and for an item the issue's work waits for.", { ref }));
         if (!linkedNamed(linked, c.target).length && !pinsNamed(offDefault, c.target).length) {
@@ -287,6 +367,7 @@ export function applicable(row: ItemRow, commands: Command[], linked: readonly L
         if (!found.length) return no(typeof c.part === "number" ? t("{ref} has no part {n}.", { ref, n: c.part }) : t("No open part of {ref} matches “{words}”.", { ref, words: c.part }));
         if (found.length > 1) return no(t("“{words}” names parts {parts} of {ref}: drop them by number.", { ref, words: String(c.part), parts: listOf(found.map((p) => p.n)) }));
         if (found[0]!.state === "fixed") return no(t("Part {n} of {ref} is fixed already.", { ref, n: found[0]!.n }));
+        if (found[0]!.verify?.verdict === "confirmed" && !found[0]!.outside) return no(t("Part {n} of {ref} is confirmed by a fresh check: fix it, or merge with a written reason.", { ref, n: found[0]!.n }));
         break;
       }
       case "resume":
@@ -324,11 +405,14 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
 
   const list = expandAnswer(commands, o.question);
   // `after`: the work this message sets waits for those items (ItemRow.after). Goal or pushing work sent without one ends the
-  // wait an earlier `after` set; a hold, backlog, weight, take or question leaves it.
+  // wait an earlier `after` set; a hold, backlog, weight, take or question leaves it. The reply names only the items that still
+  // hold (ApplyContext.holds): one that has landed no longer held anything, so it leaves the row silently.
   const afterCmd = list.find((c): c is Extract<Command, { word: "after" }> => c.word === "after");
-  const clearsAfter = !afterCmd && !!r.after?.length && list.some((c) => CLEARS_AFTER.has(c.word) || (c.word === "do" && c.form === "push") || c.word === "answer");
+  // Only a person's work ends the wait a person set: AutoCraft's own answer (src/item/standing.ts) queues its work behind it.
+  const clearsAfter = !afterCmd && by.login !== AUTO_RULE && !!r.after?.length && list.some((c) => CLEARS_AFTER.has(c.word) || (c.word === "do" && c.form === "push") || c.word === "answer");
   if (clearsAfter) {
-    lines.push(t("No longer waits for {items}.", { items: (r.after ?? []).map(itemId).join(", ") }));
+    const waiting = (r.after ?? []).filter((k) => (o.holds ?? []).some((h) => h.source === "after" && itemId(h.item) === itemId(k)));
+    if (waiting.length) lines.push(t("No longer waits for {items}.", { items: waiting.map(itemId).join(", ") }));
     delete r.after;
   }
   // While a dependency holds the work, pushing work waits in the requests: next() starts it once each has landed.
@@ -338,7 +422,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   // The head a person's start, answer or `do` was written at; check 14 approves fork runs only there.
   const seen = by.login !== AUTO_RULE && r.kind === "pr" ? o.seenHead ?? o.head : null;
   if (seen && ((o.question && answersQuestion(commands)) || list.some((c) => c.word === "do"))) r.seenHead = seen;
-  if (o.question && answersQuestion(commands)) lines.push(t("Answered by {login}.", who));
+  if (o.question && answersQuestion(commands)) lines.push(by.login === AUTO_RULE ? t("AutoCraft took its recommendation: {login} approved the merge.", { login: row.approved?.login ?? t("nobody") }) : t("Answered by {login}.", who));
   if (!o.question && row.parked && commands.some((c) => c.word === "yes")) list.unshift({ word: "resume" });
   // A person's next command lifts the hold of goal work whose update did not reach the head; an update in it ties that work again.
   const heldFirst = r.updateFirst?.why !== undefined || (r.updateFirst !== null && r.updateFirst !== undefined && o.updateDropped === true);
@@ -355,16 +439,24 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   // A fix-up with nothing listed yet needs a review to find what to fix: a full review before the merge, or a review on its own,
   // whose findings are planned for fixing (ItemRow.afterReview). After a full review that left nothing open, there is nothing to fix.
   const fixUpBlind = r.kind === "pr" && list.some((c) => c.word === "fix" && c.parts === null) && !r.parts.some(isOpen);
-  // A yes to "the approver lost write access" approves in the answerer's name: keeping the old approver would ask it again.
-  const reapproves = o.question !== null && answersQuestion(commands) && o.question.cause.kind === "cannot" && o.question.cause.rule === "approver-access";
+  // A yes to "the approver lost write access" approves in the answerer's name: keeping the old approver would ask it again. So does a
+  // person's merge command before that question is asked, or while the access cannot be read: it may never be, as when the account was
+  // renamed or deleted.
+  const reapproves = (o.approverOut === true && by.login !== AUTO_RULE)
+    || (o.question !== null && answersQuestion(commands) && o.question.cause.kind === "cannot" && o.question.cause.rule === "approver-access");
   // A person's start or merge approval on a PR records the head their surface showed them (By.head), or, from a surface that names
   // none, the head the start accepts (the facts' head); a carry needs it at the carried head. The facts' head goes only on the
   // sender's own By: another person's earlier start or approval stays as it was, since they never acted on that head.
   const given = by.login !== AUTO_RULE && r.kind === "pr" ? o.seenHead ?? o.head : null;
   const atSeen = (b: By): By => (given && (o.seenHead || b.login === by.login) ? { ...b, head: given } : b);
   const keepApproval = (): By => atSeen(r.approved && r.approved.login !== AUTO_RULE && !reapproves ? r.approved : by);
+  // Another person's start takes over the item author's own review start that nobody approved: the author may have started it from a
+  // review channel, where its review runs on their own Task Runner and decides nothing (src/remote/restricted.ts).
+  const lower = (s: string): string => s.toLowerCase();
+  const authorsOwnReview = (): boolean => r.goal === "review" && r.approved === null && r.started !== null && !!o.author && by.login !== AUTO_RULE
+    && lower(r.started.login) === lower(o.author) && lower(by.login) !== lower(o.author);
   const start = (goal: Goal): void => {
-    if (r.goal === null || r.started === null || r.started.login === AUTO_RULE) r.started = by;
+    if (r.goal === null || r.started === null || r.started.login === AUTO_RULE || authorsOwnReview()) r.started = by;
     r.started = atSeen(r.started);
     r.goal = goal;
     r.afterReview = null;
@@ -373,17 +465,32 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
     if (accepted) r.acceptedHead = accepted;
     if (seen) r.seenHead = seen;
   };
+  /**
+   * The start time a person keeps when they take over a PR the automatic rule started and approved for merge, else their own. Only
+   * while the PR is in the merge queue, or keeps its place there (ItemRow.mergePaused, or a merge call in flight), at the head they act on: it is queued once every check the rule's approval asked for covered
+   * that head (src/item/next.ts), so those checks still count and the PR keeps its place and its car. A PR not queued there may owe a
+   * check of AutoCraft's own push that a person's approval no longer asks for: it is reviewed anew. Read before the approval moves.
+   */
+  const ruleStart = (): By | null => {
+    const head = o.seenHead ?? o.head;
+    return r.kind === "pr" && by.login !== AUTO_RULE && r.goal === "merge" && r.started?.login === AUTO_RULE && r.approved?.login === AUTO_RULE
+      && !!head && (r.mergeQueued ?? r.mergePaused ?? r.mergeStarted)?.head === head ? { ...by, at: r.started.at } : null;
+  };
   let pushingPlaced = false;
   /** The key of an `update` earlier in the message: the pushing work after it waits for its merge (TaskTrigger.afterUpdate). */
   let updating: string | null = null;
   let updates = 0;
+  // Pushing work the automatic rule places beside a question these commands leave open starts once it is answered: the gate
+  // pushes none of AutoCraft's own work while a question is open (src/task/gate.ts itemLease). A person's runs beside it, and
+  // the question is checked against the new head after its push (src/item/next.ts besideQuestion).
+  const besideQuestion = by.login === AUTO_RULE && o.question && !proposalOf(o.question) && !answersQuestion(commands) ? o.question : null;
   const placePushing = (given: TaskSpec, what: string): void => {
     const spec = updating === null ? given : { ...given, trigger: { ...given.trigger, afterUpdate: updating } };
     const live = o.live.pushing;
     if (!held && !pushingPlaced && !all && !r.requests.length && (!live || (!live.claimed && live.task.requestedBy === null))) {
       if (live) replaced.push(live.task.id);
       tasks.push(spec);
-      lines.push(t("Queued: {what}.", { what }));
+      lines.push(besideQuestion ? t("Queued until question {id} is answered: {what}.", { what, id: besideQuestion.id }) : t("Queued: {what}.", { what }));
     } else {
       r.requests.push(spec);
       queuedBehind = live?.task.id ?? null;
@@ -395,19 +502,63 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   const replyTo = { via: by.via, ...(o.replyRef ? { ref: o.replyRef } : {}) };
   /** A command's words as a task takes them: the person's as its instruction, a chosen option's on the trigger only (TaskTrigger.chose). */
   const wordsOf = (c: { instructions: string; chosen?: true }): { instruction: string; chose?: string } =>
-    c.chosen ? { instruction: choiceLine(by.login), chose: c.instructions } : { instruction: c.instructions };
-  const doSpec = (instruction: string | null, form: "push" | "read-only", preset?: "autorepin", chose?: string): TaskSpec => ({
+    c.chosen ? { instruction: choiceLine(by, row.approved?.login), chose: c.instructions } : { instruction: c.instructions };
+  // A `do` AutoCraft's own answer makes is AutoCraft's work: it routes as a fix-up on the runners opted in to those, not only to the
+  // approver's (TaskTrigger.routeAs).
+  const ownRoute: TaskTrigger = by.login === AUTO_RULE ? { routeAs: "fix" } : {};
+  const doSpec = (instruction: string | null, form: "push" | "read-only", preset?: "autorepin", chose?: string, extra: TaskTrigger = {}): TaskSpec => ({
     item: row.item, kind: "do", scope: form, pushes: pushesOf("do", form), instruction,
-    trigger: { ...(preset ? { preset, ...repinOf(instruction, o.tracked) } : {}), replyTo, ...(o.said ? { said: o.said } : {}), ...(chose !== undefined ? { chose } : {}) },
+    trigger: { ...(preset ? { preset, ...repinOf(instruction, o.tracked) } : {}), ...ownRoute, replyTo, ...(o.said ? { said: o.said } : {}), ...(chose !== undefined ? { chose } : {}), ...extra },
     requestedBy: by, headAtStart: o.head,
   });
   /**
+   * The person's work AutoCraft's own answer goes on with (TaskTrigger.owed), so the hold comes back when the task ends without running
+   * it: the work of the task that asked, whatever the option's words, owed by the answer's first task alone; else the dropped work with
+   * these words (null: none). A record of it on the row moves to the task.
+   */
+  let askersWork = by.login === AUTO_RULE ? taskAgain(o.question, o.asker) : null;
+  const owedFor = (words: string | null): TaskTrigger => {
+    if (by.login !== AUTO_RULE) return {};
+    const asked = askersWork && askedWork(askersWork) ? droppedOf(askersWork, "", by.at) : undefined;
+    askersWork = null;
+    const kept = r.droppedWork?.find((d) => d.words === (asked?.words ?? words));
+    if (kept) r.droppedWork = r.droppedWork!.filter((d) => d !== kept);
+    const owed = kept ?? asked;
+    return owed ? { owed } : {};
+  };
+  /**
+   * Work AutoCraft's own answer does not run again (an update beside a fix): the asker's work stays on the row as work that did not
+   * run, so the merge keeps waiting for it. A task that ended by asking left no such record, so it is made here.
+   */
+  const keepAsked = (): void => {
+    if (by.login !== AUTO_RULE) return;
+    const asked = askersWork && askedWork(askersWork) ? droppedOf(askersWork, t("the answer to its question ran an update and a fix instead"), by.at) : undefined;
+    askersWork = null;
+    if (asked && !r.droppedWork?.some((d) => d.words === asked.words)) r.droppedWork = [...(r.droppedWork ?? []), asked];
+  };
+  /**
+   * A push `do` (or free words that become one) that answers a review's recommendation on a PR, in place of it: the question and the
+   * parts that recommendation names for fixing that are still open (every listed and planned part for a fix-up). Its push owes a
+   * fix-check of those parts (src/item/facts.ts owesCheck), whose end marks the ones it made fixed. Nothing when the answer runs a
+   * `fix` of its own, or the question is a proposal of a person's own words.
+   */
+  const answeredParts = (): TaskTrigger => {
+    const q = o.question;
+    if (!q || q.state !== "open" || q.kind !== "recommendation" || proposalOf(q) || r.kind !== "pr" || !answersQuestion(commands) || list.some((c) => c.word === "fix")) return {};
+    const open = r.parts.filter(isOpen).map((p) => p.n);
+    const named = new Set<number>();
+    for (const c of q.recommendation) if (c.word === "fix") for (const n of c.parts ?? open) if (open.includes(n)) named.add(n);
+    return named.size ? { questionId: q.id, parts: [...named].sort((a, b) => a - b) } : {};
+  };
+  /**
    * `investigate` on an issue: the investigation of the bug is queued at once, whatever the issue's classification and whether an
    * issue review ended already; a live issue review gives way to it, and a live investigation goes on. The item's review is then
-   * that investigation (IssueFacts.investigates), so its retries investigate too.
+   * that investigation (IssueFacts.investigates), so its retries investigate too, until a plain review is asked for after it
+   * (issueReviewAsked).
    */
   const investigation = (): void => {
     if (row.kind !== "issue") return;
+    r.reviewAskedAt = null;
     const live = o.live.readOnly.filter((x) => isIssueReview(x.task) && !replaced.includes(x.task.id));
     if (live.some((x) => x.task.scope === "investigate") || tasks.some((x) => x.kind === "review" && x.scope === "investigate")) return;
     replaced.push(...live.map((x) => x.task.id));
@@ -416,15 +567,34 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
       trigger: { replyTo, ...(o.said ? { said: o.said } : {}) }, requestedBy: by, headAtStart: o.head,
     });
   };
+  /**
+   * A plain `review`, `review and implement` or `review and plan` on an issue, or a `plan` that has the issue reviewed first (a
+   * bare one, or any on an issue with no goal): the person's latest review request is the issue review, so an investigation asked
+   * for before it no longer makes the item investigate (ItemRow.reviewAskedAt). Where the labels do not call for an investigation
+   * (ApplyContext.bug), a live one, a person's or a retry, gives way to it, as a live issue review gives way to `investigate`, and
+   * next() then starts the issue review; on a bug the live one is that review and goes on. After an issue review that has ended
+   * (reviewEnded) no new review starts, so nothing changes here and a live investigation goes on.
+   */
+  const issueReviewAsked = (): void => {
+    if (row.kind !== "issue" || reviewEnded) return;
+    r.reviewAskedAt = by.at;
+    if (o.bug) return;
+    for (const x of o.live.readOnly) if (x.task.kind === "review" && x.task.scope === "investigate" && !replaced.includes(x.task.id)) replaced.push(x.task.id);
+    for (let i = tasks.length - 1; i >= 0; i--) if (tasks[i]!.kind === "review" && tasks[i]!.scope === "investigate") tasks.splice(i, 1);
+  };
   // A hold, backlog, release or close also stops a carry that has not ended (ItemRow.carry); an ended one stays at its head.
   const clearWork = (): void => {
     all = true;
     r.requests = [];
     r.updateFirst = null;
     if (r.carry && r.carry.off === undefined) r.carry = null;
+    if (r.repair?.kind === "member") r.repair = null;
   };
 
+  let stands = true, asksReview = false;
+  const fixes: number[] = [];
   for (const c of list) {
+    const approved = r.approved;
     if (updating !== null && GOAL_WORK.has(c.word)) r.updateFirst = { key: updating, by: by.login };
     switch (c.word) {
       case "yes":
@@ -438,6 +608,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           lines.push(t("Investigation started by {login}: AutoCraft reproduces the bug, finds its root cause and writes a failing test; it comes back with one recommendation.", who));
           break;
         }
+        issueReviewAsked();
         lines.push(t("Review started by {login}; it comes back with one recommendation.", who));
         break;
       case "merge":
@@ -447,9 +618,12 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           lines.push(t("Approved for merge by {login}: the implementation merges when its review finds no blocker.", { login: r.approved.login }));
           break;
         }
+        r.fullReview = c.fullReview || fixUpBlind;
+        asksReview = r.fullReview;
+        // A full review the person asks for is a new one: the rule's reviews do not count for it.
+        if (!r.fullReview) r.started = ruleStart() ?? r.started;
         start("merge");
         r.approved = keepApproval();
-        r.fullReview = c.fullReview || fixUpBlind;
         lines.push(r.fullReview
           ? t("Approved for merge by {login} if the full review finds no blocker; AutoCraft makes its fixes and merges on green CI.", { login: r.approved.login })
           : t("Approved for merge by {login}; AutoCraft makes any outstanding fixes and merges on green CI.", { login: r.approved.login }));
@@ -465,7 +639,8 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         start(reviews ? "review" : "implement");
         if (reviews && !ended) r.afterReview = "implement";
         r.approved = c.thenMerge ? keepApproval() : null;
-        r.parts = withInstructions(withInstructions(r.parts, c.instructions), recommended?.instructions);
+        r.parts = withInstructions(withInstructions(r.parts, c.instructions, r.outsideN), recommended?.instructions, r.outsideN);
+        if (c.reviewFirst === true && !investigates) issueReviewAsked();
         if (investigates) {
           investigation();
           lines.push(c.thenMerge
@@ -511,8 +686,9 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           r.approved = c.thenMerge ? keepApproval() : null;
           r.fullReview = false;
           if (!ended || recommended) r.afterReview = "plan";
-          r.parts = withInstructions(withInstructions(r.parts, c.instructions), recommended?.instructions);
+          r.parts = withInstructions(withInstructions(r.parts, c.instructions, r.outsideN), recommended?.instructions, r.outsideN);
           if (investigates) investigation();
+          else issueReviewAsked();
           lines.push(investigates ? t("Investigation started by {login}; AutoCraft plans the fix if the investigation reproduces the bug, and comes back with the plan. Any other outcome comes back to you.", who)
             : !ended ? t("Review started by {login}; AutoCraft plans the issue if the review recommends implementing it, and comes back with the plan. Any other recommendation comes back to you.", who)
             : recommended ? t("The issue review recommends implementing it: AutoCraft plans it and comes back with the plan.")
@@ -566,16 +742,22 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           if (!named.includes(p.n)) continue;
           if (p.state === "fixed") { done.push(p.n); continue; }
           p.state = "planned";
+          // A person who names an outside part takes it in, whoever raised it; AutoCraft's own answer (src/item/standing.ts) is no person.
+          if (p.outside && c.parts && !p.outside.access && by.login !== AUTO_RULE) {
+            const { unconfirmed: _u, ...from } = p.outside;
+            p.outside = { ...from, access: "asked" };
+          }
           // A person's fix is theirs: its failure asks them, even for a part the review's recommendation planned.
           delete p.recommended;
           delete p.droppedBy;
           delete p.droppedAt;
           planned.push(p.n);
         }
+        fixes.push(...planned);
         const unstarted = r.goal === null;
         const nothing = c.parts === null && !planned.length && !done.length;
         if (unstarted) start("review");
-        else if (nothing && r.goal === "merge" && !(fixUpBlind && reviewEnded)) r.fullReview = true;
+        else if (nothing && r.goal === "merge" && !(fixUpBlind && reviewEnded)) r.fullReview = asksReview = true;
         if (planned.length) lines.push(t("Planned: part {parts}.", { parts: listOf(planned) }));
         if (done.length) lines.push(t("Part {parts} is fixed already.", { parts: listOf(done) }));
         if (nothing) {
@@ -596,6 +778,29 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
       case "drop": {
         const [p] = partNamed(r, c.part);
         if (!p || p.state === "fixed") break;
+        // An outside part is dropped at once in the person's name: it came from another reviewer, so no fresh review is asked first.
+        if (p.outside) {
+          p.state = "dropped";
+          p.droppedBy = by.login;
+          p.droppedAt = by.at;
+          delete p.verify;
+          lines.push(t("Dropped: part {n}.", { n: p.n }));
+          break;
+        }
+        // A classed blocker is dropped only once a fresh review of the head has read it (Part.verify): that review drops it, or confirms it.
+        if (verifiedClass(p) && p.verify === undefined) {
+          p.verify = { want: "drop", head: o.head ?? r.acceptedHead ?? "", by: by.login, at: by.at };
+          lines.push(t("Part {n} is a {class} blocker: a fresh review of the head decides before it is dropped.", { n: p.n, class: p.class! }));
+          break;
+        }
+        if (p.verify?.verdict === "confirmed") {
+          lines.push(t("Part {n} is confirmed by a fresh check: it is fixed, or merged with a written reason, not dropped.", { n: p.n }));
+          break;
+        }
+        if (p.verify && p.state !== "dropped") {
+          lines.push(t("Part {n} is a {class} blocker: a fresh review of the head decides before it is dropped.", { n: p.n, class: p.class! }));
+          break;
+        }
         p.state = "dropped";
         p.droppedBy = by.login;
         p.droppedAt = by.at;
@@ -604,7 +809,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
       }
       case "do": {
         const words = wordsOf(c);
-        const spec = doSpec(words.instruction, c.form, undefined, words.chose);
+        const spec = doSpec(words.instruction, c.form, undefined, words.chose, c.form === "push" ? { ...answeredParts(), ...owedFor(c.instructions) } : {});
         if (c.form === "read-only") {
           tasks.push(spec);
           lines.push(t("Asked: {what}", { what: c.instructions }));
@@ -615,8 +820,12 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         // The task that asked runs again with the answer; an answer to a question no such task asked is free-form work in its words.
         const again = taskAgain(o.question, o.asker);
         const words = wordsOf(c);
+        // A person's own words stay in force for the item's later work (ItemRow.answers); a chosen option's are a model's.
+        if (!c.chosen && c.instructions.trim() && by.login !== AUTO_RULE) {
+          r.answers = [...(r.answers ?? []), { login: by.login, at: by.at, questionId: o.question?.id ?? null, words: c.instructions.trim() }].slice(-ANSWERS_KEPT);
+        }
         if (!again) {
-          placePushing(doSpec(words.instruction, "push", undefined, words.chose), c.instructions);
+          placePushing(doSpec(words.instruction, "push", undefined, words.chose, answeredParts()), c.instructions);
           break;
         }
         const instruction = c.chosen ? withLine(again.instruction, words.instruction) : answeredInstruction(again.instruction, by.login, c.instructions);
@@ -625,10 +834,12 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           trigger: {
             ...againTrigger(again.trigger), replyTo, ...(o.question ? { questionId: o.question.id, asked: o.question.text } : {}), ...(o.said ? { said: o.said } : {}),
             ...(words.chose !== undefined ? { chose: words.chose } : {}),
+            ...(again.kind === "do" ? ownRoute : {}),
+            ...owedFor(c.instructions),
           },
           requestedBy: by, headAtStart: o.head,
         };
-        const what = t("{kind} again with the answer of {login}", { kind: again.kind, login: by.login });
+        const what = t("{kind} again with the answer of {login}", { kind: again.kind, login: by.login === AUTO_RULE ? "AutoCraft" : by.login });
         if (spec.pushes) placePushing(spec, what);
         else {
           tasks.push(spec);
@@ -640,7 +851,13 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         // The conflict kind is the whole merge of the default branch: nothing to do when the branch holds it, a clean merge pushed
         // with no model, or conflicts a model resolves. Its key ties the work after it to this update, not to another message's.
         const key = `${by.via}:${by.login}:${by.at}:${++updates}`;
-        placePushing({ item: row.item, kind: "conflict", scope: null, pushes: pushesOf("conflict", null), instruction: null, trigger: { replyTo, update: key }, requestedBy: by, headAtStart: o.head },
+        // Work after the update in the same answer owes the asker's work itself. A fix beside it does not run that work, and the update
+        // would end the hold without it: the record stays on the row (made there when the question left none), and the hold with it.
+        const runsAsked = list.some((x) => x.word === "answer" || (x.word === "do" && x.form === "push"));
+        const holds = !runsAsked && list.some((x) => x.word === "fix");
+        if (holds) keepAsked();
+        const owed = runsAsked || holds ? {} : owedFor(null);
+        placePushing({ item: row.item, kind: "conflict", scope: null, pushes: pushesOf("conflict", null), instruction: null, trigger: { replyTo, update: key, ...owed }, requestedBy: by, headAtStart: o.head },
           t("update {ref} with its default branch", { ref: refText(row) }));
         updating = key;
         if (heldFirst) r.updateFirst = { key, by: by.login };
@@ -667,9 +884,11 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
       case "ask-author":
         r.authorAsk = { by, at: by.at, ...(c.words ? { text: c.words } : {}) };
         if (o.author) {
+          // Words over GitHub's comment limit are posted whole in several comments (commentPieces); the mention starts the first.
+          const [body, ...more] = commentPieces(scrub(c.words ?? t("Could you finish or fix this? AutoCraft goes on after your next push or reply.")), GITHUB_COMMENT_MAX - 1_000 - o.author.length - 2);
           effects.push({
             item: row.item, as: null, key: `ask-author:${itemId(row.item)}:${by.login}:${by.at}`, kind: "ask-author", author: o.author,
-            body: c.words ?? t("Could you finish or fix this? AutoCraft goes on after your next push or reply."),
+            body: body ?? "", ...(more.length && { more }),
           });
         }
         lines.push(t("Asked the author; AutoCraft waits for their push or reply."));
@@ -706,6 +925,22 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           : reason === "not-planned" ? t("Closing as not planned, as {login}.", who) : t("Closing as completed, as {login}.", who));
         break;
       }
+      case "batch-and-fix": {
+        // The open question stays until the batch's pull request holds this one (next.ts keptBeside), and is asked again if it gives it back.
+        const q = o.question && !proposalOf(o.question) ? o.question : null;
+        start("merge");
+        // The sender approves, at the head they saw, whoever approved the merge before: the batch is formed per approver (src/repair/step.ts
+        // gather), so what one person sends together stays one group, and it is opened in their name.
+        r.approved = atSeen(by);
+        clearWork();
+        const head = o.seenHead ?? o.head ?? "";
+        r.repair = {
+          kind: "member", head, at: by.at, by: r.approved, batch: null, pr: null,
+          asked: q ? { kind: q.kind, text: q.text, recommendation: q.recommendation, ...(q.options ? { options: q.options } : {}), cause: q.cause, ...(q.inbox ? { inbox: q.inbox } : {}) } : null,
+        };
+        lines.push(t("Approved for merge by {login}: AutoCraft merges it with the others sent with it into one pull request of its own, fixes that one and lands it.", { login: r.approved.login }));
+        break;
+      }
       case "ignore": {
         // The ignore names the head the link was read at, so it holds for that link whatever the PR's head is now. An item the
         // row's `after` names leaves it.
@@ -731,7 +966,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         break;
       case "take":
         if (r.started?.login !== AUTO_RULE) break;
-        r.started = by;
+        r.started = ruleStart() ?? by;
         // The taker's work is a person's: an approval the automatic rule gave becomes theirs, so no switch pauses it.
         if (r.approved?.login === AUTO_RULE) r.approved = by;
         lines.push(t("Taken over by {login}.", who));
@@ -743,6 +978,15 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         r.ignored = r.ignored.filter((x) => !(x.item && on.some((k) => itemId(k) === itemId(x.item!))));
         // The tasks AutoCraft queued for the work and no run took wait too: next() queues them again once the items have landed.
         for (const x of [o.live.pushing, ...o.live.readOnly]) if (x && !x.claimed && x.task.requestedBy === null && !replaced.includes(x.task.id)) replaced.push(x.task.id);
+        // So do those AutoCraft's own answer queued (src/item/standing.ts): next() does not start them again, so they go back to the
+        // requests, which it starts once the items have landed. A person's own queued work goes on.
+        for (const x of [o.live.pushing, ...o.live.readOnly]) {
+          const q = x?.task.requestedBy;
+          if (!x || x.claimed || !q || q.login !== AUTO_RULE || q.via !== "auto" || replaced.includes(x.task.id)) continue;
+          replaced.push(x.task.id);
+          const { item, kind, scope, pushes, instruction, trigger } = x.task;
+          r.requests = [...r.requests, { item, kind, scope, pushes, instruction, trigger, requestedBy: q, headAtStart: null }];
+        }
         lines.push(t("Waits for {items} to land before the work starts.", { items: on.map(itemId).join(", ") }));
         break;
       }
@@ -758,13 +1002,44 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         lines.push(t("Released by {login}; nothing is started.", who));
         break;
     }
+    if (approved !== r.approved && !sameApproval(approved, r.approved) && !(approved?.login === AUTO_RULE && r.approved)) stands = false;
   }
   // Work a person asked for that did not run holds the merge (ItemRow.droppedWork) until a person merges, sends work, or answers
-  // its question.
-  const answersDropped = o.question?.cause.kind === "decision" && o.question.cause.rule === "dropped-work" && answersQuestion(commands);
-  if (r.droppedWork?.length && by.login !== AUTO_RULE && (answersDropped || list.some(endsDropped))) {
-    r.droppedWork = null;
-    lines.push(t("The merge no longer waits for the work that did not run."));
+  // its question. A yes that runs nothing (the question recommended nothing), alone or with a weight, ends no hold.
+  // AutoCraft's own answer (src/item/standing.ts) moves the record to the task that runs the work again (owedFor), or leaves it on
+  // the row when no task does (keepAsked).
+  const answersDropped = o.question?.cause.kind === "decision" && o.question.cause.rule === "dropped-work" && answersQuestion(list);
+  const ended = by.login === AUTO_RULE ? r.droppedWork?.length === 0 : r.droppedWork?.length && (answersDropped || list.some(endsDropped));
+  if (ended) {
+    // A yes to a question that offers no carry sends only the work no refused push stopped: the refused work still holds the merge.
+    const cause = by.login !== AUTO_RULE && answersDropped && o.question?.cause.kind === "decision" ? o.question.cause : null;
+    const kept = cause && cause.head !== null && !cause.carry && commands.some((c) => c.word === "yes") && !list.some((c) => c.word === "merge") ? unsent(r.droppedWork!, list, o.refused ?? []) : [];
+    r.droppedWork = kept.length ? kept : null;
+    lines.push(kept.length ? t("The merge still waits for the work whose push GitHub refused.") : t("The merge no longer waits for the work that did not run."));
+  }
+  // A merge in answer to a stop's question accepts the stopping parts it leaves listed (Part.accepted), so the question does not come
+  // back for them; a later review's new stop asks again. A part the answer plans for fixing is not accepted.
+  const stopRule = o.question?.cause.kind === "decision" ? o.question.cause.rule : undefined;
+  if ((stopRule === "auto-stop" || stopRule === "regression") && by.login !== AUTO_RULE && answersQuestion(commands) && list.some((c) => c.word === "merge")) {
+    for (const p of r.parts) {
+      if (p.stop === undefined || p.state !== "listed" || p.accepted || p.verify) continue;
+      // A classed blocker a person merges as is is checked afresh first (Part.verify); the others are accepted now.
+      if (verifiedClass(p)) p.verify = { want: "accept", head: o.head ?? r.acceptedHead ?? "", by: by.login, at: by.at };
+      else p.accepted = { login: by.login, at: by.at };
+    }
+  }
+  // A merge over a blocker a fresh check confirmed (Part.verify) needs a written reason: with one, the merge goes on and the reason is
+  // kept on the part; without one the part still holds the merge, and the line says so.
+  const confirmed = r.parts.filter((p) => p.verify?.verdict === "confirmed" && p.accepted === undefined && p.state === "listed");
+  if (confirmed.length && by.login !== AUTO_RULE && list.some((c) => c.word === "merge")) {
+    // The reason is the words after the command: a leading mention and `merge` or `yes` are not part of it.
+    const reason = (o.reason ?? "").trim().replace(/^(?:@\S+\s+)?(?:merge|yes)\b[:,.\s-]*/i, "");
+    if (reasonGiven(reason)) {
+      for (const p of confirmed) p.accepted = { login: by.login, at: by.at, reason };
+      lines.push(t("Merged over the fresh check's finding in part {parts} with {login}'s written reason.", { parts: listOf(confirmed.map((p) => p.n)), login: by.login }));
+    } else {
+      lines.push(t("Part {n} is confirmed by a fresh check: the merge waits for a person with write access to merge it with a written reason on this pull request.", { n: confirmed[0]!.n }));
+    }
   }
   // Set after the loop: a merge in the same message ("fix-up and merge") starts its goal after the fix-up. An item approved for
   // merge plans the review's blocking and recommended findings anyway (reduce.ts addFindings), and the rest are follow-ups.
@@ -774,5 +1049,6 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   return {
     row: r, tasks: kept, effects, cancel: all ? "all" : replaced, queuedBehind: all ? null : queuedBehind,
     line: lines.join(" ") || t("Nothing changed on {ref}.", { ref: refText(row) }),
+    approvalStands: stands, asksReview, fixes,
   };
 }

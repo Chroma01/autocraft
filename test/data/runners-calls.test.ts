@@ -4,6 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Db, Dialect } from "../../src/db/index.ts";
 import { queryDb } from "../../src/db/query-db.ts";
+import { grantWrite } from "../helpers/writers.ts";
 import { expectFlat } from "../helpers/query-count.ts";
 import { TEST_PG_URL, testDatabase, type TestDatabase } from "../test-db.ts";
 import { enqueueCalls, setCallLevels, withdrawCalls, withdrawGoneCalls, withdrawItemCalls } from "../../src/data/runners/calls-queue.ts";
@@ -12,7 +13,8 @@ import { expireLeases, loadLeaseState } from "../../src/data/runners/calls-expir
 import { discardGoneLease, failLease, releaseLease, submitLease } from "../../src/data/runners/calls-submit.ts";
 import { ITEM_WITHDRAWN_PREFIX, STATUS_FRESH_MS } from "../../src/data/runners/calls-shared.ts";
 import { applyLocal } from "../../src/data/mirror/local.ts";
-import { heartbeatLease, loadLiveLease } from "../../src/data/runners/cross.ts";
+import { savePermissions } from "../../src/data/access/index.ts";
+import { heartbeatLease, loadLiveLease, loadRunnerRole } from "../../src/data/runners/cross.ts";
 import { loadClaimFacts, loadLeaseSource } from "../../src/data/runners/calls-claim.ts";
 import { loadQueueFor } from "../../src/data/runners/calls-queue-load.ts";
 import { leaseCall } from "../../src/data/runners/calls-lease.ts";
@@ -37,10 +39,12 @@ async function fresh(dialect: Dialect): Promise<{ t: TestDatabase; db: Db }> {
 async function runners(db: Db, n: number): Promise<{ tokenId: number; login: string }[]> {
   const q = queryDb(db);
   const out: { tokenId: number; login: string }[] = [];
+  await q.run(q.k.insertInto("main.tracked_repos").values([{ name: "app" }, { name: "lib" }]).onConflict((oc) => oc.doNothing()));
   for (let i = 1; i <= n; i++) {
     const login = `user${i}`;
     await q.run(q.k.insertInto("main.access").values({ login, role: "maintainer" }).onConflict((oc) => oc.doNothing()));
     const r = await q.get(q.k.insertInto("main.mcp_tokens").values({ login, token_hash: `h${i}`, created_at: "2026-01-01T00:00:00Z", expires_at: "2099-01-01T00:00:00Z", kind: "runner", can_agent: 1 }).returning("id"));
+    await grantWrite(db, login, ["app", "lib"]);
     out.push({ tokenId: Number(r!.id), login });
   }
   return out;
@@ -101,6 +105,28 @@ for (const dialect of dialects) {
       const rows = await q.all(q.k.selectFrom("main.remote_calls").select(["id", "state", "user_login"]).orderBy("id"));
       assert.deepEqual(rows.map((r) => r.state), ["leased", "queued"]);
       assert.equal(rows[0]!.user_login, winner.login);
+    } finally { await t.close(); }
+  });
+
+  test(`a write access nobody can confirm keeps a running lease and grants no claim; a definite no returns it (${dialect})`, async () => {
+    const { t, db } = await fresh(dialect);
+    try {
+      const [a] = await runners(db, 1);
+      const [id] = await enqueueCalls(db, [call(1)], NOW);
+      const l = await leaseCall(db, { id: id!, caller: { ...a!, role: "maintainer" }, claim: { harness: "claude", harnessVersion: "1" }, model: "m", now: NOW, caps: { perRunner: null, interactive: null }, started: false, clearIdle: false,
+        source: (await loadLeaseSource(db, id!))!, prompt: packPrompt("p", (x) => x), rewrite: null, live: () => true });
+      assert.ok(typeof l === "object" && l !== null);
+      const levels = (permission: string, checkedAt: string) => savePermissions(db, ["app", "lib"].map((repo) => ({ login: a!.login, repo, permission, checkedAt })));
+      const beat = (refresh: () => Promise<void>) => heartbeatLease(db, l.secret, { progress: null, phase: "running" }, NOW + 1000, refresh);
+      const unread = async () => {};
+      await queryDb(db).run(queryDb(db).k.deleteFrom("main.repo_permissions"));
+      assert.equal((await beat(unread))?.id, id, "no level known");
+      await levels("write", new Date(NOW - 2 * 3_600_000).toISOString());
+      assert.equal((await beat(unread))?.id, id, "a yes too old to confirm");
+      assert.equal((await loadLiveLease(db, l.secret, NOW + 1000, unread))?.id, id);
+      assert.equal(await loadRunnerRole(db, a!.tokenId, NOW + 1000), null, "no new claim meanwhile");
+      assert.equal(await beat(() => levels("read", new Date(NOW).toISOString())), null, "the source says no");
+      assert.equal((await loadCalls(db, [id!])).get(id!)!.state, "queued");
     } finally { await t.close(); }
   });
 

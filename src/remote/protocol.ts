@@ -113,7 +113,7 @@ export type Claim = {
   wait?: number;
   /**
    * Protocol 6 only: the helper can hand steer messages to a running call (TaskBundle.steer). The server makes a lease steerable
-   * only for a claude claim and a call whose `claude` hints stream JSON output.
+   * only for a claude claim from a helper of STEER_HELPER (calls.ts) or newer, and a call whose `claude` hints stream JSON output.
    */
   steer?: boolean;
 };
@@ -192,9 +192,11 @@ export type HelperStatus = {
   machine?: Machine;
   /** Whether the helper runs an interactive lane beside its slots (claims with Claim.interactiveLane); absent from older helpers. */
   interactiveLane?: boolean;
+  /** The helper calls with a bearer credential and takes a Cloudflare Access service token in its place (StatusReply.credential). */
+  credentialUpgrade?: boolean;
 };
 /** The user's reserve, so a helper knows it before its first claim. */
-export type StatusReply = { ok: true; reserve: Reserve; /** As in ClaimReply. */ encodings?: Encoding[]; /** As in ClaimReply: the version of the Task Runner this server serves; a runner older than it may update itself. */ currentHelper?: string };
+export type StatusReply = { ok: true; reserve: Reserve; /** As in ClaimReply. */ encodings?: Encoding[]; /** As in ClaimReply: the version of the Task Runner this server serves; a runner older than it may update itself. */ currentHelper?: string; /** A service token for this same credential, given once to a helper that asked (HelperStatus.credentialUpgrade): it calls with it from then on. */ credential?: { clientId: string; clientSecret: string } };
 
 /** One of the user's helpers (Task Runner credentials), for the Connect page and my_work: the session route GET /api/runners replies with these and more per runner. */
 export type HelperInfo = {
@@ -233,6 +235,12 @@ export type RunnerInfo = HelperInfo & {
   answer: boolean;
   /** Max calls at once: the most calls this runner runs together (1 to 64; 4 until set). POST /api/runners/settings sets it. */
   maxCalls: number;
+  /**
+   * A Task Runner: logged in for one (`autocraft setup`, `login --runner`), restricted, or it has reported a status. False: a CLI
+   * login (`autocraft login`), which only uses the server's commands and runs no model calls; the Connect page lists it under
+   * Agent and CLI access.
+   */
+  taskRunner: boolean;
 };
 /** `answering`: whether the signed-in user may let a runner send commands. */
 export type RunnersReply = { runners: RunnerInfo[]; answering: boolean };
@@ -250,6 +258,8 @@ export type PendingRunnerLogin = {
   expiresAt: string;
   /** The scopes the runner asked for (LoginStart.scopes); the approver sets the final ones. */
   scopes: LoginScopes;
+  /** The login is for a Task Runner (LoginStart.runner); false: a CLI login. */
+  runner: boolean;
 };
 
 /**
@@ -293,6 +303,16 @@ export type TaskBundle = {
    * room, so the server ends the call with a `stop` instead of failing it or returning it to the queue.
    */
   itemSession?: true;
+  /**
+   * Stored with the call only, never sent (bundleOf leaves it out): the workspace tools the session may call (WorkspaceCallRequest.tools),
+   * which the dashboard enforces on each tool call (src/remote/tools.ts callTaskTool); absent, every workspace tool.
+   */
+  workspaceTools?: string[];
+  /**
+   * Stored with the call only, never sent (bundleOf leaves it out): the session changes code or checks a fix-up, so its item tools
+   * give it only reviews by people with checked write access (src/remote/tools.ts callTaskTool).
+   */
+  writersOnly?: true;
   maxTurns: number | null;
   /** The task budget of a call retried after it used every turn (src/remote/turn-limit.ts), in place of its prompt's; the `claude` hints carry it as they would the prompt's. */
   taskBudget?: number;
@@ -320,7 +340,7 @@ export type TaskBundle = {
   /** Exact arguments for adapters that can use them; an adapter without hints builds its own from the fields above. */
   hints: {
     /** `claude` arguments as the server would run them (src/prompts `claudeArgs`), for the fixed sandbox paths or below the claim's `root`, with the prompt's `--task-budget` added at lease time only when the claim's Claude Code is at least the first that takes it. The model name is replaced by the claim's model for the tier. */
-    claude?: { args: string[]; /** The `--agents` file content when the call has the explorer. */ agents?: string };
+    claude?: { args: string[]; /** The `--agents` file content when the call has subagents: the explorer, or a workspace session's (WorkspaceCallRequest.agents). */ agents?: string };
   };
 };
 
@@ -410,8 +430,11 @@ export type Machine = { hostname: string; platform: string; arch: string };
  */
 /** `agent`: the credential may also use /mcp; `answer`: it may send commands there. */
 export type LoginScopes = { agent: boolean; answer: boolean };
-/** `scopes`: what the runner asks for; `agent` counts as true and `answer` as false when left out. */
-export type LoginStart = { credentialHash: string; /** The name the runner is listed under; the approving user may change it. */ label: string; machine: Machine; helperVersion: string; scopes?: Partial<LoginScopes> };
+/**
+ * `scopes`: what the runner asks for; `agent` counts as true and `answer` as false when left out. `runner`: the credential is for a
+ * Task Runner (`autocraft setup`, `login --runner`); left out, a CLI login, which becomes a Task Runner when it first reports a status.
+ */
+export type LoginStart = { credentialHash: string; /** The name the runner is listed under; the approving user may change it. */ label: string; machine: Machine; helperVersion: string; scopes?: Partial<LoginScopes>; runner?: boolean };
 export type LoginStartReply = {
   /** 8 characters from BCDFGHJKLMNPQRSTVWXZ as "BCDF-GHJK"; compared without case or hyphen. */
   userCode: string;
@@ -421,6 +444,11 @@ export type LoginStartReply = {
   interval: number;
   /** Seconds until the login expires unapproved. */
   expiresIn: number;
+  /**
+   * No longer sent: Discord does not approve a login code any more (`/autocraft runner connect` hands out a credential, src/discord/runner-connect.ts).
+   * A Task Runner still prints it when an older server sends it.
+   */
+  discordConnect?: string;
 };
 /** `approved`: the credential works on the runner routes as it is. `denied` and `expired` are final; the runner starts a new login. */
 export type LoginState = "pending" | "approved" | "denied" | "expired";

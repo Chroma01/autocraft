@@ -15,6 +15,26 @@ export async function activeBatchRepos(db: Db): Promise<string[]> {
   return (await q.all(q.k.selectFrom("merge_batches").select("repo").distinct().where("state", "in", ACTIVE_BATCH))).map((r) => r.repo);
 }
 
+/**
+ * Whether a check suite that ended on commit `sha` of `repo` can move one of its active cars: it ran on the car's tip, or the car
+ * failed and it ran on what the failure is compared with, the default branch (`onMain`) or a member's own head. 1 statement.
+ */
+export async function suiteMovesCar(db: Db, repo: string, sha: string, onMain: boolean): Promise<boolean> {
+  const q = queryDb(db);
+  return !!(await q.get(q.k.selectFrom("merge_batches as b").select("b.id").where("b.repo", "=", repo).where("b.state", "in", ACTIVE_BATCH)
+    .where((eb) => eb.or([
+      eb("b.commit_sha", "=", sha),
+      eb.and([eb("b.first_failed_at", "is not", null), ...(onMain ? [] : [eb.exists(eb.selectFrom("merge_batch_prs as m").select(eb.lit(1).as("one")).whereRef("m.batch_id", "=", "b.id").where("m.head_oid", "=", sha))])]),
+    ])).limit(1)));
+}
+
+/** The cars still being worked on (ACTIVE_BATCH), per repo, for the control panel's queue depth. 1 statement. */
+export async function activeBatchCounts(db: Db): Promise<Map<string, number>> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("merge_batches").select((eb) => ["repo", eb.fn.countAll<number>().as("n")]).where("state", "in", ACTIVE_BATCH).groupBy("repo"), { label: "merge.activeBatchCounts" });
+  return new Map(rows.map((r) => [r.repo, Number(r.n)]));
+}
+
 /** Batches by id, with members. 1 statement. */
 export async function loadBatches(db: Db, ids: number[]): Promise<Map<number, BatchView>> {
   if (ids.length === 0) return new Map();
@@ -140,18 +160,37 @@ export async function updateBatches(db: Db, repo: string, rows: BatchUpdate[]): 
 
 /**
  * The heads of the PRs whose failed batch was set aside (`batch-again`: a CI fix found nothing of the PR's, or a person said to batch
- * it again) after it failed with them alone; a hold a person made (a closed batch PR, requested changes) is no CI failure. 1 statement.
+ * it again) after it failed with them alone, each with the time of its latest set-aside; a hold a person made (a closed batch PR,
+ * requested changes) is no CI failure. A set-aside covers only the ejections made at or before it (ejectionReleased): a later
+ * ejection at the same head holds again. 1 statement.
  */
-export async function loadReleasedHeads(db: Db, refs: { repo: string; number: number }[]): Promise<Set<HeadRef>> {
-  if (!refs.length) return new Set();
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("audit").select(["target", "details"]).where("action", "=", "batch-again")
-    .where(kx.inList(db, "target", [...new Set(refs.map((r) => refOf(r.repo, r.number)))])));
-  const out = new Set<HeadRef>();
+export async function loadReleasedHeads(db: Db, refs: { repo: string; number: number }[]): Promise<Map<HeadRef, string>> {
+  if (!refs.length) return new Map();
+  return releasedHeadsFrom(await queryDb(db).all(releasedHeadsQuery(db, refs)));
+}
+
+/** loadReleasedHeads' statement. */
+export const releasedHeadsQuery = (db: Db, refs: readonly { repo: string; number: number }[]) => queryDb(db).k.selectFrom("audit").select(["target", "details", "at"]).where("action", "=", "batch-again")
+  .where(kx.inList(db, "target", [...new Set(refs.map((r) => refOf(r.repo, r.number)))]));
+
+/** The rows of releasedHeadsQuery by head: each head's latest set-aside. */
+export function releasedHeadsFrom(rows: readonly { target: string | null; details: string | null; at: string }[]): Map<HeadRef, string> {
+  const out = new Map<HeadRef, string>();
   for (const r of rows) {
     let d: { head?: string; summary?: string | null } | null = null;
     try { d = JSON.parse(r.details ?? "null"); } catch { d = null; }
-    if (r.target && d?.head && d.summary !== CLOSED_BY_PERSON && d.summary !== BLOCKED_BY_REVIEW) out.add(`${r.target}@${d.head}`);
+    if (!r.target || !d?.head || d.summary === CLOSED_BY_PERSON || d.summary === BLOCKED_BY_REVIEW) continue;
+    const key: HeadRef = `${r.target}@${d.head}`, prev = out.get(key);
+    if (prev === undefined || r.at > prev) out.set(key, r.at);
   }
   return out;
+}
+
+/**
+ * Whether the ejection at `key` is set aside: a release (loadReleasedHeads) was made at or after the ejection's `at`. Both are ISO
+ * stamps, so they compare as text.
+ */
+export function ejectionReleased(released: ReadonlyMap<string, string>, key: string, ejection: { at: string }): boolean {
+  const at = released.get(key);
+  return at !== undefined && at >= ejection.at;
 }

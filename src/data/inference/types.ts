@@ -42,6 +42,8 @@ export type RunEnd = {
   refusal?: RunRefusal;
   /** The output text (stored scrubbed: `finishRuns` then needs the caller's `scrub`), or the stored form `packPrompt` made of it. */
   output?: string | Uint8Array | null;
+  /** When it ended, for an end that is stored later; default: now. */
+  endedAt?: string;
 };
 export type RunRefusal = "retried" | "failed";
 export type RunRow = {

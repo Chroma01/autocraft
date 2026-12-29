@@ -124,8 +124,9 @@ test("a car lands by the push with a lease after an outside push rebuilt it, and
   assert.ok(runs.length > 0, "main moved to a commit with a run on it");
 });
 
-test("a car whose tip is not in the git cache is rebuilt on its base at once, without a start try, and its PRs land", async () => {
-  // The first car's start finds its tip gone from the cache (as after the cache was wiped), however often it is asked.
+test("a car whose tip stays missing from the git cache is rebuilt on its base at once, without a start try, and its PRs land", async () => {
+  // The first car's start finds its tip gone from the cache (as after the cache was wiped), however often it is asked: built again
+  // in place, its start still misses the tip, so it is rebuilt.
   let lost: Car | null = null;
   const started: Car[] = [];
   const pass: TrainPassRunner = (p) => {
@@ -146,7 +147,7 @@ test("a car whose tip is not in the git cache is rebuilt on its base at once, wi
   assert.deepEqual([...real.unknown.keys()], []);
   assert.ok(lost, "a car was built");
   const old: Car = lost;
-  assert.ok(started.filter((c) => c.id === old.id).length <= 2, "the next pass rebuilds the car instead of trying its start again");
+  assert.equal(started.filter((c) => c.id === old.id).length, 3, "the next pass tries the start, builds the car again and tries once more, then rebuilds it instead of trying again");
   assert.equal(after?.state, "superseded");
   assert.equal(after?.summary, TIP_MISSING);
   const rebuilt = started.find((c) => c.parentId === old.id);
@@ -155,6 +156,105 @@ test("a car whose tip is not in the git cache is rebuilt on its base at once, wi
   assert.deepEqual(rebuilt.members.map((m) => [m.number, m.head]), old.members.map((m) => [m.number, m.head]));
   assert.ok(!summaries.some((s) => s !== null && (/start try/.test(s) || s.startsWith(PUBLISH_FAILED_NOTE))), `no start try counted: ${summaries.join(" | ")}`);
   assert.deepEqual(core, ["merged", "merged"]);
+});
+
+test("a landing GitHub's repository rules refuse is pushed once: its PRs ask a person with the rule's text and no later pass pushes it again", async () => {
+  const pushes: string[] = [];
+  let questions: { number: number; kind: string; text: string }[] = [];
+  const { real, core } = await run(null, async (s) => {
+    s.github.pushMain = async (_repo, expected, tip) => {
+      pushes.push(tip);
+      // The CI poll has not read the head the landing read live: the mirror still shows the head before it.
+      await s.state.q.run(s.state.q.k.deleteFrom("main.main_ci").where("repo", "=", REPO).where("head_sha", "=", expected));
+      return { ok: false, why: [
+        "remote: error: GH013: Repository rule violations found for refs/heads/main.",
+        "remote: Review all repository rules at https://github.com/sim/app/rules?ref=refs%2Fheads%2Fmain",
+        "remote: ",
+        "remote: - New changes require approval from someone other than the last pusher.",
+        "remote: ",
+        " ! [remote rejected] main (push declined due to repository rule violations)",
+      ].join("\n") };
+    };
+    // The PRs' heads no longer descend from the default branch: they land through a car.
+    await s.github.mainMoves(REPO);
+  }, { pass: runTrainPass, after: async (db) => {
+    const q = queryDb(db);
+    questions = (await q.all(q.k.selectFrom("questions").select(["number", "kind", "text"]).where("repo", "=", REPO).where("state", "=", "open"))).map((r) => ({ number: Number(r.number), kind: r.kind, text: r.text }));
+  } });
+  assert.deepEqual([...real.unknown.keys()], []);
+  assert.equal(pushes.length, 1, "the refused push is not made again with nothing changed");
+  assert.deepEqual(core, ["asking", "asking"]);
+  assert.equal(questions.length, 2);
+  for (const x of questions) assert.ok(x.kind === "cannot" && x.text.includes("approval from someone other than the last pusher"), x.text);
+});
+
+test("a car whose tip is missing under a running car is built again in place: the car above keeps its PR and both land", async () => {
+  const t = await testDatabase("", "sqlite");
+  const db = await t.open({ app: true });
+  const w = simWorld(db, START);
+  const prs: ItemKey[] = [];
+  let world: Sim | null = null;
+  // The first car's start fails with another error until a car above it opened, then finds its tip gone from the cache once.
+  let lower: Car | null = null;
+  let upper: { car: Car; pr: number } | null = null;
+  let missing = false;
+  const order: string[] = [];
+  const startsAfter: number[] = [];
+  const seen: (string | null)[] = [];
+  const pass: TrainPassRunner = async (p) => {
+    const ci = p.deps.ci!;
+    const r = await runTrainPass({ ...p, deps: { ...p.deps, ci: { ...ci, start: async (car) => {
+      if (!lower) {
+        lower = car;
+        // Approved once the first car exists: it goes into a car above it.
+        const s = world!;
+        s.clock.at(s.clock.ms(), async () => { await s.github.comment(prs[1]!, "mira", `${SIM_MENTION} merge`); });
+      }
+      if (car.id === lower.id) {
+        if (!upper) return { ok: false, error: "push failed: the remote hung up" };
+        if (!missing) { missing = true; order.push("missing"); return { ok: false, error: TIP_MISSING }; }
+        startsAfter.push(car.id);
+        return ci.start(car);
+      }
+      const s = await ci.start(car);
+      if (s.ok && !upper) { upper = { car, pr: s.pr.number }; order.push("upper-opened"); }
+      return s;
+    } } } });
+    if (missing) for (const c of (await loadTrain(p.db, p.repo)).cars) seen.push(c.summary);
+    return r;
+  };
+  const real = (await coreSimDeps(w, { train: true, trainPass: pass })) as TrainMerge;
+  await runScenario(w, {
+    name: "tip missing under a running car", repos: [REPO], maintainers: ["mira"], settleMs: 3 * 60 * MIN,
+    steps: [
+      { atMs: 0, act: async (x) => {
+        world = sim(x);
+        await x.runners.connect("mira", { slots: 4 });
+        for (let i = 0; i < 2; i++) prs.push(await x.github.openPr({ repo: REPO, author: "contributor" }));
+        // A default branch the PRs are behind: the first does not land alone on its own CI, it goes into a car.
+        await world.github.mainMoves(REPO);
+      } },
+      { atMs: MIN, act: async (x) => { await x.github.comment(prs[0]!, "mira", `${SIM_MENTION} merge`); } },
+    ],
+  });
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("merge_batches").select(["id", "state", "parent_id"]).where("repo", "=", REPO));
+  const cars = lower && upper ? await loadCars(db, [(lower as Car).id, (upper as { car: Car }).car.id]) : new Map<number, Car>();
+  await t.close();
+
+  assert.deepEqual([...real.unknown.keys()], []);
+  assert.ok(lower && upper, "a car opened above the first car while its start failed");
+  const [low, up] = [lower as Car, (upper as { car: Car; pr: number })];
+  assert.deepEqual(order, ["upper-opened", "missing"], "the car above opened before the first car's tip went missing");
+  assert.ok(startsAfter.includes(low.id), "the first car started again at its tip");
+  assert.equal(cars.get(up.car.id)?.pr?.number, up.pr, "the car above kept its PR");
+  for (const id of [low.id, up.car.id]) {
+    assert.equal(cars.get(id)?.state, "merged", `car ${id} landed`);
+    assert.ok(!rows.some((r) => Number(r.parent_id) === id), `no car was rebuilt from car ${id}`);
+  }
+  assert.ok(!rows.some((r) => r.state === "superseded"), "no car was superseded");
+  assert.ok(!seen.some((s) => s !== null && (/start try [2-9]/.test(s) || s.startsWith(PUBLISH_FAILED_NOTE))), `no start try counted after the tip went missing: ${seen.join(" | ")}`);
+  for (const k of prs) assert.equal(w.state.items.get(`${REPO}#${k.number}`)!.state, "merged", `#${k.number} landed`);
 });
 
 test("the fake push catches a landing on a red run and an ejected head reaching the default branch", async () => {
