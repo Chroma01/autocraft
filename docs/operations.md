@@ -743,7 +743,7 @@ Codex's own sandbox does not keep a command away from its login on Linux, so a c
 
 - **Tools.** If it turns on a tool that the guards refuse, calls that use it fail.
 - **MCP servers.** Its allowlist (`mcp_servers`) switches off every server it does not name, without an error from Codex. The check above finds that. An admin of the workspace has to allow each of the call's servers by name and URL (`<dashboard>/mcp/task/<server>`, or a loopback address when the Task Runner logs in with a service token), and `files`, the Task Runner's file tools, on a loopback address with another port for each call.
-- **Hooks.** If it turns the feature `hooks` on, its hooks run as commands in the call's sandbox, where they can read the call's tokens, and no guard sees them. The Task Runner reads the managed configuration once an hour and before the first claim, and reports `harness-missing` while it turns hooks on. A change within that hour is seen at the next reading. Managed hooks without that feature do not run.
+- **Hooks.** If it turns the feature `hooks` on, its hooks run as commands in the call's sandbox. So the Task Runner reads the managed configuration once an hour and before the first claim, and reports `harness-missing` while it turns hooks on. Managed hooks without that feature do not run.
 
 ## Pipeline runner
 
