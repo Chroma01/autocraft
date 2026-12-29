@@ -22,6 +22,7 @@ import { sonarPrefixSqlite } from "./db/sonar-prefix.ts";
 import { runnerMaxCallsSqlite } from "./db/runner-max-calls.ts";
 import { takeoverHoursSqlite } from "./db/takeover-hours.ts";
 import { buildClassAutoSqlite } from "./db/build-class-auto.ts";
+import { nodeTestReadsSqlite } from "./db/node-test-reads.ts";
 import { repoSwitchSqlite } from "./db/repo-switch.ts";
 import { switchOffUnapprovedSqlite } from "./db/switch-off-unapproved.ts";
 import { repoGatesSqlite } from "./db/repo-gates.ts";
@@ -979,7 +980,7 @@ export const HISTORY_COPY_SQL = `INSERT INTO main.opus_review_history (repo, num
   WHERE NOT EXISTS (SELECT 1 FROM main.opus_review_history h WHERE h.repo = o.repo AND h.number = o.number AND h.head_oid = o.head_oid AND h.at = o.at)`;
 
 // Bump when migrateValues() or backfill() change what they do.
-const MIGRATION_VERSION = 40;
+const MIGRATION_VERSION = 41;
 
 // Rows written before their column existed.
 function backfill(db: DatabaseSync): void {
@@ -1178,6 +1179,8 @@ function migrateValues(db: DatabaseSync): void {
   takeoverHoursSqlite(db);
   // Build environments that stored the old default priority class give each build pod its own.
   buildClassAutoSqlite(db);
+  // Head reads stored before the node:test parser that name nothing are read again, once.
+  nodeTestReadsSqlite(db);
   // Jev usage saved without a cost is priced from its input tokens.
   const JEV_UNPRICED = "model LIKE 'jev%' AND cost_usd IS NULL AND input_tokens IS NOT NULL";
   if (db.prepare(`SELECT 1 FROM main.token_usage WHERE ${JEV_UNPRICED} LIMIT 1`).get()) {

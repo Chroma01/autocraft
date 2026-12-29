@@ -17,6 +17,7 @@ import { slugOf } from "../owners.ts";
 import { CI_CHECK_NAME } from "../autoci/report.ts";
 import { loadCiStop } from "../data/build/index.ts";
 import type { Db } from "../db/index.ts";
+import { MAIN_REREAD } from "../db/node-test-reads.ts";
 import type { FailingTest } from "../item/contract.ts";
 
 /**
@@ -120,8 +121,7 @@ export function checkLabel(name: string): string {
  * Main's failures at its red head `sha`, read once and kept; `why` while a log cannot be read, `permanent` when GitHub no longer
  * serves one. `lateUnread`: the kept ones lack a check that failed after they were read, whose log cannot be read yet.
  */
-async function mainFailures(db: Db, gh: Gh, repo: string, sha: string, optional: string[], at: string): Promise<{ keys: HeadFailures; lateUnread?: true } | { why: string; permanent: boolean }> {
-  const view = await MainView.load(db, repo);
+async function mainFailures(db: Db, gh: Gh, repo: string, sha: string, optional: string[], at: string, view: MainView): Promise<{ keys: HeadFailures; lateUnread?: true } | { why: string; permanent: boolean }> {
   const stored = view.failures(sha);
   // A head turns red at its first failed gate check, while the rest still run: a check that failed after the read is read again.
   const isOptional = optionalMatcher(optional);
@@ -139,7 +139,17 @@ async function mainFailures(db: Db, gh: Gh, repo: string, sha: string, optional:
   }
   if (reading.kind === "unread") {
     const why = oneLine(reading.why);
-    await saveMainFailures(db, { repo, headSha: sha, state: reading.permanent ? "gone" : "unread", keys: {}, reason: why, readAt: at });
+    // A head marked to be read again (src/db/node-test-reads.ts) keeps its mark and drop time while its log cannot be read for a
+    // passing reason, so the poll takes it again and the comparison keeps measuring its wait from the drop.
+    const marked = stored?.state === "unread" && stored.reason === MAIN_REREAD;
+    const rereading = !reading.permanent && marked;
+    // A marked head's log GitHub no longer serves: the keys the dropped read held (what it did name) are stored back as read,
+    // rather than the head standing as gone with none.
+    if (reading.permanent && marked && Object.keys(stored.keys).length) {
+      await saveMainFailures(db, { repo, headSha: sha, state: "read", keys: stored.keys, reason: null, readAt: at });
+      return { keys: stored.keys };
+    }
+    await saveMainFailures(db, { repo, headSha: sha, state: reading.permanent ? "gone" : "unread", keys: rereading ? stored.keys : {}, reason: rereading ? MAIN_REREAD : why, readAt: rereading ? stored.readAt : at });
     return { why: `main's failure log: ${why}`, permanent: reading.permanent };
   }
   const keys = reading.kind === "failure" ? headFailures(reading.failure) : { ...(stored?.state === "read" ? stored.keys : {}) };
@@ -222,10 +232,12 @@ export const UNREAD_BOUND_MS = 24 * 3600_000;
  * Core v2 (design 4.3): reads the failing tests and locations of the default-branch head `sha` once and stores them (keyed by test id
  * or location, whatever check reported them). The emitter calls it when a head settles red; a log that cannot be read is stored
  * unread and read again when this runs again. `unread` also while the log of a check that failed after the stored read cannot be
- * read: what is stored stays as it is until then.
+ * read: what is stored stays as it is until then. A caller that reads many heads gives `loaded`, the repo's view and optional
+ * checks as it read them for all of them, so each head costs no read of them (the view is as stored when it was loaded: it must
+ * be loaded after any earlier read of the same head).
  */
-export async function recordMainFailures(db: Db, gh: Gh, repo: string, sha: string, now: Date = new Date()): Promise<"read" | "unread" | "gone"> {
-  const r = await mainFailures(db, gh, repo, sha, await optionalChecks(db, repo), now.toISOString());
+export async function recordMainFailures(db: Db, gh: Gh, repo: string, sha: string, now: Date = new Date(), loaded?: { view: MainView; optional: string[] }): Promise<"read" | "unread" | "gone"> {
+  const r = await mainFailures(db, gh, repo, sha, loaded?.optional ?? await optionalChecks(db, repo), now.toISOString(), loaded?.view ?? await MainView.load(db, repo));
   if ("keys" in r) return r.lateUnread ? "unread" : "read";
   return r.permanent ? "gone" : "unread";
 }
@@ -286,7 +298,9 @@ function setAt(view: MainView, sha: string, now: number): Set<string> | "unknown
   const stored = view.failures(head?.head_sha ?? sha);
   if (stored?.state === "read") return failureIds(stored.keys);
   if (stored?.state === "gone") return new Set();
-  const since = Date.parse(head?.state_changed_at ?? stored?.readAt ?? "");
+  // A read from before the node:test parser, dropped once (src/db/node-test-reads.ts): it waits for the poll to read the head
+  // again from the drop on, not from when the head turned red.
+  const since = Date.parse(stored?.state === "unread" && stored.reason === MAIN_REREAD ? stored.readAt : head?.state_changed_at ?? stored?.readAt ?? "");
   return Number.isFinite(since) && now - since >= UNREAD_BOUND_MS ? "late" : "unknown";
 }
 

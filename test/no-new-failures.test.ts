@@ -1,7 +1,10 @@
 // Core v2 no-new-failures rule (design 4.3): failures are keyed by test id or location, never by check name.
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { SCRATCH } from "./scratch.ts";
+import { sqliteOnly } from "./test-db.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { loadMainCiViews, saveMainFailures, savePrHeadFailures, type CheckFailures } from "../src/data/merge/index.ts";
@@ -462,6 +465,111 @@ test("a node:test PR failing only main's tests passes; a test failing only on th
   assert.equal(await noNewFailures(db, "app", { head: "n1", base: main }, byCheck, null, now, same), true);
   const more = async () => reading("n2", nodeLog({ ms: "35001.2", line: 64, stack: 77, extra: "test at test/new.test.ts:5:1\n✖ only on the PR (3ms)" }));
   assert.equal(await noNewFailures(db, "app", { head: "n2", base: main }, byCheck, null, now, more), false);
+});
+
+test("a main read stored before the node:test parser is dropped once at startup and read again; a PR failing the same node:test test is then not new", { skip: sqliteOnly("reopens a database file; Postgres runs the same drop in migratePg") }, async () => {
+  const { headFailures } = await import("../src/mainci/no-new.ts");
+  const { emitMainCi } = await import("../src/mainci/emit.ts");
+  const { loadMainFailures, loadPrHeadFailures } = await import("../src/data/merge/index.ts");
+  const { MAIN_REREAD, NODE_TEST_READS_DONE } = await import("../src/db/node-test-reads.ts");
+  const { coreOn } = await import("./helpers/core.ts");
+  mkdirSync(SCRATCH, { recursive: true });
+  const dir = mkdtempSync(join(SCRATCH, "node-test-reads-"));
+  let db: Awaited<ReturnType<typeof connectDb>> | null = null;
+  try {
+    const path = join(dir, "m.db");
+    db = await connectDb(path);
+    await putRepos(db, { name: "app" });
+    // `main` is an older red head than `later`: only the current head of a repo is read again when the poll settles it.
+    const earlier = "2026-11-28T00:00:00.000Z";
+    const mixed = "c".repeat(40);
+    await db.run(db.k.insertInto("main_ci").values({ ...mainRow(main, "red", earlier), failing: JSON.stringify([{ name: "unit", url: null }]) }));
+    await db.run(db.k.insertInto("main_ci").values({ ...mainRow(mixed, "red", earlier), failing: JSON.stringify([{ name: "unit", url: null }]) }));
+    await db.run(db.k.insertInto("main_ci").values({ ...mainRow(later, "red", at), failing: JSON.stringify([{ name: "unit", url: null }]) }));
+    // What the parser before node:test made of a failed `pnpm test`: a failed check that names nothing.
+    const empty: CheckFailures = { steps: [{ step: "test", keys: [], targets: [], crash: false }], tests: [], summary: null, bad: null, runId: 3 };
+    const rust: CheckFailures = { steps: [{ step: "test", keys: ["test a::t1"], targets: [], crash: false }], tests: ["a::t1"], summary: null, bad: null, runId: 4 };
+    await saveMainFailures(db, { repo: "app", headSha: main, state: "read", keys: { unit: empty }, reason: null, readAt: at });
+    await saveMainFailures(db, { repo: "app", headSha: mixed, state: "read", keys: { "linux / test": rust, unit: empty }, reason: null, readAt: at });
+    await saveMainFailures(db, { repo: "app", headSha: later, state: "read", keys: { unit: rust }, reason: null, readAt: at });
+    await savePrHeadFailures(db, { repo: "app", headSha: "n1", state: "read", keys: { unit: empty }, reason: null, readAt: at });
+    const byCheck = [{ id: "check:unit", check: "unit" }];
+    const now = Date.parse(at) + 1000;
+    const reading = (head: string) => async () => ({ kind: "failure" as const, failure: { head, checks: [{ name: "unit", conclusion: "failure", runId: 5, steps: [{ job: "j", step: "test", tail: nodeLog({ ms: "35001.2", line: 64, stack: 77 }) }] }] } });
+    assert.equal(await noNewFailures(db, "app", { head: "n0", base: main }, byCheck, null, now, reading("n0")), false, "against the stored empty read, main's own test counts as new");
+    // The first connect of this database set the marker; without it the database stands for one stored before the parser.
+    await db.run(db.k.deleteFrom("settings").where("key", "=", NODE_TEST_READS_DONE));
+    await db.close();
+    db = null;
+
+    db = await connectDb(path);
+    for (const [sha, keys] of [[main, { unit: empty }], [mixed, { "linux / test": rust, unit: empty }]] as const) {
+      const m = await loadMainFailures(db, "app", sha);
+      assert.deepEqual([m?.state, m?.reason, m?.keys], ["unread", MAIN_REREAD, keys], `main's read with a check that names nothing is dropped, its keys kept (${sha.slice(0, 1)})`);
+    }
+    assert.equal(await loadPrHeadFailures(db, "app", "n1"), null, "a PR head's read that names nothing is dropped");
+    assert.deepEqual((await loadMainFailures(db, "app", later))?.keys, { unit: rust }, "a Rust read stays");
+    assert.ok(await db.get(db.k.selectFrom("settings").select("value").where("key", "=", NODE_TEST_READS_DONE)));
+    assert.equal(await noNewFailures(db, "app", { head: "n1", base: main }, byCheck, null, now, reading("n1")), "unknown", "a dropped main read waits to be read again");
+    // Once only: a read that names nothing stored after the drop stays.
+    await savePrHeadFailures(db, { repo: "app", headSha: "n9", state: "read", keys: { unit: empty }, reason: null, readAt: at });
+    await db.close();
+    db = null;
+    db = await connectDb(path);
+    assert.ok(await loadPrHeadFailures(db, "app", "n9"));
+
+    const fakeGh = async (args: string[]): Promise<string> => {
+      const a = args.join(" ");
+      if (/commits\/[0-9a-f]{40}\/check-runs/.test(a)) return JSON.stringify({ check_runs: [{ id: 7, name: "unit", status: "completed", conclusion: "failure", details_url: "https://github.com/o/app/actions/runs/30/job/7", started_at: at }] });
+      if (a.startsWith("run view 30")) return nodeLog({ ms: "36507.6", line: 62, stack: 73 }).split("\n").map((l) => `unit\tRun tests\t${l}`).join("\n");
+      throw new Error(`unexpected gh ${a}`);
+    };
+    await coreOn(db);
+    // GitHub failing to serve a log for a passing reason keeps the mark and the drop time: the next poll takes the head again.
+    const dropped = await loadMainFailures(db, "app", main);
+    const failingGh = async (args: string[]): Promise<string> => {
+      const a = args.join(" ");
+      if (a.includes(`commits/${main}/check-runs`)) return (await fakeGh(args)).replaceAll("/runs/30/", "/runs/31/");
+      if (a.startsWith("run view 31")) throw new Error("HTTP 502: Bad Gateway");
+      return fakeGh(args);
+    };
+    await emitMainCi(db, { gh: failingGh, nowMs: now });
+    const waiting = await loadMainFailures(db, "app", main);
+    assert.deepEqual([waiting?.state, waiting?.reason, waiting?.readAt, waiting?.keys], ["unread", MAIN_REREAD, dropped?.readAt, dropped?.keys], "a re-read that stays unread keeps its mark, drop time and keys");
+    assert.equal((await loadMainFailures(db, "app", mixed))?.state, "read", "and the other marked heads are read in the same poll");
+    assert.equal(await noNewFailures(db, "app", { head: "n1", base: main }, byCheck, null, now, reading("n1")), "unknown", "and the comparison still waits");
+    await emitMainCi(db, { gh: fakeGh, nowMs: now });
+    const read = (await loadMainFailures(db, "app", main))?.keys["unit"]?.tests ?? [];
+    assert.ok(read.length > 0, "the poll reads main's older head again with the node:test parser");
+    assert.deepEqual(new Set(read), new Set(headFailures((await reading(main)()).failure)["unit"]!.tests));
+    assert.equal((await loadMainFailures(db, "app", mixed))?.state, "read");
+    assert.equal(await noNewFailures(db, "app", { head: "n1", base: main }, byCheck, null, now, reading("n1")), true);
+  } finally {
+    await db?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a marked main read whose log GitHub no longer serves is stored back as read with the keys it held, not as gone", async () => {
+  const { MAIN_REREAD } = await import("../src/db/node-test-reads.ts");
+  const { loadMainFailures } = await import("../src/data/merge/index.ts");
+  const { recordMainFailures } = await import("../src/mainci/no-new.ts");
+  const db = await connectDb(":memory:");
+  await putRepos(db, { name: "app" });
+  await db.run(db.k.insertInto("main_ci").values({ ...mainRow(main, "red", at), failing: JSON.stringify([{ name: "unit", url: null }]) }));
+  const rust: CheckFailures = { steps: [{ step: "test", keys: ["test a::t1"], targets: [], crash: false }], tests: ["a::t1"], summary: null, bad: null, runId: 4 };
+  const empty: CheckFailures = { steps: [{ step: "lint", keys: [], targets: [], crash: false }], tests: [], summary: null, bad: null, runId: 3 };
+  const keys = { "linux / test": rust, lint: empty };
+  await saveMainFailures(db, { repo: "app", headSha: main, state: "unread", keys, reason: MAIN_REREAD, readAt: at });
+  const gh = async (args: string[]): Promise<string> => {
+    const a = args.join(" ");
+    if (/commits\/[0-9a-f]{40}\/check-runs/.test(a)) return JSON.stringify({ check_runs: [{ id: 7, name: "unit", status: "completed", conclusion: "failure", details_url: "https://github.com/o/app/actions/runs/30/job/7", started_at: at }] });
+    throw new Error("HTTP 410: Gone");
+  };
+  assert.equal(await recordMainFailures(db, gh, "app", main, new Date(at)), "read");
+  const m = await loadMainFailures(db, "app", main);
+  assert.deepEqual([m?.state, m?.reason, m?.keys], ["read", null, keys]);
+  assert.equal(await noNewFailures(db, "app", { head: "n1", base: main }, [{ id: "check:linux / test", check: "linux / test" }], null, Date.parse(at) + 1000, async () => ({ kind: "failure" as const, failure: { head: "n1", checks: [{ name: "linux / test", conclusion: "failure", runId: 5, steps: [{ job: "j", step: "test", tail: "test a::t1 ... FAILED\n\nfailures:\n    a::t1\n\ntest result: FAILED. 0 passed; 1 failed\n" }] }] } })), true, "the test the dropped read named still excuses a PR");
 });
 
 test("next(): red CI with checks still running waits; flaky tests rerun once before a CI fix", async () => {

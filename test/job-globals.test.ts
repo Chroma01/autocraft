@@ -207,6 +207,7 @@ const ALLOWED: Record<string, string> = {
   "mainci/emit.ts:sent": PROCESS,
   "mainci/emit.ts:moved": PROCESS,
   "mainci/emit.ts:unreadSince": KEYED,
+  "mainci/emit.ts:rereadUnread": KEYED,
   "mainci/index.ts:fruitless": PROCESS,
   "mainci/index.ts:unreadRed": PROCESS,
   "mainci/no-new.ts:headReads": CACHE,

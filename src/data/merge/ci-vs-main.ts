@@ -5,6 +5,7 @@ import type { Db } from "../../db/index.ts";
 import type { DB } from "../../db/types.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { MAIN_REREAD } from "../../db/node-test-reads.ts";
 
 /** One failed check of a head as a comparison reads it (src/mainci/no-new.ts). */
 export type CheckFailures = {
@@ -109,6 +110,14 @@ export async function saveMainFailures(db: Db, f: MainFailures): Promise<void> {
     await q.run(q.k.deleteFrom("main_ci_failures").where("repo", "=", f.repo)
       .where((eb) => eb.not(eb.exists(eb.selectFrom("main_ci as m").select(eb.lit(1).as("one")).where("m.repo", "=", f.repo).whereRef("m.head_sha", "=", "main_ci_failures.head_sha")))));
   });
+}
+
+/** Up to `limit` default-branch heads whose read the one-time drop marked to be read again (src/db/node-test-reads.ts) after `markedAfter` (an ISO time: an older mark is past the comparison's wait), oldest mark first. */
+export async function loadMainRereads(db: Db, limit: number, markedAfter: string): Promise<{ repo: string; headSha: string }[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main_ci_failures as f").select(["f.repo", "f.head_sha"])
+    .where("f.state", "=", "unread").where("f.reason", "=", MAIN_REREAD).where("f.read_at", ">", markedAfter).orderBy("f.read_at").orderBy("f.repo").orderBy("f.head_sha").limit(limit));
+  return rows.map((r) => ({ repo: r.repo, headSha: r.head_sha }));
 }
 
 /** A PR head's failures from its logs (`pr_head_failures`), in the shape of a default-branch head's; an unread row keeps its first read time. */
