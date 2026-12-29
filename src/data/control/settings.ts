@@ -128,6 +128,11 @@ export const SETTINGS = {
    */
   callSteering: reg("call_steering", "bool", false, { live: true, owner: "jobs" }, (r) => r === "1"),
   /**
+   * Whether Codex Task Runners take workspace calls (every pull request and issue task: src/remote/view.ts workspaceGap). "0" stops new
+   * leases of them to Codex at once; the calls that run go on, and waiting ones go to a Claude Task Runner or say why none takes them.
+   */
+  codexWorkspaces: reg("codex_workspaces", "bool", true, { live: true, owner: "runners" }, (r) => r !== "0" && r !== "off"),
+  /**
    * What admits a queued task job (src/runner/admission.ts): `jobs`, the job capacity's processes less the other-work share and,
    * for a new task job, a Task Runner's room for its calls (a resumed one, woken after a park or a restart, starts without room);
    * `inflight`, the number of task runs in flight (task_admission_limit) and a cap on active processes, with no room check. Read at

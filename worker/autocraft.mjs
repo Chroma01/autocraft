@@ -34,7 +34,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import http from "node:http";
-import { accessSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, chmodSync, closeSync } from "node:fs";
+import { accessSync, constants, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, chmodSync, closeSync } from "node:fs";
 import { homedir, hostname, userInfo } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -44,7 +44,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-export const HELPER_VERSION = "1.16.9";
+export const HELPER_VERSION = "1.17.0";
 
 // ---------------------------------------------------------------------------
 // Wire format: a copy of src/remote/protocol.ts (the helper is served alone, so it keeps its own).
@@ -203,12 +203,13 @@ const HEARTBEAT_MS = scaled(HEARTBEAT_S * 1000), PREPARE_MAX_MS = scaled(PREPARE
  * @property {TaskBundle} bundle
  * @property {string} model      the model this helper runs for the bundle's tier
  * @property {string} bin        resolved harness binary on the host
- * @property {string} token      the harness credential (environment only, never argv): a token, or for codex the helper's own CODEX_HOME
+ * @property {string} token      the harness credential (environment or a file of the call's home only, never argv)
  * @property {{ host: string, path: string }[]} mounts   prepared read-only mounts, `path` inside the sandbox
  * @property {string} taskDir    host directory for generated files (MCP config, agents file)
  * @property {string} mcpFile    host file with the MCP config, or "" when the call has no MCP servers
  * @property {{ server: string, secret: string }} lease  for adapters that configure the MCP servers themselves
  * @property {{ url: string, token: string }} [files]  the helper's file tools for this run, for an adapter with `fileTools`
+ * @property {string} [home]  the call's own harness home on the host (Adapter.callHome)
  * @property {string} [sessionDir]  writable host directory for the harness's session store
  * @property {string} [resumeId]    harness session id to continue
  * @property {{ root: string, profile: string, install: { argv: string[] } }} [mac]  macOS: the slot (mounts, MCP config and agents file are in it) and the sandbox-exec profile
@@ -225,6 +226,8 @@ const HEARTBEAT_MS = scaled(HEARTBEAT_S * 1000), PREPARE_MAX_MS = scaled(PREPARE
  * @property {string} [sessionId]
  * @property {string} [error]
  * @property {boolean} [refused]  the model's safety filter declined the request
+ * @property {boolean} [loginRefused]  the provider refused the credential
+ * @property {string} [giveBack]  the harness stopped before a model ran for a reason outside the call: it goes back to the queue with this reason
  * @property {string} [stopReason]  a failed run: the harness's last stop reason (Claude: the result's `stop_reason`, such as refusal or max_tokens)
  * @property {string} [subtype]  a failed run: the harness's kind of result (Claude: the result's `subtype`, such as error_max_turns)
  */
@@ -233,24 +236,29 @@ const HEARTBEAT_MS = scaled(HEARTBEAT_S * 1000), PREPARE_MAX_MS = scaled(PREPARE
  * @property {HarnessId} id
  * @property {(cfg: Config) => { bin: string | null, version: string | null, loggedIn: boolean }} detect
  * @property {(task: AdapterTask) => { cmd: string, args: string[], env: Record<string, string> }} command  the sandboxed process
- * @property {(stdout: string, model: string) => Reply} parse
+ * @property {(stdout: string, model: string, stderr?: string) => Reply} parse
  * @property {(args: string[], sessionId: string) => string[]} resume  harness arguments for a follow-up turn
  * @property {(line: string) => string | null} progress  a progress line from one output line, or null
  * @property {(line: string) => Activity | null} [activity]  the tool calls one output line opens and closes and the model text it holds; without it the run has no progress limit
  * @property {(cfg: Config) => string | undefined} token  the stored harness credential
  * @property {(cfg: Config, timeoutSeconds: number) => { token: string } | { problem: string }} [tokenFor]  the credential for a call of this timeout, or why the call can't run now (released, not failed)
  * @property {(cfg: Config) => { room: number, refreshAt: number } | null} [loginRoom]  the longest call timeout a claim may take before the login's refresh point (`refreshAt`, ms since epoch), or null when the login sets no limit
- * @property {Partial<Record<Tier, string>>} defaultTiers  empty when the user must name every tier's model
- * @property {"high" | "xhigh" | "max"} maxEffort  the highest level of the effort ladder the harness is given; a bundle's higher effort is passed as this
+ * @property {(cfg: Config) => Partial<Record<Tier, string>>} models  the model of each tier: the config's, else the harness's default
+ * @property {(cfg: Config) => Partial<Record<Tier, string>>} [missingModels]  why a tier has no model
+ * @property {(model: string) => "low" | "medium" | "high" | "xhigh" | "max"} maxEffort  the highest level of the effort ladder the model is given; a bundle's higher effort is passed as this
+ * @property {(cfg: Config, bin: string, version: string) => Promise<string | null>} [prepare]  before a claim: reads the harness's model list and refreshes its login when they are due; why no call can run, or null
+ * @property {(token: string) => void} [loginRefused]  the provider refused this credential in a run: no call uses it again
+ * @property {(o: { dir: string, sessionDir?: string, resumeId?: string }) => string} [callHome]  the credential the call's home holds; fills the empty directory `dir` as the harness's home for one call, with the session of a follow-up from `sessionDir`
+ * @property {(o: { home: string, sessionDir: string, sessionId: string }) => boolean} [keepSession]  copies the session from the call's home to its store; false when there is none
  * @property {(bin: string) => { cmd: string, args: string[], env: Record<string, string> }} versionInSandbox  the harness's version command inside the sandbox (doctor, Linux)
  * @property {(bin: string) => { argv: string[], files: string[], dirs: string[] }} install  macOS: what runs the harness and what of its install the profile lets it read
  * @property {(bin: string, token: string) => string | null} [preflight]  prepares the harness's files before every call; why it must not run, or null
- * @property {boolean} [exclusive]  one call at a time per helper (the harness refreshes a shared login)
  * @property {boolean} [fileTools]  the run gets the helper's read-only file tools (its own read tool can't be confined)
  * @property {(version: string) => string | null} [unaudited]  why this harness version must not run calls, or null
  * @property {(line: string, servers: string[]) => string | null} [guard]  an output line showing a tool the call may not use: the run is stopped at once
  * @property {(line: string, servers: string[]) => { problem: string, servers: string[] } | null} [mcpStart]  an output line showing that some of the call's MCP servers did not start, and which: the run is stopped at once, and may start again (runWithMcpRetry)
- * @property {(o: { token: string, sessionId: string | undefined, servers: string[], keep: boolean }) => { problem: string | null, tools?: SubmitTool[] }} [verify]  after the run, from the harness's own record: a tool the call may not use (or null), and the tool uses
+ * @property {(stderr: string, servers: string[]) => { problem: string, servers: string[] } | null} [mcpStderr]  as mcpStart, for a harness that ends by itself and says so on stderr
+ * @property {(o: { home: string, sessionId: string | undefined, resumeId?: string, servers: string[], files?: boolean, ok: boolean }) => { problem: string | null, giveBack?: string, hold?: RunHold, tools?: SubmitTool[] }} [verify]  after the run, from the harness's own record in the call's home: a tool the call may not use (or null), the tool uses, and why a reply does not count although the call did nothing wrong (it goes back, and the helper holds). `files`: the call had the helper's file tools
  * @property {(stdout: string, stamps: string[]) => SubmitTool[]} [tools]  the tool uses from the output; `stamps` holds the arrival time of each complete output line
  * @property {(line: string) => string | null} compact  the part of one output line that `parse` and `tools` read, or null: the run keeps only these
  * @property {SteerInput} [steer]  the harness takes further user messages while it runs (TaskBundle.steer); without it the runner's claims never steer
@@ -295,6 +303,8 @@ export function removeInstructionFiles(/** @type {string} */ root) {
 }
 
 export const CLAUDE_LOGIN_EXPIRES = "Claude login expires soon; run claude once to refresh it";
+/** Whether a login's problem is that the call is too long for what is left of it. @param {string} problem */
+const loginExpires = (problem) => problem === CLAUDE_LOGIN_EXPIRES || problem === CODEX_LOGIN_EXPIRES;
 
 /** Seconds a call needs to spare before the login's refresh point beyond its timeout: the harness's stop after the timeout, clock drift. */
 const LOGIN_CALL_SLACK_S = 60;
@@ -986,8 +996,8 @@ export const claudeAdapter = {
     return claudeLoginToken(readClaudeCredentials(cfg.claudeConfigDir), timeoutSeconds);
   },
   loginRoom: (cfg) => claudeLoginRoom(claudeCredential(cfg)),
-  defaultTiers: { top: "opus", mid: "sonnet", small: "haiku" },
-  maxEffort: "max",
+  models: (cfg) => ({ top: "opus", mid: "sonnet", small: "haiku", ...cfg.tiers }),
+  maxEffort: () => "max",
   detect(cfg) {
     const bin = resolveClaudeBin(cfg);
     let version = null;
@@ -1239,65 +1249,89 @@ export function serveMcpProxy(server, secret, names, access) {
 }
 
 // ---------------------------------------------------------------------------
-// The Codex adapter. What it relies on, from the Codex CLI source at tag rust-v0.170.0
+// The Codex adapter. What it relies on, from the Codex CLI source at tag rust-v0.180.0
 // (github.com/openai/codex, paths under codex-rs/) and its docs (non-interactive mode, auth):
-// - `codex exec` flags --json, --color, --skip-git-repo-check, --ignore-user-config, --ignore-rules, --ephemeral, -C, the
-//   prompt from stdin with `-`, and `exec resume <id>` taking the same flags: exec/src/cli.rs. Exec always runs with the
-//   approval policy "never": exec/src/lib.rs. A resume id that matches no thread starts a new one, so only the thread
-//   UUID the first run reported is passed.
-// - JSONL events thread.started {thread_id}, item.started/item.completed {item: agent_message | mcp_tool_call | error |
-//   ...}, turn.completed {usage}, turn.failed {error}, error: exec/src/exec_events.rs. Usage is the thread total;
+// - `codex exec` flags --json, --color, --skip-git-repo-check, --ignore-user-config, --ignore-rules, --effort, --web-search,
+//   --approvals-reviewer, --disable <feature>, -C, the prompt from stdin with `-`, and `exec resume <id>` after the same
+//   flags: exec/src/cli.rs, exec/src/launch_flags.rs, exec/src/conversation_options.rs, cli/src/main.rs:1014-1019. An
+//   unknown --disable name stops the start. --no-subagents is refused on a resume, so agents.enabled goes in by -c. Exec
+//   defaults to approval on-request (exec/src/lib.rs:696), so approval_policy = "never" and the reviewer "user" (no
+//   reviewing model) are set. A resume id that matches no thread starts a new one: the thread must be in the call's home
+//   before the start (callHome) and the run must report the same id (verify).
+// - JSONL events thread.started {thread_id}, item.started/item.completed {item: agent_message | mcp_tool_call | tool_call |
+//   error | ...}, turn.completed {usage}, turn.failed {error}, error: exec/src/exec_events.rs. Usage is the thread total;
 //   input_tokens includes cached_input_tokens and output_tokens includes reasoning: exec/src/event_processor_with_jsonl_output.rs,
-//   protocol/src/protocol.rs (TokenUsage). No event names the model except an error item "model rerouted: A -> B (...)",
-//   so the reply reports the configured model, or the model it was rerouted to.
-// - `-c key=value` values are TOML (utils/cli/src/config_override.rs) and keys split at every "." (config/src/overrides.rs):
-//   tables go in as inline tables. Keys used: model, model_reasoning_effort (protocol/src/openai_models.rs),
-//   developer_instructions, project_doc_max_bytes, web_search, agents, features, cli_auth_credentials_store,
-//   shell_environment_policy, default_permissions, permissions, mcp_servers: config/src/config_toml.rs, features/src/lib.rs.
+//   protocol/src/protocol.rs (TokenUsage). No event names the model except an error item "model rerouted: A -> B (...)"
+//   (event_processor_with_jsonl_output.rs:706), so the reply reports the configured model, or the model it was rerouted to.
+// - `-c key=value` values are TOML and keys split at every ".": tables go in as inline tables. Only keys on a frozen list are
+//   accepted (utils/cli/src/legacy_fields.rs, config_override.rs:legacy_field); features go through --disable.
 // - MCP: streamable HTTP servers with url and bearer_token_env_var (an inline bearer_token is refused);
-//   default_tools_approval_mode = "approve" lets exec call their tools under approval "never": config/src/mcp_types.rs,
-//   core/src/mcp_tool_call.rs. The model sees them as mcp__<server>__<tool>: codex-mcp/src/tools.rs.
-// - The credential. Codex's own sandbox does not keep the model's shell commands away from CODEX_HOME on Linux:
-//   read-only mode grants read on the whole root (protocol/src/permissions.rs:597-604, read_only_file_system_entries),
-//   Codex adds CODEX_HOME to the sandbox policy only on Windows (sandboxing/src/manager.rs:726-760), and nothing in
-//   linux-sandbox/src names CODEX_HOME or auth.json. A permission profile with a "deny" entry would mask it, but when
-//   Codex cannot mount a fresh /proc it silently keeps the outer one (linux-sandbox/src/linux_run_main.rs:395-415,
-//   run_bwrap_with_proc_fallback), and /proc/<codex pid>/root then reaches CODEX_HOME past the entry. So the shell is
-//   turned off (features shell_tool and unified_exec: core/src/tools/spec_plan.rs:1289-1296, add_shell_tools), with the
-//   other built-in tools that act outside the task (browser, computer use, apps, plugins, hooks, image generation,
-//   subagents, web search), and the model reads through the helper's file tools above, which the codex process reaches
-//   over HTTP. What is left reads through Codex's sandbox (view_image: core/src/tools/handlers/view_image.rs), which a
-//   permission profile extending ":read-only" (no writes, no network: protocol/src/models.rs:494-500) with CODEX_HOME
-//   denied confines: config/src/permissions_toml.rs:113-119, exec/tests/suite/seatbelt.rs:305-311. `--sandbox` is never
-//   passed, as it would replace the profile (config/src/permission_config.rs:46-48). shell_environment_policy sets the
-//   whole environment of any command (protocol/src/shell_environment.rs, populate_env), so no secret from the codex
-//   process's environment reaches one.
-// - The login. A separate CODEX_HOME is a separate login with its own refresh token. Refresh tokens rotate with reuse
-//   detection, Codex writes the new tokens back to auth.json, and two processes refreshing one auth.json race
-//   (login/src/auth/manager.rs, login/src/auth/storage.rs). So the helper keeps its own CODEX_HOME (`harness codex` runs
-//   `codex login` in it), binds it writable, never copies the user's ~/.codex, and runs one Codex call at a time.
-// - Instructions and config. $CODEX_HOME/AGENTS.md (or AGENTS.override.md) and $CODEX_HOME/.env are read even with
-//   --ignore-user-config (codex-home/src/instructions/mod.rs, arg0/src/lib.rs), so the helper removes them, and any config.toml, from its home;
-//   project_doc_max_bytes = 0 turns off AGENTS.md from the working directory (core/src/agents_md.rs); /etc/codex is not
-//   in the sandbox.
-// - Audited versions only. The confinement above rests on the built-in tools of the versions in CODEX_AUDITED; earlier
-//   versions had model-gated file tools (read_file, list_dir, grep_files) that read in the codex process. In 0.170
-//   no such handler exists (core/src/tools/handlers/), and experimental_supported_tools, which comes with the model
-//   catalogue and can't be set by -c, gates only web search's literature search (ext/web-search/src/extension.rs:157-161).
-//   Any other version is refused, and every run is checked twice: the --json stream stops the run at the first tool
-//   item other than an MCP call to the call's own servers; it does not show every tool (view_image, dynamic and
-//   extension tools map to nothing: exec/src/event_processor_with_jsonl_output.rs:144-324), so after the run the
-//   thread's rollout ($CODEX_HOME/sessions/.../rollout-*-<thread>.jsonl, every model tool call as a response_item:
-//   history/src/rollout_payload.rs, protocol/src/models.rs ResponseItem) must hold no call but those MCP tools and
-//   view_image. A missing rollout fails the call too. Either way the reply is not submitted.
-// - view_image stays: with a profile that lacks full read access its reads go through Codex's sandboxed filesystem
-//   helper (exec-server/src/local_file_system.rs:91, file-system/src/lib.rs:395), and bytes that are not an image are
-//   refused before they reach the model (core/src/tools/handlers/view_image.rs:178), so even the /proc fallback above
-//   cannot turn it into a text reader.
+//   default_tools_approval_mode = "approve" lets exec call their tools under approval "never"; required = true ends the run
+//   before its first event when a server does not start, with the servers on stderr (mcpStderr): config/src/mcp_types.rs,
+//   codex-mcp/src/connection_manager/required.rs. The model sees the tools as mcp__<server>__<tool>. A server that a managed
+//   mcp_servers allowlist leaves out is disabled, which `required` does not cover (core/src/config/mod.rs:2510): the run goes on
+//   without its tools. So a reply counts only when the rollout shows that the model had tools of every server of the call
+//   (codexToolsMissing): each step's world_state record has the declared tools (core/src/context/world_state/top_level_tools.rs).
+//   Codex writes them only for models with use_responses_lite (core/src/session/step_context.rs:103), so others run no calls.
+// - The tools of a model come from its entry in the model catalogue and from the features: core/src/tools/spec_plan.rs.
+//   The catalogue Codex downloads says tool_mode = "code_mode_only": every tool call is JavaScript in `exec`, a tool neither
+//   guard below can look into. So each call gets a catalogue of its own (model_catalog_json), the listed one with the fields
+//   that give tools cleared (cleanCatalogue): without tool_mode calls are direct (core/src/tools/mod.rs:94, the code_mode
+//   features are off); shell_type "disabled" drops the shell (spec_plan.rs:1519, with the shell_tool feature);
+//   apply_patch_tool_type drops apply_patch (:1799); experimental_supported_tools drops the clock, the async user messages and
+//   the test tool (:1606-1812); supports_search_tool drops tool_search; multi_agent_version, defer_environment_context,
+//   deferred_message_user_tools and node_repl_disabled the rest. A model that is not in the catalogue is refused.
+// - CODEX_FEATURES_OFF turns off the features that add a tool, start a process, fetch prompts or plugins, or let a server
+//   change features: the shell, view_image (:1813), browser, computer use, apps, plugins, hooks, image generation, subagents,
+//   goals, memories, message boards, token budget (:1731), permission requests (:1704), sleep (:1763), config tools (:1713),
+//   history and notes, code mode, the reviewing model and statsig_gates (remote feature gates). By -c: request_user_input,
+//   update_plan, web search, subagents, the codex_apps MCP server and cloud skills (orchestrator), bundled skills and the
+//   skills text in the prompt, analytics and feedback. A managed configuration of a business workspace
+//   (cloud-config/src/chatgpt.rs:21) is fetched with the login and can pin some of these: a tool it adds stops the run when
+//   the model calls it. Hooks are the exception no guard sees: with features.hooks pinned on, a managed hook runs as a command
+//   beside Codex, with the call's tokens in its environment. So no call runs under such a policy (codexPolicyProblem).
+//   Without the pin --disable wins and a managed hook does not run. A login refused while Codex fetches the policy, or a
+//   policy that cannot be fetched, ends the run before its first event, with the reason on stderr (parseCodexOutput).
+// - What stays: list_mcp_resources, list_mcp_resource_templates and read_mcp_resource, offered whenever a server is
+//   configured (spec_plan.rs:1554, no switch). They send resources/* requests to the servers of the call and nothing
+//   else: a name outside the configuration is an error (core/src/tools/handlers/mcp_resource.rs, resolve_resource_server).
+//   So the guards allow them for the call's own servers. A list without a server asks them all and shows as server "codex".
+// - The credential. Codex's own sandbox does not keep a command away from CODEX_HOME on Linux: read-only mode grants read on
+//   the whole root (protocol/src/permissions.rs:788, read_only_file_system_entries), nothing in linux-sandbox/src names
+//   CODEX_HOME or auth.json, and when Codex cannot mount a fresh /proc it silently keeps the outer one
+//   (linux-sandbox/src/linux_run_main.rs:719, run_bwrap_with_proc_fallback). So no tool that runs a command or reads a
+//   file is left, and the model reads through the helper's file tools above, which the codex process reaches over HTTP.
+//   Behind that, a permission profile extending ":read-only" with CODEX_HOME denied confines whatever would go through
+//   Codex's sandbox (config/src/permissions_toml.rs); `--sandbox` is never passed, as it would replace the profile.
+//   shell_environment_policy sets the whole environment of any command (protocol/src/shell_environment.rs:112).
+// - A home per call (callHome): auth.json, the catalogue and the session of a follow-up, removed after the run. Its
+//   auth.json has the access token, no refresh token (the field is required, so it is empty), and auth_mode
+//   "chatgptAuthTokens", Codex's mode for tokens a host application supplies: Codex then never asks for new tokens, neither
+//   before the expiry nor after a 401 (login/src/auth/manager.rs:3910 and :3804); with "chatgpt" and an empty refresh token
+//   it would send that to the token endpoint after a 401. A 401 ends the run after its 5 stream retries.
+// - The login. The helper keeps its own CODEX_HOME (`harness codex` runs `codex login` in it), never copies the user's
+//   ~/.codex, and never shows that home to a call. Refresh tokens rotate, Codex writes the new ones to auth.json, and two
+//   processes refreshing one login invalidate each other's (manager.rs:3993). So whatever runs with that home (the login, the
+//   refresh, the usage reading, the model list) holds one lock (withCodexHome), and the helper has Codex refresh the login
+//   before a claim, early enough that no call outlives its access token (refreshCodexLogin).
+// - Instructions and config. $CODEX_HOME/AGENTS.md, AGENTS.override.md and .env are read even with --ignore-user-config
+//   (codex-home/src/instructions/mod.rs:43, arg0/src/lib.rs:318); a call's home has none, and the helper removes them, and any
+//   config.toml, from its own. project_doc_max_bytes = 0 turns off AGENTS.md from the working directory
+//   (core/src/agents_md.rs:74); skills are read from $CODEX_HOME/skills, ~/.agents and the working directory
+//   (ext/skills/src/host_roots.rs), all empty in the sandbox; /etc/codex is not in the Linux sandbox.
+// - Audited versions only. The confinement above rests on the built-in tools of the versions in CODEX_AUDITED. Any other
+//   version is refused, and every run is checked twice: the --json stream stops the run at the first tool item other than an
+//   MCP call to the call's own servers (typed items, and a tool_call item for any other call once it ends:
+//   exec/src/event_processor_with_jsonl_output.rs:390-475); and after the run the thread's rollout
+//   ($CODEX_HOME/sessions/.../rollout-*-<thread>.jsonl, every model tool call as a response_item:
+//   protocol/src/models.rs:1150 ResponseItem) must hold no call but those and the resource tools, and it must be whole:
+//   every line is JSON, and the last turn ends with task_complete, which Codex writes before it reports the turn's end. A
+//   missing rollout fails the call too. Either way the reply is not submitted.
 // Codex has no turn limit: the bundle's wall-clock limit bounds the call.
 
 const SANDBOX_CODEX = "/opt/codex/codex";
 const CODEX_HOME_PATH = "/codex-home";
+const CODEX_CATALOGUE = "models.json";
 const CODEX_PROFILE = "autocraft";
 const LEASE_ENV = "AUTOCRAFT_RUNNER_LEASE_SECRET";
 const FILES_ENV = "AUTOCRAFT_RUNNER_FILES_TOKEN";
@@ -1305,19 +1339,26 @@ const FILES_ENV = "AUTOCRAFT_RUNNER_FILES_TOKEN";
 const CODEX_HOME_INSTRUCTIONS = ["AGENTS.md", "AGENTS.override.md", ".env", "config.toml"];
 const THREAD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /** Codex versions (major.minor) whose built-in tools were audited for the confinement above. */
-export const CODEX_AUDITED = ["0.170"];
+export const CODEX_AUDITED = ["0.180"];
+/** What installs an audited Codex. */
+export const CODEX_INSTALL = `npm install -g @openai/codex@${CODEX_AUDITED.at(-1)}.0`;
 /** Rollout item types that are model tool calls (protocol/src/models.rs ResponseItem). */
 const CODEX_CALLS = new Set(["function_call", "custom_tool_call", "local_shell_call", "tool_search_call", "web_search_call", "image_generation_call"]);
+/** Codex's own tools that only ask the call's MCP servers for resources. */
+const CODEX_RESOURCE_TOOLS = new Set(["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"]);
 
 /** Why a Codex version may not run calls, or null. @param {string} version */
 export function codexUnaudited(version) {
   const m = /^(\d+)\.(\d+)\.\d+$/.exec(version);
   if (m && CODEX_AUDITED.includes(`${Number(m[1])}.${Number(m[2])}`)) return null;
-  return `codex ${version} is not a version this helper has audited (${CODEX_AUDITED.map((v) => `${v}.x`).join(", ")}): its built-in tools may read past the task's files. Install an audited version or update the helper.`;
+  return `codex ${version} is not a version this helper has audited (${CODEX_AUDITED.map((v) => `${v}.x`).join(", ")}): its built-in tools may read past the task's files. Install an audited version (${CODEX_INSTALL}) or update the helper.`;
 }
 
 /** The MCP servers a Codex call may call: the helper's file tools and the bundle's. @param {string[]} servers */
 const allowedServers = (servers) => new Set([FILE_TOOLS_SERVER, ...servers]);
+
+/** The server of a flat MCP tool name (mcp__<server>__<tool>), or null. @param {string} name */
+const serverOfTool = (name) => /^mcp__([A-Za-z0-9_-]+?)__[A-Za-z0-9_]+$/.exec(name)?.[1] ?? null;
 
 /** A `codex exec --json` line that shows a tool the call may not use: the reason, or null. @param {string} raw @param {string[]} servers */
 export function codexStreamProblem(raw, servers) {
@@ -1325,10 +1366,13 @@ export function codexStreamProblem(raw, servers) {
   let e;
   try { e = JSON.parse(raw); } catch { return null; }
   if (!["item.started", "item.updated", "item.completed"].includes(e?.type)) return null;
-  const i = e.item ?? {};
+  const i = e.item ?? {}, ok = allowedServers(servers);
   if (["agent_message", "reasoning", "error"].includes(i.type)) return null;
-  if (i.type === "mcp_tool_call" && allowedServers(servers).has(i.server)) return null;
-  return `unexpected tool: ${clean(i.type === "mcp_tool_call" ? `MCP server ${i.server}` : i.type, 60)}`;
+  if (i.type === "mcp_tool_call" && (ok.has(i.server) || (i.server === "codex" && CODEX_RESOURCE_TOOLS.has(i.tool) && i.tool !== "read_mcp_resource"))) return null;
+  // A call Codex answered itself, such as one with arguments it could not read. Its name joins the namespace mcp__<server> and the
+  // tool without a separator (protocol/src/tool_name.rs), so this is a prefix match; the rollout check knows both parts.
+  if (i.type === "tool_call" && typeof i.tool === "string" && (CODEX_RESOURCE_TOOLS.has(i.tool) || [...ok].some((n) => i.tool.startsWith(`mcp__${n}`)))) return null;
+  return `unexpected tool: ${clean(i.type === "mcp_tool_call" ? `MCP server ${i.server}` : i.type === "tool_call" ? String(i.tool) : i.type, 60)}`;
 }
 
 /** The tool name of a rollout call: namespace and name joined as the model saw it (core/src/tools/mod.rs flat_tool_name). @param {any} p */
@@ -1337,21 +1381,70 @@ const flatName = (p) => {
   return !ns ? name : ns.endsWith("__") ? `${ns}${name}` : `${ns}__${name}`;
 };
 
-/** A rollout's first tool call the call may not use: the reason, or null. @param {string} text @param {string[]} servers */
-export function codexRolloutProblem(text, servers) {
-  const ok = allowedServers(servers);
+/** A rollout's lines, and whether each of them was JSON. @param {string} text @returns {{ events: any[], whole: boolean }} */
+function rolloutEvents(text) {
+  const events = [];
+  let whole = true;
   for (const line of text.split("\n")) {
-    if (!line.startsWith("{")) continue;
-    let e;
-    try { e = JSON.parse(line); } catch { continue; }
+    if (!line.trim()) continue;
+    try { events.push(JSON.parse(line)); } catch { whole = false; }
+  }
+  return { events, whole };
+}
+
+/** The kind of a rollout's event_msg line, or "". @param {any} e */
+const rolloutMsg = (e) => (e?.type === "event_msg" && typeof e.payload?.type === "string" ? e.payload.type : "");
+
+/**
+ * Why a rollout does not prove that the call used only its own tools, or null: a tool call the call may not use, or, for a run
+ * that gave a reply (`replied`), a rollout that is not whole.
+ * @param {string} text @param {string[]} servers @param {boolean} [replied]
+ */
+export function codexRolloutProblem(text, servers, replied = true) {
+  const ok = allowedServers(servers);
+  const { events, whole } = rolloutEvents(text);
+  for (const e of events) {
     const p = e?.type === "response_item" ? e.payload : null;
     if (!p || !CODEX_CALLS.has(p.type)) continue;
     const name = p.type === "function_call" ? flatName(p) : "";
-    const mcp = /^mcp__([A-Za-z0-9_-]+?)__[A-Za-z0-9_]+$/.exec(name);
-    if (name === "view_image" || (mcp && ok.has(mcp[1]))) continue;
+    if (ok.has(serverOfTool(name) ?? "")) continue;
+    if (CODEX_RESOURCE_TOOLS.has(name)) {
+      let a = null;
+      try { a = JSON.parse(p.arguments); } catch { /* Codex refuses these arguments too */ }
+      const server = typeof a?.server === "string" ? a.server.trim() : "";
+      // Without a server a list asks the call's servers, and a read is an error.
+      if (!server || ok.has(server)) continue;
+      return `unexpected tool: ${clean(`${name} of MCP server ${server}`, 80)}`;
+    }
     return `unexpected tool: ${clean(name || p.type, 80)}`;
   }
+  if (!replied) return null;
+  if (!whole) return "unexpected tool: the rollout has an unreadable line, so no full record of the tools used";
+  if (events.map(rolloutMsg).findLast((m) => m === "task_started" || m === "task_complete") !== "task_complete") return "unexpected tool: the rollout ends before the turn does, so no full record of the tools used";
   return null;
+}
+
+/**
+ * The call's MCP servers of which the model had no tool in some step of the rollout's last turn, by the tools that the world_state
+ * records declare: a full record, then JSON merge patches.
+ * @param {string} text @param {string[]} servers @returns {string[]}
+ */
+export function codexToolsMissing(text, servers) {
+  /** @type {Set<string>} */
+  let tools = new Set();
+  const missing = new Set();
+  // Codex writes a character that a tool name may not have as "_" (codex-mcp/src/mcp/mod.rs, sanitize_responses_api_tool_name).
+  const note = () => { for (const n of servers) if (![...tools].some((t) => t.startsWith(`mcp__${n.replace(/[^A-Za-z0-9_]/g, "_")}.`))) missing.add(n); };
+  for (const e of rolloutEvents(text).events) {
+    if (rolloutMsg(e) === "task_started") missing.clear();
+    if (e?.type !== "world_state") continue;
+    const state = e.payload?.state ?? {}, declared = state.top_level_tools;
+    if (e.payload?.full === true || declared === null) tools = new Set();
+    for (const [k, v] of Object.entries(declared && typeof declared === "object" ? declared : {})) if (v === null) tools.delete(k); else tools.add(k);
+    note();
+  }
+  note();
+  return servers.filter((n) => missing.has(n));
 }
 
 /** The helper's file tools as the item page names them for Claude: Read, Grep, Glob with Claude's argument names. @param {string} name @param {any} a */
@@ -1409,8 +1502,20 @@ function filesBelow(dir) {
   }
   return out;
 }
-/** Built-in Codex features turned off: the shell, and every tool that reaches past the task directory or the call's MCP servers. */
-const CODEX_FEATURES_OFF = ["shell_tool", "unified_exec", "unified_exec_tty", "shell_snapshot", "browser_use", "browser_use_external", "browser_use_full_cdp_access", "in_app_browser", "computer_use", "apps", "plugins", "remote_plugin", "tool_suggest", "skill_search", "skill_mcp_dependency_install", "hooks", "image_generation", "multi_agent", "goals", "workspace_dependencies"];
+/** Built-in Codex features turned off: every tool of Codex's own, and what starts processes or fetches prompts, plugins or feature gates. */
+const CODEX_FEATURES_OFF = [
+  "shell_tool", "unified_exec", "unified_exec_tty", "shell_snapshot", "shell_snapshot_v2", "exec_permission_approvals", "view_image",
+  "code_mode", "code_mode_only", "code_mode_host", "code_mode_prewarm", "code_mode_tool_search", "config_tools",
+  "browser_use", "browser_use_external", "browser_use_full_cdp_access", "in_app_browser", "computer_use",
+  "apps", "apps_early_resource_discovery", "enable_mcp_apps", "plugins", "remote_plugin", "recommended_plugins", "tool_suggest", "hooks",
+  "skill_mcp_dependency_install", "host_skills_read", "image_generation", "standalone_web_search",
+  "multi_agent", "multi_agent_v2", "goals", "memories", "chronicle", "context_management", "agent_message_board", "agent_message_board_mcp",
+  "token_budget", "request_permissions_tool", "deferred_executor", "multi_env_copy_file", "current_time_reminder", "sleep_tool",
+  "send_message_to_user_async", "guardian_approval", "guardianv2", "guardianv3", "auth_elicitation", "tool_call_mcp_elicitation",
+  "statsig_gates", "workspace_dependencies", "external_agent_memory_import", "daemon_auto_start", "daemon_updates",
+  // The rollout check reads plain .jsonl files.
+  "local_thread_store_compression", "background_paginated_rollout_migration",
+];
 
 /** A TOML basic string: JSON's escapes are TOML's, except that TOML also forbids a raw DEL. @param {string} v */
 const toml = (v) => JSON.stringify(v).replace(/\u007f/g, "\\u007F");
@@ -1420,30 +1525,80 @@ const EFFORT_LADDER = ["low", "medium", "high", "xhigh", "max"];
 export const harnessEffort = (effort, max) => (EFFORT_LADDER.indexOf(effort) > EFFORT_LADDER.indexOf(max) ? max : effort);
 
 /**
- * `codex` arguments for one call: exec (or exec resume) reading the prompt on stdin, the model and effort, no shell,
- * the call's MCP servers on our dashboard and the helper's file tools (tokens from the environment), and none of the
- * user's config or instructions.
- * `paths`: where the run's working directory, home and Codex home are (macOS: in the slot and the helper's Codex home);
- * the bwrap paths by default.
- * @param {{ model: string, effort: string, system: string | null, server: string, servers: string[], files: string, keepSession: boolean, resumeId?: string, toolTimeoutSec: number, paths?: { work: string, home: string, codexHome: string } }} o
+ * A model of Codex's catalogue (`codex debug models`, protocol/src/openai_models.rs ModelInfo), of which the helper reads these.
+ * @typedef {{ slug: string, visibility?: string, supported_in_api?: boolean, supported_reasoning_levels?: { effort: string }[] } & Record<string, unknown>} CodexModel
+ */
+
+/**
+ * The catalogue a call gets: every listed model without the fields that give it a tool of Codex's own (see the notes above).
+ * The other fields stay as Codex gave them.
+ * @param {CodexModel[]} models @returns {{ models: CodexModel[] }}
+ */
+export function cleanCatalogue(models) {
+  return { models: models.map(({ tool_mode: _t, multi_agent_version: _v, multi_agent_tools_in_code_mode: _m, defer_environment_context: _e, deferred_message_user_tools: _u, ...m }) =>
+    ({ ...m, shell_type: "disabled", apply_patch_tool_type: null, experimental_supported_tools: [], supports_search_tool: false, node_repl_disabled: true })) };
+}
+
+/** The model family each tier runs unless the config names a model. @type {Record<Tier, string>} */
+const CODEX_FAMILIES = { top: "astra", mid: "sol", small: "luna" };
+
+/** The newest listed model of each tier's family (gpt-<version>-<family>), and why a tier has none. @param {CodexModel[]} models @param {{ apiKey?: boolean }} [o] */
+export function codexTiers(models, o = {}) {
+  /** @type {Partial<Record<Tier, string>>} */
+  const tiers = {};
+  /** @type {Partial<Record<Tier, string>>} */
+  const missing = {};
+  for (const [tier, family] of /** @type {[Tier, string][]} */ (Object.entries(CODEX_FAMILIES))) {
+    const best = models.filter((m) => m.visibility === "list" && (!o.apiKey || m.supported_in_api !== false))
+      .flatMap((m) => { const v = new RegExp(`^gpt-(\\d+(?:\\.\\d+)*)-${family}$`).exec(m.slug)?.[1]; return v ? [{ slug: m.slug, v: v.split(".").map(Number) }] : []; })
+      .reduce((/** @type {{ slug: string, v: number[] } | null} */ a, b) => (a && versionOrder(a.v, b.v) >= 0 ? a : b), null);
+    if (best) tiers[tier] = best.slug; else missing[tier] = `Codex lists no ${family} model for this login`;
+  }
+  return { tiers, missing };
+}
+
+/** @param {number[]} a @param {number[]} b */
+function versionOrder(a, b) {
+  for (let i = 0; i < Math.max(a.length, b.length); i++) { const d = (a[i] ?? 0) - (b[i] ?? 0); if (d) return d; }
+  return 0;
+}
+
+/** The highest effort of the ladder a model lists: never `ultra` (subagents) or `persistent`. @param {CodexModel | undefined} m @returns {"low" | "medium" | "high" | "xhigh" | "max"} */
+export function codexMaxEffort(m) {
+  const listed = (m?.supported_reasoning_levels ?? []).map((l) => EFFORT_LADDER.indexOf(l.effort));
+  return /** @type {any} */ (EFFORT_LADDER[Math.max(...listed, -1)] ?? "high");
+}
+
+/**
+ * `codex` arguments for one call: exec (or exec resume) reading the prompt on stdin, the model and effort, none of Codex's
+ * own tools, the call's MCP servers on our dashboard and, for a call with mounts, the helper's file tools (tokens from the
+ * environment), and none of the user's config or instructions.
+ * `paths`: where the run's working directory, home and Codex home are (macOS: in the slot); the bwrap paths by default.
+ * @param {{ model: string, effort: string, system: string | null, server: string, servers: string[], files?: string, resumeId?: string, toolTimeoutSec: number, paths?: { work: string, home: string, codexHome: string } }} o
  */
 export function codexArgs(o) {
   const paths = o.paths ?? { work: WORK_PATH, home: SANDBOX_HOME, codexHome: CODEX_HOME_PATH };
   if (o.resumeId !== undefined && !THREAD_ID.test(o.resumeId)) throw new Error(`not a Codex thread id: ${o.resumeId}`);
   const http = (/** @type {string} */ name, /** @type {string} */ url, /** @type {string} */ env, /** @type {number} */ timeout) =>
-    `${name}={url=${toml(url)}, bearer_token_env_var="${env}", default_tools_approval_mode="approve", startup_timeout_sec=30, tool_timeout_sec=${timeout}}`;
+    `${name}={url=${toml(url)}, bearer_token_env_var="${env}", default_tools_approval_mode="approve", required=true, startup_timeout_sec=30, tool_timeout_sec=${timeout}}`;
   const mcp = o.servers.map((n) => {
     if (!NAME.test(n) || n.includes(".") || n === FILE_TOOLS_SERVER) throw new Error(`bad MCP server name ${n}`);
     return http(n, `${o.server}${ROUTES.mcp}/${n}`, LEASE_ENV, Math.max(60, Math.round(o.toolTimeoutSec)));
   });
   return ["exec", "--json", "--color", "never", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules", "-C", paths.work,
-    "-c", `model=${toml(o.model)}`, "-c", `model_reasoning_effort=${toml(o.effort)}`,
-    "-c", "project_doc_max_bytes=0", "-c", 'web_search="disabled"', "-c", "agents={enabled=false}", "-c", 'cli_auth_credentials_store="file"',
-    "-c", `features={${CODEX_FEATURES_OFF.map((f) => `${f}=false`).join(", ")}}`,
+    "--effort", o.effort, "--web-search", "disabled", "--approvals-reviewer", "user",
+    ...CODEX_FEATURES_OFF.flatMap((f) => ["--disable", f]),
+    "-c", `model=${toml(o.model)}`, "-c", `model_catalog_json=${toml(`${paths.codexHome}/${CODEX_CATALOGUE}`)}`,
+    "-c", 'approval_policy="never"', "-c", "project_doc_max_bytes=0", "-c", "agents={enabled=false}", "-c", 'cli_auth_credentials_store="file"',
+    "-c", "tools={experimental_request_user_input={enabled=false}, update_plan={enabled=false}}",
+    "-c", "skills={bundled={enabled=false}, include_instructions=false}", "-c", "orchestrator={mcp={enabled=false}, skills={enabled=false}}",
+    "-c", "analytics={enabled=false}", "-c", "feedback={enabled=false}", "-c", "check_for_update_on_startup=false",
+    // Codex would describe its own sandbox: a read-only disk, which is wrong for the MCP tools of a workspace call.
+    "-c", "include_permissions_instructions=false", "-c", "include_environment_context=false",
     "-c", `shell_environment_policy={inherit="none", set={PATH="/usr/bin", HOME=${toml(paths.home)}, LANG="C.UTF-8"}}`,
     "-c", `default_permissions="${CODEX_PROFILE}"`,
     "-c", `permissions={${CODEX_PROFILE}={extends=":read-only", filesystem={${toml(paths.codexHome)}="deny"}}}`,
-    "-c", `mcp_servers={${[http(FILE_TOOLS_SERVER, o.files, FILES_ENV, 60), ...mcp].join(", ")}}`,
+    "-c", `mcp_servers={${[...(o.files ? [http(FILE_TOOLS_SERVER, o.files, FILES_ENV, 60)] : []), ...mcp].join(", ")}}`,
     ...(o.system ? ["-c", `developer_instructions=${toml(o.system)}`] : []),
     ...(o.resumeId ? ["resume", o.resumeId] : []),
     "-"];
@@ -1451,9 +1606,9 @@ export function codexArgs(o) {
 
 /**
  * The bwrap command for `codex`: the same outer sandbox as `claudeSandbox` (fixed paths, empty home, the binary
- * read-only, every mount read-only, network shared), with the helper's CODEX_HOME bound writable at /codex-home so
- * Codex can refresh its login and keep sessions. Tokens are only in `env`, never in `args`.
- * @param {{ codexBin: string, codexHome: string, codexArgs: string[], mounts: { host: string, path: string }[], env?: Record<string, string> }} s
+ * read-only, every mount read-only, network shared), with the call's own Codex home (callHome) bound writable at
+ * /codex-home, or an empty one without it. Tokens are only in `env` and that home, never in `args`.
+ * @param {{ codexBin: string, codexHome?: string, codexArgs: string[], mounts: { host: string, path: string }[], env?: Record<string, string> }} s
  */
 export function codexSandbox(s) {
   const mounts = s.mounts.map((m) => ({ host: m.host, path: checkMountPath(m.path) }));
@@ -1465,7 +1620,7 @@ export function codexSandbox(s) {
     "--ro-bind", "/etc/ssl", "/etc/ssl", "--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf",
     "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
     "--tmpfs", SANDBOX_HOME,
-    "--bind", s.codexHome, CODEX_HOME_PATH,
+    ...(s.codexHome ? ["--bind", s.codexHome, CODEX_HOME_PATH] : ["--tmpfs", CODEX_HOME_PATH]),
     "--ro-bind", s.codexBin, SANDBOX_CODEX,
     "--tmpfs", WORK_PATH,
     ...repo.flatMap((m) => ["--ro-bind", m.host, m.path]),
@@ -1486,13 +1641,30 @@ function codexUsage(u) {
   return { inputTokens: Math.max(0, n(x.input_tokens) - cached), outputTokens: n(x.output_tokens), cacheReadTokens: cached, cacheWriteTokens: n(x.cache_write_input_tokens) };
 }
 
+/** What Codex says on stderr when the login is refused, or the server does not answer, while it fetches a workspace's policy (cloud-config/src/chatgpt.rs:16, service.rs:39 and :180). */
+const CODEX_LOGIN_STALE = /authentication session could not be refreshed automatically/i;
+const CODEX_POLICY_DOWN = /failed to load cloud config bundle|timed out waiting for cloud config bundle/i;
+
+/**
+ * The call's MCP servers that Codex names on stderr as not started, and the reason; null for any other end. The helper's own file
+ * tools are not among the servers: they run in this process, so nothing would be gained by waiting for them.
+ * @param {string} stderr @param {string[]} servers @returns {{ problem: string, servers: string[] } | null}
+ */
+export function codexMcpProblem(stderr, servers) {
+  const why = /required MCP servers failed to initialize: (.*)/.exec(stderr)?.[1];
+  if (why === undefined) return null;
+  const down = servers.filter((n) => why.startsWith(`${n}: `) || why.includes(`; ${n}: `));
+  return { problem: `the harness has no ${down.join(", ") || FILE_TOOLS_SERVER} tools: Codex could not start the MCP server${down.length > 1 ? "s" : ""}`, servers: down };
+}
+
 /**
  * Reads `codex exec --json` output: the last agent message of the completed turn, the usage it reported, the thread
  * id for a resume, the tool calls as turns, and the model (the configured one, or the one a reroute named).
- * @param {string} stdout @param {string} model the configured model
+ * `stderr` says why Codex stopped before its first event.
+ * @param {string} stdout @param {string} model the configured model @param {string} [stderr]
  * @returns {Reply}
  */
-export function parseCodexOutput(stdout, model) {
+export function parseCodexOutput(stdout, model, stderr = "") {
   /** @type {any[]} */
   const evs = stdout.split("\n").filter((l) => l.startsWith("{")).flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } });
   const sessionId = evs.find((e) => e?.type === "thread.started" && typeof e.thread_id === "string")?.thread_id;
@@ -1503,6 +1675,10 @@ export function parseCodexOutput(stdout, model) {
   const base = { model: rerouted ?? model, usage: codexUsage(done?.usage), ...(sessionId && { sessionId }) };
   if (!done) {
     const why = typeof failed?.error?.message === "string" ? failed.error.message : typeof failed?.message === "string" ? failed.message : "";
+    // Codex has tried it again by then (its stream retries).
+    if (/\b401 Unauthorized\b/.test(why)) return { ok: false, text: "", ...base, loginRefused: true, error: `the Codex login was refused: ${why}`.slice(0, 400) };
+    if (!evs.length && CODEX_LOGIN_STALE.test(stderr)) return { ok: false, text: "", ...base, loginRefused: true, error: "the Codex login was refused", giveBack: "the Codex login was refused before the model ran" };
+    if (!evs.length && CODEX_POLICY_DOWN.test(stderr)) return { ok: false, text: "", ...base, error: "no workspace policy", giveBack: "Codex could not load the managed configuration of the ChatGPT workspace, and does not start without it" };
     return { ok: false, text: "", ...base, error: failed ? `model error ${why}`.trim().slice(0, 400) : evs.length ? "no result" : "unreadable output" };
   }
   const text = items.findLast((i) => i.type === "agent_message" && typeof i.text === "string")?.text;
@@ -1563,55 +1739,293 @@ function resolveCodexBin(cfg) {
   return null;
 }
 
-/** The helper's own Codex login and sessions: never the user's ~/.codex. */
+/** The helper's own Codex login: never the user's ~/.codex, and never seen by a call. */
 const codexHome = () => join(configDir(), "codex-home");
+/** The environment of a codex that runs outside the sandbox with the helper's own home. */
+const codexEnv = () => ({ PATH: process.env.PATH ?? "/usr/bin", HOME: homedir(), CODEX_HOME: codexHome(), LANG: "C.UTF-8" });
+/** The arguments before the subcommand of such a codex: its login in a file, and none of the features that act on their own. */
+const CODEX_OWN_ARGS = ["-c", 'cli_auth_credentials_store="file"', "-c", "analytics={enabled=false}", "-c", "check_for_update_on_startup=false", ...CODEX_FEATURES_OFF.flatMap((f) => ["--disable", f])];
+
+/**
+ * Runs `fn` while no other process or slot uses the helper's own Codex home: each use may refresh the login, and two
+ * refreshes at once invalidate it.
+ * @template T @param {() => Promise<T>} fn @returns {Promise<T>}
+ */
+async function withCodexHome(fn) {
+  privateDir(codexHome());
+  return withLockFile(join(configDir(), "codex.lock"), async () => {
+    for (const f of CODEX_HOME_INSTRUCTIONS) rmSync(join(codexHome(), f), { force: true });
+    // Sessions live in the calls' homes and the session stores; helpers before 1.17.0 left theirs here.
+    rmSync(join(codexHome(), "sessions"), { recursive: true, force: true });
+    return fn();
+  });
+}
+
+/** Codex's auth.json, of which the helper reads these (login/src/auth/storage.rs AuthDotJson). @typedef {{ auth_mode?: string, OPENAI_API_KEY?: string | null, tokens?: { id_token?: string, access_token?: string, refresh_token?: string, account_id?: string | null } | null, last_refresh?: string }} CodexAuth */
+/** @returns {CodexAuth | null} */
+const codexAuth = () => readJson(join(codexHome(), "auth.json"));
+
+/** The credential a call sends: the access token of a ChatGPT login, or the API key. @param {CodexAuth | null} a @returns {string | undefined} */
+function codexCredential(a) {
+  const mode = a?.auth_mode?.toLowerCase() ?? (a?.OPENAI_API_KEY ? "apikey" : "chatgpt");
+  return (mode === "apikey" ? a?.OPENAI_API_KEY : mode === "chatgpt" ? a?.tokens?.id_token && a.tokens.access_token : undefined) || undefined;
+}
+
+/**
+ * The auth.json of a call: only what a request needs. The refresh token stays with the helper; the field is required, so it
+ * is empty, and the auth mode is the one in which Codex never asks for new tokens (see the notes above). Null without a login.
+ * @param {CodexAuth | null} a
+ */
+export function codexCallAuth(a) {
+  const credential = codexCredential(a);
+  if (!a || !credential) return null;
+  if (credential === a.OPENAI_API_KEY) return { auth_mode: "apikey", OPENAI_API_KEY: credential };
+  return { auth_mode: "chatgptAuthTokens", OPENAI_API_KEY: null, tokens: { id_token: a.tokens?.id_token, access_token: credential, refresh_token: "", account_id: a.tokens?.account_id ?? null }, ...(a.last_refresh && { last_refresh: a.last_refresh }) };
+}
+
+/** Codex refreshes a login by itself within 5 minutes of its expiry (login/src/auth/manager.rs:253): no call runs into that time. */
+const CODEX_REFRESH_WINDOW_MS = 5 * 60_000;
+/** Codex refreshes an access token without a readable expiry after 8 days (manager.rs:252). */
+const CODEX_REFRESH_DAYS = 8;
+/** The longest call the server can give (src/data/control/settings.ts session_cap_minutes): the login is refreshed while it has less room than this. */
+const CODEX_LONGEST_CALL_S = 12 * 3600;
+/** After a refresh that failed, the next try. */
+const CODEX_REFRESH_RETRY_MS = 10 * 60_000;
+export const CODEX_LOGIN_EXPIRES = "Codex login expires soon; the Task Runner refreshes it before the next call";
+
+/** When an access token was issued and ends, in ms, from its claims; null for a token without them. @param {string | undefined} token @returns {{ from: number | null, end: number } | null} */
+function tokenTimes(token) {
+  try {
+    const c = JSON.parse(Buffer.from(String(token).split(".")[1] ?? "", "base64url").toString("utf8"));
+    return typeof c.exp === "number" ? { from: typeof c.iat === "number" ? c.iat * 1000 : null, end: c.exp * 1000 } : null;
+  } catch { return null; }
+}
+
+/**
+ * The longest call timeout (seconds) a claim may take now so that the call ends while its access token is valid, the time
+ * that ends at, and whether the login should be refreshed first: a server refused it (`refused`), or a call of
+ * CODEX_LONGEST_CALL_S does not fit and more than half of the token's life is over. Null for a login without an expiry.
+ * @param {CodexAuth | null} a @param {{ now?: number, refused?: boolean }} [o] @returns {{ room: number, refreshAt: number, due: boolean } | null}
+ */
+export function codexLoginRoom(a, { now = Date.now(), refused = false } = {}) {
+  if (refused) return { room: 0, refreshAt: now, due: true };
+  const credential = codexCredential(a);
+  if (!a || !credential || credential === a.OPENAI_API_KEY) return null;
+  const last = a.last_refresh ? Date.parse(a.last_refresh) : NaN;
+  const t = tokenTimes(credential) ?? (Number.isFinite(last) ? { from: last, end: last + CODEX_REFRESH_DAYS * 86400_000 } : null);
+  if (!t) return null;
+  const refreshAt = t.end - CODEX_REFRESH_WINDOW_MS;
+  const room = Math.floor((refreshAt - now) / 1000) - LOGIN_CALL_SLACK_S - LOGIN_PREPARE_S;
+  const from = t.from ?? (Number.isFinite(last) ? last : t.end - 2 * CODEX_LONGEST_CALL_S * 1000);
+  return { room, refreshAt, due: room < CODEX_LONGEST_CALL_S && (room < SHORTEST_CALL_S || now - from > (t.end - from) / 2) };
+}
+
+/** The credential the server last refused (its hash), kept until the login has another one. */
+const codexRefusedFile = () => join(configDir(), "codex-refused.json");
+/** @param {CodexAuth | null} a */
+const codexRefused = (a) => { const c = codexCredential(a), r = readJson(codexRefusedFile()); return !!c && r?.credential === credentialHash(c); };
+/** @param {CodexAuth | null} a */
+const codexRoomNow = (a) => codexLoginRoom(a, { refused: codexRefused(a) });
+
+/** @type {{ at: number, problem: string, run: Promise<string | null> | null }} */
+const codexRefresh = { at: 0, problem: "", run: null };
+
+/**
+ * Has Codex refresh the helper's login (the app-server's `account/read` with `refreshToken`), when it is due (codexLoginRoom); at
+ * most once per CODEX_REFRESH_RETRY_MS after a failure, and concurrent callers share one run. Why the login was not refreshed, or null.
+ * @param {string} bin @returns {Promise<string | null>}
+ */
+async function refreshCodexLogin(bin) {
+  if (codexRefresh.run) return codexRefresh.run;
+  if (!codexRoomNow(codexAuth())?.due) return null;
+  if (Date.now() - codexRefresh.at < CODEX_REFRESH_RETRY_MS) return codexRefresh.problem;
+  codexRefresh.run = (async () => {
+    try {
+      const problem = await withCodexHome(async () => {
+        // Another process may have refreshed it while this one waited.
+        const before = codexAuth();
+        if (!codexRoomNow(before)?.due) return null;
+        if (codexCredential(before) === before?.OPENAI_API_KEY) return "the server refused the API key";
+        const r = await codexAppServer(bin, "account/read", { refreshToken: true });
+        const after = codexAuth();
+        if (codexCredential(after) !== codexCredential(before) && !codexRoomNow(after)?.due) return null;
+        return "error" in r ? r.error : "the login server gave no new token";
+      });
+      console.log(problem ? `Codex login refresh did not take (${problem})` : "Codex login refreshed");
+      Object.assign(codexRefresh, problem ? { at: Date.now(), problem } : { at: 0, problem: "" });
+      return problem;
+    } finally { codexRefresh.run = null; }
+  })();
+  return codexRefresh.run;
+}
+
+/** How long an answer about the workspace's policy counts, and one that lets no call run. */
+const CODEX_POLICY_TTL_MS = 3600_000;
+const CODEX_POLICY_RETRY_MS = 60_000;
+/** A run's hold when the workspace's policy took a call's tools away: an admin has to change it, and only another run shows that. */
+const CODEX_POLICY_HOLD_MS = 3600_000;
+/** @type {{ at: number, credential: string, problem: string | null }} */
+let codexPolicy = { at: 0, credential: "", problem: null };
+
+/** Why the managed requirements of a workspace (the app-server's `configRequirements/read`) let no call run, or null. @param {any} result */
+export function codexPolicyProblem(result) {
+  const pins = result?.requirements?.featureRequirements ?? {};
+  return pins.hooks === true || pins.codex_hooks === true
+    ? "a managed Codex configuration (of the ChatGPT workspace or this machine) turns hooks on, and a hook would run as a command with the call's tokens: no call runs under it"
+    : null;
+}
+
+/** Reads the workspace's policy when the last answer is old or of another login. Why no call may run, or null. @param {string} bin @returns {Promise<string | null>} */
+async function checkCodexPolicy(bin) {
+  const current = () => Date.now() - codexPolicy.at < (codexPolicy.problem ? CODEX_POLICY_RETRY_MS : CODEX_POLICY_TTL_MS) && codexPolicy.credential === codexCredential(codexAuth());
+  if (current()) return codexPolicy.problem;
+  return withCodexHome(async () => {
+    if (current()) return codexPolicy.problem;
+    const r = await codexAppServer(bin, "configRequirements/read", undefined);
+    const problem = "error" in r ? `Codex's managed configuration could not be read: ${r.error}` : codexPolicyProblem(r.result);
+    codexPolicy = { at: Date.now(), credential: codexCredential(codexAuth()) ?? "", problem };
+    return problem;
+  });
+}
+
+/** How long Codex's model list counts; a failed read is tried again after CODEX_REFRESH_RETRY_MS. */
+const CODEX_MODELS_TTL_MS = 24 * 3600_000;
+const codexModelsFile = () => join(cacheDir(), "codex-models.json");
+/** The last list read, by its file's time: it is about 1 MB, and one claim asks for it several times. @type {{ mtime: number, list: any }} */
+let codexModelsRead = { mtime: 0, list: null };
+/** The cached model list of this Codex version, as Codex gave it. @param {string | null} [version] any version when not given @returns {{ version: string, at: number, triedAt?: number, models: CodexModel[] } | null} */
+function codexModels(version) {
+  let mtime = 0;
+  try { mtime = statSync(codexModelsFile()).mtimeMs; } catch { return null; }
+  if (mtime !== codexModelsRead.mtime) codexModelsRead = { mtime, list: readJson(codexModelsFile()) };
+  const c = codexModelsRead.list;
+  return c && Array.isArray(c.models) && c.models.length && (version === undefined || c.version === version) ? c : null;
+}
+
+/**
+ * Reads the model list again (`codex debug models` with the helper's login) when it is a day old, of another Codex version, or
+ * `fresh`. An older list of the same version stays in use when Codex gives none. Why there is no list, or null.
+ * @param {string} bin @param {string} version @param {boolean} [fresh] @returns {Promise<string | null>}
+ */
+async function refreshCodexModels(bin, version, fresh = false) {
+  const usable = () => { const c = codexModels(version); return c && (Date.now() - c.at < CODEX_MODELS_TTL_MS || Date.now() - (c.triedAt ?? 0) < CODEX_REFRESH_RETRY_MS) ? c : null; };
+  if (!fresh && usable()) return null;
+  return withCodexHome(async () => {
+    if (!fresh && usable()) return null;
+    const out = await new Promise((/** @type {(v: string) => void} */ done) => {
+      const p = spawn(bin, [...CODEX_OWN_ARGS, "debug", "models"], { env: codexEnv(), stdio: ["ignore", "pipe", "ignore"], timeout: 60_000 });
+      let text = "";
+      p.stdout.on("data", (d) => { text += d; });
+      p.on("error", () => done(""));
+      p.on("close", (code) => done(code === 0 ? text : ""));
+    });
+    let models = null;
+    try { models = JSON.parse(out).models; } catch { /* reported below */ }
+    if (Array.isArray(models) && models.length && models.every((m) => typeof m?.slug === "string")) {
+      writePrivate(codexModelsFile(), { version, at: Date.now(), models });
+      return null;
+    }
+    const old = codexModels(version);
+    if (!old) return "codex gave no model list (`codex debug models`)";
+    writePrivate(codexModelsFile(), { ...old, triedAt: Date.now() });
+    return null;
+  });
+}
+
+/** The models a Codex runs per tier: the config's, else the newest of the tier's family; and why a tier has none. @param {Config} cfg */
+function codexModelPlan(cfg) {
+  const models = codexModels()?.models ?? [];
+  const a = codexAuth();
+  const { tiers, missing } = codexTiers(models, { apiKey: !!a?.OPENAI_API_KEY && codexCredential(a) === a.OPENAI_API_KEY });
+  for (const [tier, model] of /** @type {[Tier, string][]} */ (Object.entries(cfg.tiers ?? {}))) {
+    if (models.some((m) => m.slug === model)) { tiers[tier] = model; delete missing[tier]; }
+    // Codex would run an unlisted model with tools of its own, which nothing here cleared.
+    else { delete tiers[tier]; missing[tier] = `Codex does not list the model ${model} of the config`; }
+  }
+  for (const [tier, model] of /** @type {[Tier, string][]} */ (Object.entries(tiers))) {
+    if (models.find((m) => m.slug === model)?.use_responses_lite === true) continue;
+    delete tiers[tier]; missing[tier] = `Codex keeps no record of the tools it gives the model ${model}, so its replies could not be checked`;
+  }
+  return { tiers, missing };
+}
+
+/** The rollout files of thread `id` below `dir`. @param {string} dir @param {string} id */
+const rolloutOf = (dir, id) => filesBelow(dir).find((f) => f.endsWith(`-${id}.jsonl`));
 
 /** @type {Adapter} */
 export const codexAdapter = {
   id: "codex",
-  token: () => (existsSync(join(codexHome(), "auth.json")) ? codexHome() : undefined),
-  // Codex model ids change often and the operators accept them by name: every tier's model comes from the config.
-  defaultTiers: {},
-  maxEffort: "xhigh",
-  exclusive: true,
+  token: () => codexCredential(codexAuth()),
+  tokenFor(_cfg, timeoutSeconds) {
+    const a = codexAuth(), token = codexCredential(a), r = codexRoomNow(a);
+    if (!token) return { problem: "the codex login could not be read" };
+    return r && r.room + LOGIN_PREPARE_S < timeoutSeconds ? { problem: CODEX_LOGIN_EXPIRES } : { token };
+  },
+  loginRoom: () => codexRoomNow(codexAuth()),
+  models: (cfg) => codexModelPlan(cfg).tiers,
+  missingModels: (cfg) => codexModelPlan(cfg).missing,
+  maxEffort: (model) => codexMaxEffort(codexModels()?.models.find((m) => m.slug === model)),
   fileTools: true,
   unaudited: codexUnaudited,
   guard: codexStreamProblem,
-  verify({ token, sessionId, servers, keep }) {
-    if (!sessionId || !THREAD_ID.test(sessionId)) return { problem: "unexpected tool: no thread id, so no record of the tools used" };
-    const file = filesBelow(join(token, "sessions")).find((f) => f.endsWith(`-${sessionId}.jsonl`));
-    if (!file) return { problem: "unexpected tool: no rollout, so no record of the tools used" };
+  async prepare(_cfg, bin, version) {
+    // A refresh that failed shows in the login's room.
+    await refreshCodexLogin(bin);
+    return (loginTakesCalls(codexRoomNow(codexAuth())) ? await checkCodexPolicy(bin) : null) ?? refreshCodexModels(bin, version);
+  },
+  loginRefused(token) { writePrivate(codexRefusedFile(), { credential: credentialHash(token), at: Date.now() }); },
+  callHome({ dir, sessionDir, resumeId }) {
+    const own = codexAuth(), auth = codexCallAuth(own), credential = codexCredential(own), models = codexModels()?.models;
+    if (!auth || !credential) throw new Error("the codex login could not be read");
+    if (!models) throw new Error("there is no Codex model list");
+    privateDir(dir);
+    writePrivate(join(dir, "auth.json"), auth);
+    writePrivate(join(dir, CODEX_CATALOGUE), cleanCatalogue(models));
+    if (resumeId === undefined) return credential;
+    if (!sessionDir || !rolloutOf(sessionDir, resumeId)) throw new Error("the session has no Codex rollout");
+    cpSync(join(sessionDir, "sessions"), join(dir, "sessions"), { recursive: true });
+    return credential;
+  },
+  mcpStderr: codexMcpProblem,
+  verify({ home, sessionId, servers, files, ok, resumeId }) {
+    // Without a thread no model ran; a run that failed submits nothing, so only what it did matters.
+    if (!sessionId || !THREAD_ID.test(sessionId)) return { problem: ok ? "unexpected tool: no thread id, so no record of the tools used" : null };
+    if (resumeId !== undefined && resumeId !== sessionId) return { problem: "Codex started a new session instead of going on with the call's" };
+    const file = rolloutOf(join(home, "sessions"), sessionId);
+    if (!file) return { problem: ok ? "unexpected tool: no rollout, so no record of the tools used" : null };
     let text = "";
     try { text = readFileSync(file, "utf8"); } catch { return { problem: "unexpected tool: the rollout is unreadable" }; }
-    // The rollout is the session: kept for a follow-up, else removed now.
-    if (!keep) rmSync(file, { force: true });
-    return { problem: codexRolloutProblem(text, servers), tools: codexRolloutTools(text) };
+    const problem = codexRolloutProblem(text, servers, ok), tools = codexRolloutTools(text);
+    const missing = problem || !ok ? [] : codexToolsMissing(text, [...(files ? [FILE_TOOLS_SERVER] : []), ...servers]);
+    if (!missing.length) return { problem, tools };
+    return { problem, tools, hold: { readiness: "harness-missing", ms: CODEX_POLICY_HOLD_MS }, giveBack: `Codex gave the model no tools of ${missing.join(", ")}: the policy of the ChatGPT workspace (its MCP server allowlist) most likely switches them off. An admin of the workspace has to allow them, or log in with another account: autocraft harness codex` };
+  },
+  keepSession({ home, sessionDir, sessionId }) {
+    const rollout = rolloutOf(join(home, "sessions"), sessionId);
+    // A run stopped while it wrote can leave half a line, which would fail every follow-up.
+    if (!rollout || !rolloutEvents(readFileSync(rollout, "utf8")).whole) return false;
+    rmSync(join(sessionDir, "sessions"), { recursive: true, force: true });
+    cpSync(join(home, "sessions"), join(sessionDir, "sessions"), { recursive: true });
+    return true;
   },
   detect(cfg) {
     const bin = resolveCodexBin(cfg);
     let version = null;
     if (bin) {
-      const r = spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 20_000, env: { PATH: process.env.PATH ?? "/usr/bin", HOME: homedir(), CODEX_HOME: codexHome() } });
+      const r = spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 20_000, env: codexEnv() });
       version = r.status === 0 ? (r.stdout.trim().split(/\s+/).at(-1) || null) : null;
     }
     return { bin, version, loggedIn: !!this.token(cfg) };
   },
-  preflight(_bin, home) {
-    for (const f of CODEX_HOME_INSTRUCTIONS) rmSync(join(home, f), { force: true });
-    // Rollouts of sessions no follow-up can reach any more.
-    for (const f of filesBelow(join(home, "sessions"))) {
-      try { if (Date.now() - statSync(f).mtimeMs > SESSION_TTL_MS) rmSync(f, { force: true }); } catch { /* gone */ }
-    }
-    return null;
-  },
   command(t) {
-    if (!t.files) throw new Error("the file tools are not running");
-    // macOS: Codex runs under the helper's profile only. Its shell is off, so it starts no command and never nests its own
-    // seatbelt inside ours; its permission profile still denies its home to the tools that read through it (view_image).
-    const paths = t.mac ? { work: `${t.mac.root}/work`, home: `${t.mac.root}/tmp/home`, codexHome: t.token } : undefined;
-    const args = codexArgs({ model: t.model, effort: harnessEffort(t.bundle.effort, codexAdapter.maxEffort), system: t.bundle.system, server: t.lease.server, servers: t.bundle.mcpServers, files: t.files.url, keepSession: t.bundle.keepSession, ...(t.resumeId && { resumeId: t.resumeId }), toolTimeoutSec: t.bundle.timeoutSeconds, ...(paths && { paths }) });
-    if (t.mac) return macCommand({ profile: t.mac.profile, root: t.mac.root, argv: [...t.mac.install.argv, ...args], env: { CODEX_HOME: t.token, [FILES_ENV]: t.files.token, ...(t.bundle.mcpServers.length && { [LEASE_ENV]: t.lease.secret }) } });
-    return codexSandbox({ codexBin: t.bin, codexHome: t.token, codexArgs: args, mounts: t.mounts, env: { [FILES_ENV]: t.files.token, ...(t.bundle.mcpServers.length && { [LEASE_ENV]: t.lease.secret }) } });
+    if (!t.home) throw new Error("the call has no Codex home");
+    // macOS: Codex runs under the helper's profile only. It has no tool that starts a command, so it never nests its own
+    // seatbelt inside ours.
+    const paths = t.mac ? { work: `${t.mac.root}/work`, home: `${t.mac.root}/tmp/home`, codexHome: t.home } : undefined;
+    const args = codexArgs({ model: t.model, effort: harnessEffort(t.bundle.effort, codexAdapter.maxEffort(t.model)), system: t.bundle.system, server: t.lease.server, servers: t.bundle.mcpServers, ...(t.files && { files: t.files.url }), ...(t.resumeId && { resumeId: t.resumeId }), toolTimeoutSec: t.bundle.timeoutSeconds, ...(paths && { paths }) });
+    const env = { ...(t.files && { [FILES_ENV]: t.files.token }), ...(t.bundle.mcpServers.length && { [LEASE_ENV]: t.lease.secret }) };
+    if (t.mac) return macCommand({ profile: t.mac.profile, root: t.mac.root, argv: [...t.mac.install.argv, ...args], env: { CODEX_HOME: t.home, ...env } });
+    return codexSandbox({ codexBin: t.bin, codexHome: t.home, codexArgs: args, mounts: t.mounts, env });
   },
   parse: parseCodexOutput,
   resume: (args, sessionId) => {
@@ -1621,7 +2035,7 @@ export const codexAdapter = {
   },
   progress: codexProgress,
   compact: codexCompact,
-  versionInSandbox: (bin) => codexSandbox({ codexBin: bin, codexHome: codexHome(), codexArgs: ["--version"], mounts: [] }),
+  versionInSandbox: (bin) => codexSandbox({ codexBin: bin, codexArgs: ["--version"], mounts: [] }),
   install: (bin) => ({ argv: [bin], files: [bin], dirs: [dirname(bin)] }),
 };
 
@@ -1647,7 +2061,7 @@ export const codexAdapter = {
 // codex-rs/sandboxing/src/seatbelt_base_policy.sbpl, seatbelt_network_policy.sbpl, seatbelt_read_only_platform_defaults.sbpl),
 // which descend from Chrome's. Seatbelt applies the last rule that matches, so the named secrets (~/.ssh, ~/.aws, the
 // Keychains, ~/.claude*, ~/.codex, the helper's own config and cache) are denied before the narrow allows; only those may
-// re-open a path below them (a harness installed in ~/.claude/local, the helper's Codex home and session stores).
+// re-open a path below them (a harness installed in ~/.claude/local, session stores).
 
 export const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
 /** The largest Max calls at once (src/data/runners/calls-shared.ts MAX_CALLS_MAX). */
@@ -1696,7 +2110,7 @@ export const macDenied = (home) => [`${home}/.ssh`, `${home}/.aws`, `${home}/.gn
  * @param {{ deny: string[], files?: string[], dirs?: string[], writes?: string[] }} p
  *   deny: paths (a trailing `*` for a name prefix) never readable or writable; files: single files to read and run (a native
  *   harness binary); dirs: directories to read and map code from (a harness package and the Node it runs on); writes:
- *   directories to read and write (the session store, the helper's Codex home)
+ *   directories to read and write (the session store)
  */
 export function macProfile(p) {
   const list = (/** @type {string} */ rule, /** @type {string[]} */ filters) => (filters.length ? [`(${rule}\n  ${filters.join("\n  ")})`] : []);
@@ -1737,7 +2151,7 @@ export function macProfile(p) {
     '(allow file-read* file-write* file-test-existence (subpath (param "TMP")))',
     // A harness may unpack native addons into its temp directory and load them.
     '(allow file-map-executable (subpath (param "TMP")))',
-    "; the harness install, the session store and the helper's Codex home",
+    "; the harness install and the session store",
     ...list("allow file-read* file-test-existence file-map-executable", [...files.map((f) => `(literal ${sbStr(f)})`), ...dirs.map((d) => `(subpath ${sbStr(d)})`)]),
     ...list("allow file-read* file-write* file-test-existence", writes.map((d) => `(subpath ${sbStr(d)})`)),
     ...list("allow file-read-metadata file-test-existence", [...files, ...dirs, ...writes].map((x) => `(path-ancestors ${sbStr(x)})`)),
@@ -2223,11 +2637,16 @@ function writeStatus(id, s) {
   renameSync(`${statusFile(id)}.tmp`, statusFile(id));
 }
 
+/** What the helper's Codex login holds: its tokens or API key. @returns {unknown[]} */
+function codexKeys() {
+  const a = codexAuth();
+  return a ? [a.OPENAI_API_KEY, a.tokens?.access_token, a.tokens?.refresh_token, a.tokens?.id_token] : [];
+}
 /** The secrets that never appear in printed or submitted text. @returns {string[]} */
 function secretKeys() {
   const cfg = loadConfig();
   const creds = loadCredentials();
-  return /** @type {string[]} */ ([cfg.agentToken, creds.credential, creds.clientSecret, creds.pending?.credential, cfg.claudeToken, ...secretsInUse].filter((k) => typeof k === "string" && k.length >= 8));
+  return /** @type {string[]} */ ([cfg.agentToken, creds.credential, creds.clientSecret, creds.pending?.credential, cfg.claudeToken, ...codexKeys(), ...secretsInUse].filter((k) => typeof k === "string" && k.length >= 8));
 }
 /** `s` with every key replaced. @param {string} s @param {string[]} keys */
 const redactWith = (s, keys) => keys.reduce((out, k) => (out.includes(k) ? out.split(k).join("[redacted]") : out), s);
@@ -2355,15 +2774,39 @@ export async function netFetch(url, init) {
 // Session stores: sessions/<callId>.json names the store directory, the harness session id and, on macOS, the slot whose
 // paths the session read; stores live in sessions/store-*.
 const sessionsDir = () => join(cacheDir(), "sessions");
-/** @param {number} callId @returns {{ sessionId: string, dir: string, at: number, slot?: number } | null} */
+/** `harness`: absent in a session kept before 1.17.0. @param {number} callId @returns {{ sessionId: string, dir: string, at: number, harness?: HarnessId, slot?: number } | null} */
 function readSession(callId) {
   const s = readJson(join(sessionsDir(), `${callId}.json`));
   return s && Date.now() - s.at < SESSION_TTL_MS && existsSync(s.dir) ? s : null;
 }
-/** Call ids whose session store this helper still holds; on macOS only those of slot `slot`. @param {number} [slot] */
-function heldSessions(slot) {
+/** Call ids whose session store of this harness the helper still holds; on macOS only those of slot `slot`. @param {HarnessId} harness @param {number} [slot] */
+function heldSessions(harness, slot) {
   if (!existsSync(sessionsDir())) return [];
-  return readdirSync(sessionsDir()).flatMap((f) => { const m = /^(\d+)\.json$/.exec(f); const s = m ? readSession(Number(m[1])) : null; return s && s.slot === slot ? [Number(m?.[1])] : []; });
+  return readdirSync(sessionsDir()).flatMap((f) => { const m = /^(\d+)\.json$/.exec(f); const s = m ? readSession(Number(m[1])) : null; return s && s.slot === slot && (s.harness ?? "claude") === harness ? [Number(m?.[1])] : []; });
+}
+
+/** A call's task directory, named after the call (or "try") and this process, so that a later start knows whose it was. @param {number | string} name */
+const newTaskDir = (name) => mkdtempSync(join(privateDir(join(cacheDir(), "tasks")), `${name}-${process.pid}-`));
+
+/** Removes the task directories of runs whose process is gone: a crash leaves the call's files there, its harness home with an access token included. */
+export function dropDeadTasks() {
+  const tasks = join(cacheDir(), "tasks");
+  if (!existsSync(tasks)) return;
+  for (const d of readdirSync(tasks)) {
+    const pid = Number(/^(?:\d+|try)-(\d+)-[^-]+$/.exec(d)?.[1]);
+    if (pid > 0 && !alive(pid)) rmSync(join(tasks, d), { recursive: true, force: true });
+  }
+}
+
+/** As dropDeadTasks, for the macOS slots, where the harness homes are in the slot. */
+function dropDeadHomes() {
+  const base = slotBase();
+  for (let n = 0; n < MAC_MAX_SLOTS; n++) {
+    const homes = Object.keys(ADAPTERS).map((id) => `${slotRoot(base, n)}/tmp/${id}-home`).filter((h) => existsSync(h));
+    const release = homes.length ? takeSlot(base, n) : null;
+    if (!release) continue;
+    try { for (const h of homes) rmSync(h, { recursive: true, force: true }); } finally { release(); }
+  }
 }
 
 let prunedAt = 0;
@@ -2390,6 +2833,7 @@ function prune() {
     }
     for (const d of readdirSync(sd)) if (d.startsWith("store-") && !live.has(join(sd, d)) && age(join(sd, d)) > SESSION_TTL_MS) rmSync(join(sd, d), { recursive: true, force: true });
   }
+  dropDeadTasks();
   const tasks = join(cacheDir(), "tasks");
   if (existsSync(tasks)) for (const d of readdirSync(tasks)) if (age(join(tasks, d)) > 24 * 3600_000) rmSync(join(tasks, d), { recursive: true, force: true });
   const trees = join(cacheDir(), "trees");
@@ -2889,50 +3333,63 @@ async function claudeQuota(token, models) {
 }
 
 /**
- * Asks the Codex app-server (`codex app-server`, JSON-RPC lines on stdio) for `account/rateLimits/read`, with the helper's
- * own CODEX_HOME. It may refresh the login, so it holds the Codex lock that calls hold; while a call runs there is no reading.
- * @param {string} bin @param {string} home @param {string[]} models @returns {Promise<{ reading: QuotaReading, raw?: unknown }>}
+ * One request to the Codex app-server (`codex app-server`, JSON-RPC lines on stdio) with the helper's own Codex home; call it
+ * in withCodexHome, as it may refresh the login.
+ * @param {string} bin @param {string} method @param {unknown} params @returns {Promise<{ error: string } | { result: unknown }>}
  */
-async function codexQuota(bin, home, models) {
-  const now = Date.now();
-  const unlock = takeHarnessLock("codex");
-  if (!unlock) return { reading: { at: now, error: "a Codex call is running on this helper" } };
-  try {
-    for (const f of CODEX_HOME_INSTRUCTIONS) rmSync(join(home, f), { force: true });
-    const result = await new Promise((done) => {
-      const p = spawn(bin, ["-c", 'cli_auth_credentials_store="file"', "app-server"], { env: { PATH: process.env.PATH ?? "/usr/bin", HOME: homedir(), CODEX_HOME: home, LANG: "C.UTF-8" }, stdio: ["pipe", "pipe", "ignore"] });
-      let buf = "", settled = false;
-      /** @param {any} v */
-      const finish = (v) => { if (settled) return; settled = true; clearTimeout(timer); p.stdin.end(); p.kill("SIGTERM"); done(v); };
-      const timer = setTimeout(() => finish({ error: "the Codex app-server did not answer in 20 s" }), 20_000);
-      /** @param {unknown} m */
-      const send = (m) => p.stdin.write(`${JSON.stringify(m)}\n`);
-      p.stdin.on("error", () => {});
-      p.on("error", (e) => finish({ error: `the Codex app-server did not start (${e.message})` }));
-      p.on("close", () => finish({ error: "the Codex app-server stopped before answering" }));
-      p.stdout.on("data", (d) => {
-        buf += d;
-        const lines = buf.split("\n");
-        buf = lines.pop() ?? "";
-        for (const l of lines) {
-          let m;
-          try { m = JSON.parse(l); } catch { continue; }
-          if (m?.id === 1) {
-            if (m.error) return finish({ error: `the Codex app-server refused to start a session (${String(m.error.message ?? "").slice(0, 200)})` });
-            send({ method: "initialized" });
-            send({ id: 2, method: "account/rateLimits/read", params: { excludeResetCreditDetails: true } });
-          } else if (m?.id === 2) {
-            return finish(m.error ? { error: `account/rateLimits/read failed (${String(m.error.message ?? "").slice(0, 200)})` } : { result: m.result });
-          }
+function codexAppServer(bin, method, params) {
+  return new Promise((done) => {
+    const p = spawn(bin, [...CODEX_OWN_ARGS, "app-server"], { env: codexEnv(), stdio: ["pipe", "pipe", "ignore"] });
+    let buf = "", settled = false, gone = false;
+    /** @type {{ error: string } | { result: unknown }} */
+    let answer = { error: "the Codex app-server stopped before answering" };
+    // The next user of the home starts only after this process is gone.
+    const end = () => { gone = true; clearTimeout(timer); clearTimeout(kill); done(answer); };
+    /** @type {NodeJS.Timeout | undefined} */
+    let kill;
+    /** @param {{ error: string } | { result: unknown }} v */
+    const finish = (v) => {
+      if (settled || gone) return;
+      settled = true;
+      answer = v;
+      p.stdin.end();
+      p.kill("SIGTERM");
+      kill = setTimeout(() => p.kill("SIGKILL"), 5000);
+    };
+    const timer = setTimeout(() => finish({ error: "the Codex app-server did not answer in 60 s" }), 60_000);
+    /** @param {unknown} m */
+    const send = (m) => p.stdin.write(`${JSON.stringify(m)}\n`);
+    p.stdin.on("error", () => {});
+    p.on("error", (e) => { if (p.pid === undefined) { answer = { error: `the Codex app-server did not start (${e.message})` }; end(); } });
+    p.on("close", () => end());
+    p.stdout.on("data", (d) => {
+      buf += d;
+      const lines = buf.split("\n");
+      buf = lines.pop() ?? "";
+      for (const l of lines) {
+        let m;
+        try { m = JSON.parse(l); } catch { continue; }
+        if (m?.id === 1) {
+          if (m.error) return finish({ error: `the Codex app-server refused to start a session (${redact(String(m.error.message ?? "")).slice(0, 200)})` });
+          send({ method: "initialized" });
+          send({ id: 2, method, params });
+        } else if (m?.id === 2) {
+          return finish(m.error ? { error: `${method} failed (${redact(String(m.error.message ?? "")).slice(0, 200)})` } : { result: m.result });
         }
-      });
-      send({ id: 1, method: "initialize", params: { clientInfo: { name: "autocraft", title: null, version: HELPER_VERSION } } });
+      }
     });
-    const r = /** @type {{ error?: string, result?: unknown }} */ (result);
-    return r.error ? { reading: { at: now, error: r.error } } : { reading: parseCodexRateLimits(r.result, models, now), raw: r.result };
-  } finally {
-    unlock();
-  }
+    send({ id: 1, method: "initialize", params: { clientInfo: { name: "autocraft", title: null, version: HELPER_VERSION } } });
+  });
+}
+
+/**
+ * Codex's plan usage: `account/rateLimits/read` of its app-server.
+ * @param {string} bin @param {string[]} models @returns {Promise<{ reading: QuotaReading, raw?: unknown }>}
+ */
+async function codexQuota(bin, models) {
+  const r = await withCodexHome(() => codexAppServer(bin, "account/rateLimits/read", { excludeResetCreditDetails: true }));
+  const now = Date.now();
+  return "error" in r ? { reading: { at: now, error: r.error } } : { reading: parseCodexRateLimits(r.result, models, now), raw: r.result };
 }
 
 const usageFile = () => join(cacheDir(), "usage.json");
@@ -3046,7 +3503,7 @@ async function readQuotaShared(cfg, adapter, bin, models) {
       const token = adapter.token(cfg);
       if (token) askedAt = now;
       r = token ? await claudeQuota(token, models) : { reading: { at: now, error: "no Claude login" } };
-    } else r = await codexQuota(bin, codexHome(), models);
+    } else r = await codexQuota(bin, models);
     const fresh = !("error" in r.reading);
     const keep = fresh ? r.reading : good;
     const keepRaw = fresh ? r.raw : prev?.goodRaw;
@@ -3143,8 +3600,8 @@ async function checkReady(cfg, opt = {}) {
   /** @type {Adapter | undefined} */
   let adapter;
   try { adapter = adapterOf(cfg); } catch { /* reported below */ }
-  const models = adapter ? { ...adapter.defaultTiers, ...cfg.tiers } : { ...cfg.tiers };
-  const base = { reserve, reading: null, models, ...(adapter && { adapter }) };
+  let models = adapter ? adapter.models(cfg) : { ...cfg.tiers };
+  let base = { reserve, reading: null, models, ...(adapter && { adapter }) };
   const problem = platformProblem();
   const hold = holdNow(prev, now);
   if (prev.refused?.version === HELPER_VERSION && now - prev.refused.at < REFUSED_RETRY_MS) st = { ...base, readiness: "version-refused", until: null, reason: `${prev.refused.reason}; update with: ${UPDATE_COMMAND}` };
@@ -3156,15 +3613,24 @@ async function checkReady(cfg, opt = {}) {
     const old = d.version ? adapter.unaudited?.(d.version) : null;
     let canary = null;
     try { requireCanary(); } catch (e) { canary = msg(e); }
+    let unprepared = null;
+    if (adapter.prepare && d.bin && d.version && d.loggedIn && !old) {
+      try { unprepared = await adapter.prepare(cfg, d.bin, d.version); } catch (e) { unprepared = msg(e); }
+      models = adapter.models(cfg);
+      base = { ...base, models };
+    }
     if (!d.bin || !d.version) st = { ...base, readiness: "harness-missing", until: null, reason: `${adapter.id} not found or not runnable` };
     else if (!d.loggedIn) st = { ...base, readiness: "harness-missing", until: null, reason: `no ${adapter.id} login: run \`autocraft harness ${adapter.id}\`` };
     else if (old) st = { ...base, readiness: "harness-missing", until: null, reason: old };
-    else if (!Object.keys(models).length) st = { ...base, readiness: "harness-missing", until: null, reason: `no model is set for any tier ("tiers" in ${join(configDir(), "config.json")})` };
+    else if (unprepared) st = { ...base, readiness: "harness-missing", until: null, reason: unprepared };
+    else if (!Object.keys(models).length) st = { ...base, readiness: "harness-missing", until: null, reason: `no tier has a model: ${Object.values(adapter.missingModels?.(cfg) ?? {}).join("; ") || `set "tiers" in ${join(configDir(), "config.json")}`}` };
     else if (canary) st = { ...base, readiness: "sandbox-failed", until: null, reason: canary.split("\n")[0] ?? canary };
     else if (!loginTakesCalls(adapter.loginRoom?.(cfg) ?? null) && !(adapter.id === "claude" && await refreshClaudeLogin(cfg, d.bin))) {
       // No call fits before the refresh point. The Task Runner refreshes the login itself when it can; otherwise the user must.
       const refreshAt = adapter.loginRoom?.(cfg)?.refreshAt ?? 0;
-      st = adapter.id === "claude" && claudeRefreshEnv(cfg) && Date.now() < refreshAt
+      st = adapter.id === "codex"
+        ? { ...base, readiness: "harness-missing", until: null, reason: `the Codex login is no longer valid and could not be refreshed (${codexRefresh.problem || "no new token"}); run \`autocraft harness codex\`` }
+        : adapter.id === "claude" && claudeRefreshEnv(cfg) && Date.now() < refreshAt
         ? { ...base, readiness: "login-refresh", until: refreshAt, reason: `no call fits before the Claude login is refreshed: the Task Runner has claude refresh it ${CLAUDE_REFRESH_WINDOW_MS / 60_000} minutes before it ends` }
         : { ...base, readiness: "harness-missing", until: null, reason: claudeRefreshEnv(cfg) ? `the Claude login expires soon and claude did not refresh it (tried again every ${CLAUDE_REFRESH_RETRY_MS / 1000} s); run claude to refresh it` : "the Claude login expires soon; run claude to refresh it" };
     }
@@ -3634,7 +4100,7 @@ async function claimOnce(cfg, slot, fastLane = false, requestId = newClaimId(), 
   const mac = process.platform === "darwin";
   const n = mac ? slot ?? pickSlot(slotBase()) : undefined;
   const root = n === undefined ? undefined : slotRoot(slotBase(), n);
-  const claim = { requestId, helperVersion: HELPER_VERSION, harness: adapter.id, harnessVersion: d.version, tiers, efforts: Object.fromEntries(Object.keys(tiers).map((t) => [t, adapter.maxEffort])), sessions: heldSessions(n), ...(root && { root }), ...claimLaneFlags(fastLane, ownLane, withOwnLane, interactiveLane), ...(ready.maxTimeoutSeconds !== undefined && { maxTimeoutSeconds: ready.maxTimeoutSeconds }), ...claimSteer(adapter) };
+  const claim = { requestId, helperVersion: HELPER_VERSION, harness: adapter.id, harnessVersion: d.version, tiers, efforts: Object.fromEntries(Object.entries(tiers).map(([t, m]) => [t, adapter.maxEffort(m)])), sessions: heldSessions(adapter.id, n), ...(root && { root }), ...claimLaneFlags(fastLane, ownLane, withOwnLane, interactiveLane), ...(ready.maxTimeoutSeconds !== undefined && { maxTimeoutSeconds: ready.maxTimeoutSeconds }), ...claimSteer(adapter) };
   /** @type {ClaimReply} */
   let reply;
   try {
@@ -3744,7 +4210,7 @@ async function runLease(cfg, id, opt = {}) {
   /** @type {string[]} */
   const tokens = [];
   let releaseSlot = () => {};
-  let taskDir = "", unlock = () => {};
+  let taskDir = "";
   try {
     if (compareVersions(HELPER_VERSION, lease.requiredHelper) < 0) return await giveBack(`helper ${HELPER_VERSION} is older than the required ${lease.requiredHelper}; update with: ${UPDATE_COMMAND}, then restart the helper`, { readiness: "version-refused", ms: null });
     const problem = platformProblem();
@@ -3766,11 +4232,6 @@ async function runLease(cfg, id, opt = {}) {
     if (!d.bin) return await giveBack(`${adapter.id} binary missing on the helper`, { readiness: "harness-missing", ms: STOP_HOLD_MS });
     if (!token) return await giveBack(`the ${adapter.id} login could not be read`, { readiness: "harness-missing", ms: TOKEN_HOLD_MS });
     tokens.push(token); secretsInUse.add(token);
-    if (adapter.exclusive) {
-      const release = takeHarnessLock(adapter.id);
-      if (!release) return await giveBack(`another ${adapter.id} call is running on this helper, and they share one login`);
-      unlock = release;
-    }
     const old = d.version && adapter.unaudited?.(d.version);
     if (old) return await giveBack(old, { readiness: "harness-missing", ms: STOP_HOLD_MS });
     const unsafe = adapter.preflight?.(d.bin, token);
@@ -3780,23 +4241,22 @@ async function runLease(cfg, id, opt = {}) {
     // A bundle of the wrong shape is the server's fault, the same for every helper: the call fails rather than circling.
     if (typeof b?.callId !== "number" || typeof b.stdin !== "string" || !Array.isArray(b.mounts) || !Array.isArray(b.mcpServers)) return await fail("unreadable bundle");
     timeoutSeconds = capOf(b);
-    const model = { ...adapter.defaultTiers, ...cfg.tiers }[b.tier];
-    if (!model) return await giveBack(`no ${adapter.id} model is set for the ${b.tier} tier ("tiers" in the config)`);
+    const model = adapter.models(cfg)[b.tier];
+    if (!model) return await giveBack(`no ${adapter.id} model for the ${b.tier} tier: ${adapter.missingModels?.(cfg)[b.tier] ?? 'set "tiers" in the config'}`);
     let runToken = token;
     if (adapter.tokenFor) {
       let t = adapter.tokenFor(cfg, capOf(b));
-      if ("problem" in t && t.problem !== CLAUDE_LOGIN_EXPIRES) { await sleep(2000); t = adapter.tokenFor(cfg, capOf(b)); }
+      if ("problem" in t && !loginExpires(t.problem)) { await sleep(2000); t = adapter.tokenFor(cfg, capOf(b)); }
       // A call too long for the login goes back without a hold: shorter calls still fit, and readiness says when none does.
-      if ("problem" in t) return t.problem === CLAUDE_LOGIN_EXPIRES ? await giveBack(t.problem, undefined, true) : await giveBack(t.problem, { readiness: "harness-missing", ms: TOKEN_HOLD_MS });
+      if ("problem" in t) return loginExpires(t.problem) ? await giveBack(t.problem, undefined, true) : await giveBack(t.problem, { readiness: "harness-missing", ms: TOKEN_HOLD_MS });
       runToken = t.token;
     }
     tokens.push(runToken); secretsInUse.add(runToken);
-    privateDir(join(cacheDir(), "tasks"));
-    taskDir = mkdtempSync(join(cacheDir(), "tasks", `${b.callId}-`));
-    const late = adapter.tokenFor && ((seconds = capOf(b)) => { const t = adapter.tokenFor?.(cfg, seconds); return t && "problem" in t && t.problem === CLAUDE_LOGIN_EXPIRES ? t.problem : null; });
+    taskDir = newTaskDir(b.callId);
+    const late = adapter.tokenFor && ((seconds = capOf(b)) => { const t = adapter.tokenFor?.(cfg, seconds); return t && "problem" in t && loginExpires(t.problem) ? t.problem : null; });
     const out = await execute(b, { adapter, bin: d.bin, token: runToken, model, taskDir, lease, root: lease.root ?? "", ...(lease.slot !== undefined && { slot: lease.slot }), ...(opt.signal && { signal: opt.signal }), prep, beat, ...(late && { late }) });
     // Once the harness has started, the preparation cap no longer applies: the give-back keeps its own reason.
-    if ("giveBack" in out) { const stopped = beat.runStart === null || opt.signal?.aborted ? prepStopped() : null; return await giveBack(stopped ?? out.giveBack, undefined, !stopped && out.noStrike, !stopped && out.setup, stopped === STOPPING); }
+    if ("giveBack" in out) { const stopped = beat.runStart === null || opt.signal?.aborted ? prepStopped() : null; return await giveBack(stopped ?? out.giveBack, stopped ? undefined : out.hold, !stopped && out.noStrike, !stopped && out.setup, stopped === STOPPING); }
     if ("fail" in out) return await fail(out.fail, out.usage);
     const { r, reply, tools } = out;
     if (r.gone) return lost();
@@ -3843,7 +4303,6 @@ async function runLease(cfg, id, opt = {}) {
     return await fail(msg(e));
   } finally {
     beat.stop();
-    unlock();
     releaseSlot();
     if (taskDir) rmSync(taskDir, { recursive: true, force: true });
     secretsInUse.delete(lease.secret);
@@ -3858,7 +4317,7 @@ async function runLease(cfg, id, opt = {}) {
  * @param {TaskBundle} b
  * `late`: why the call may no longer start once its files are ready (its login no longer outlasts it), or null.
  * @param {{ adapter: Adapter, bin: string, token: string, model: string, taskDir: string, lease: LeaseRecord | null, root: string, slot?: number, signal?: AbortSignal, prep?: AbortSignal, beat?: ReturnType<typeof heartbeats>, late?: (seconds?: number) => string | null }} x
- * @returns {Promise<{ giveBack: string, noStrike?: boolean, setup?: boolean } | { fail: string, usage?: Usage } | { r: Awaited<ReturnType<typeof harness>>, reply: Reply, tools: SubmitTool[] }>}
+ * @returns {Promise<{ giveBack: string, noStrike?: boolean, setup?: boolean, hold?: RunHold } | { fail: string, usage?: Usage } | { r: Awaited<ReturnType<typeof harness>>, reply: Reply, tools: SubmitTool[] }>}
  */
 async function execute(b, x) {
   const mcp = await runMcp(x.lease?.server ?? "", x.lease?.secret ?? "", x.lease ? b.mcpServers : []);
@@ -3893,7 +4352,7 @@ async function executeIn(b, x, mcpBase) {
   let resumeId;
   if (b.resume) {
     const parent = readSession(b.resume.parentCallId);
-    if (!parent || parent.slot !== x.slot) return { fail: `the session of call ${b.resume.parentCallId} is no longer held by this helper${parent ? " in this slot" : ""}` };
+    if (!parent || parent.slot !== x.slot || (parent.harness ?? "claude") !== adapter.id) return { fail: `the session of call ${b.resume.parentCallId} is no longer held by this helper${parent ? " in this slot" : ""}` };
     sessionDir = parent.dir; resumeId = parent.sessionId;
   } else if (b.keepSession) {
     privateDir(sessionsDir());
@@ -3909,7 +4368,8 @@ async function executeIn(b, x, mcpBase) {
     mounts = plan.mounts;
     if (mcp) mcpFile = `${x.root}/mcp.json`;
     const install = adapter.install(x.bin);
-    const writes = [...(sessionDir ? [realpathSync(sessionDir)] : []), ...(adapter.id === "codex" ? [realpathSync(x.token)] : [])];
+    // A harness with a home per call keeps it in the slot's temp directory, its session included.
+    const writes = sessionDir && !adapter.callHome ? [realpathSync(sessionDir)] : [];
     const profile = join(x.taskDir, "profile.sb");
     writeFileSync(profile, macProfile({ deny: macDenied(realpathSync(homedir())), files: install.files, dirs: install.dirs, writes }), { mode: 0o600 });
     mac = { root: x.root, profile, install };
@@ -3918,8 +4378,21 @@ async function executeIn(b, x, mcpBase) {
     writeFileSync(mcpFile, mcp, { mode: 0o600 });
   }
   let files = /** @type {{ url: string, token: string, close: () => void } | null} */ (null);
+  // The call's own harness home: where the sandbox can write, and gone after the run, as it holds the credential.
+  const home = adapter.callHome ? (x.root ? `${x.root}/tmp/${adapter.id}-home` : join(x.taskDir, `${adapter.id}-home`)) : undefined;
+  // The credential the run uses: a login refreshed or replaced since the claim gives the call's home another one than `x.token`.
+  let used = x.token;
   try {
-    if (adapter.fileTools) files = await serveFileTools(mounts);
+    if (home) {
+      try { used = adapter.callHome?.({ dir: home, ...(sessionDir && { sessionDir }), ...(resumeId && { resumeId }) }) ?? used; } catch (e) {
+        if (sessionDir && !resumeId) rmSync(sessionDir, { recursive: true, force: true });
+        const why = `setting up the ${adapter.id} home failed: ${msg(e)}`;
+        // Only this helper has the session of a follow-up, so nobody else could run it.
+        return resumeId ? { fail: why } : { giveBack: why, setup: true };
+      }
+    }
+    secretsInUse.add(used);
+    if (adapter.fileTools && mounts.length) files = await serveFileTools(mounts);
     if (x.beat?.gone.aborted || x.prep?.aborted || x.signal?.aborted) {
       if (sessionDir && !resumeId) rmSync(sessionDir, { recursive: true, force: true });
       throw x.beat?.gone.aborted ? new Gone("the lease is gone") : new Error("stopped before the run");
@@ -3929,7 +4402,7 @@ async function executeIn(b, x, mcpBase) {
       if (sessionDir && !resumeId) rmSync(sessionDir, { recursive: true, force: true });
       return { giveBack: late, noStrike: true };
     }
-    const c = adapter.command({ bundle: b, model: x.model, bin: x.bin, token: x.token, mounts, taskDir: x.taskDir, mcpFile, sessionDir, resumeId, lease: { server: mcpBase, secret }, ...(files && { files: { url: files.url, token: files.token } }), ...(mac && { mac }) });
+    const c = adapter.command({ bundle: b, model: x.model, bin: x.bin, token: x.token, mounts, taskDir: x.taskDir, mcpFile, ...(home && { home }), sessionDir, resumeId, lease: { server: mcpBase, secret }, ...(files && { files: { url: files.url, token: files.token } }), ...(mac && { mac }) });
     const capMs = capOf(b) * 1000;
     // The cap counts from the first start (the first `running` heartbeat, here and on the server); a second start gets what is left.
     let firstStart = 0;
@@ -3963,7 +4436,7 @@ async function executeIn(b, x, mcpBase) {
       if (sessionDir && !resumeId) { rmSync(sessionDir, { recursive: true, force: true }); mkdirSync(sessionDir, { mode: 0o700 }); }
       return null;
     };
-    const tried = adapter.mcpStart && x.lease
+    const tried = (adapter.mcpStart || adapter.mcpStderr) && x.lease
       ? await runWithMcpRetry(run, (n) => probeMcp(server, n, secret, undefined, stops.length ? AbortSignal.any(stops) : undefined), { again: !resumeId, before, wait })
       : { r: await run() };
     if (!("r" in tried)) dropNewSession();
@@ -3976,25 +4449,36 @@ async function executeIn(b, x, mcpBase) {
       return h;
     }
     const r = tried.r;
-    const reply = adapter.parse(r.stdout, x.model);
+    const reply = adapter.parse(r.stdout, x.model, r.stderr);
+    if (reply.loginRefused) adapter.loginRefused?.(used);
     if (r.gone) {
       if (sessionDir && !resumeId) rmSync(sessionDir, { recursive: true, force: true });
       return { r, reply, tools: [] };
     }
-    // A tool the call may not use: the reply never leaves this machine, and the session is not kept. Codex's rollout is in
-    // its home (the helper's own, on macOS too), which `token` names.
-    /** @type {{ problem: string | null, tools?: SubmitTool[] } | undefined} */
-    const checked = r.unexpected ? { problem: r.unexpected } : adapter.verify?.({ token: x.token, sessionId: reply.sessionId, servers: b.mcpServers, keep: !!sessionDir });
+    if (reply.giveBack && !r.unexpected && !r.timedOut && !r.stopped) {
+      dropNewSession();
+      return { giveBack: reply.giveBack };
+    }
+    // A tool the call may not use: the reply never leaves this machine, and the session is not kept.
+    /** @type {{ problem: string | null, giveBack?: string, hold?: RunHold, tools?: SubmitTool[] } | undefined} */
+    const checked = r.unexpected ? { problem: r.unexpected } : adapter.verify?.({ home: home ?? "", sessionId: reply.sessionId, ...(resumeId && { resumeId }), servers: b.mcpServers, files: files !== null, ok: reply.ok });
     const tools = checked?.tools ?? adapter.tools?.(r.stdout, r.stamps) ?? [];
     if (checked?.problem) {
       if (sessionDir && !resumeId) rmSync(sessionDir, { recursive: true, force: true });
       return { fail: checked.problem, ...(reply.usage && { usage: reply.usage }) };
     }
-    if (sessionDir && reply.sessionId) writePrivate(join(sessionsDir(), `${b.callId}.json`), { sessionId: reply.sessionId, dir: sessionDir, at: Date.now(), ...(x.slot !== undefined && { slot: x.slot }) });
+    if (checked?.giveBack) {
+      dropNewSession();
+      return { giveBack: checked.giveBack, ...(checked.hold && { hold: checked.hold }) };
+    }
+    const kept = !!sessionDir && !!reply.sessionId && (!home || adapter.keepSession?.({ home, sessionDir, sessionId: reply.sessionId }) === true);
+    if (sessionDir && kept) writePrivate(join(sessionsDir(), `${b.callId}.json`), { sessionId: reply.sessionId, dir: sessionDir, harness: adapter.id, at: Date.now(), ...(x.slot !== undefined && { slot: x.slot }) });
     else if (sessionDir && !resumeId) rmSync(sessionDir, { recursive: true, force: true });
     return { r, reply, tools };
   } finally {
     files?.close();
+    if (home) rmSync(home, { recursive: true, force: true });
+    if (used !== x.token) secretsInUse.delete(used);
   }
 }
 
@@ -4152,7 +4636,7 @@ function liveSender(lease) {
  * the next taker of the slot can stop (stopOrphan).
  * With `live`, each event line also goes to the live transcript. `capMs` replaces the bundle's cap (a second start gets
  * what is left of it). A forbidden tool (`guard`) or an MCP server that did not start (`mcpStart`, which also sets
- * `mcpDown`) sets `unexpected` and stops the run.
+ * `mcpDown`) sets `unexpected` and stops the run; `mcpStderr` finds such a server when the harness ended by itself.
  * A steerable bundle (`steer`, with an adapter that takes input while it runs) gets its prompt as the first user message and keeps
  * stdin open: each steer message of the heartbeats is written as a further user message, recorded in the transcript as a user line
  * with its sender, and acknowledged; stdin closes at the end of the main session's turn (no tool call open), after a quiet end of it
@@ -4332,6 +4816,8 @@ export function harness(c, b, beat, signal, adapter, root, live = null, capMs = 
       closeInput();
       if (group) rmSync(groupFile, { force: true });
       if (partial) keep(partial, new Date().toISOString());
+      const down = unexpected || gone || stopped || timedOut || code === 0 ? null : adapter.mcpStderr?.(stderr, b.mcpServers);
+      if (down) { unexpected = down.problem; mcpDown = down.servers; }
       live?.end();
       const text = tail ? `${stderr}${stderr && !stderr.endsWith("\n") ? "\n" : ""}stdout: ${tail}` : stderr;
       resolve({ code, stdout: kept.join("\n"), stamps, events, stderr: redact(text), gone, timedOut, stopped, unexpected, mcpDown, limit, lastText });
@@ -4547,19 +5033,36 @@ async function cmdHarness(argv) {
 
 /**
  * Logs Codex in to the helper's own CODEX_HOME, a login separate from the user's ~/.codex with its own refresh token,
- * so the helper's refreshes never invalidate the user's session. `--device-auth` for a machine without a browser.
+ * so the helper's refreshes never invalidate the user's session, then reads the models of that login. `--device-auth` for a
+ * machine without a browser.
  * @param {string[]} argv
  */
 async function codexLogin(argv) {
   const extra = argv.filter((a) => a === "--device-auth");
-  const bin = resolveCodexBin(loadConfig());
-  if (!bin) throw new Error("codex was not found on PATH (or set codexBin in the config)");
-  privateDir(codexHome());
-  const r = spawnSync(bin, ["-c", 'cli_auth_credentials_store="file"', "login", ...extra], { stdio: "inherit", env: { ...process.env, CODEX_HOME: codexHome() } });
-  if (r.status !== 0) throw new Error(`codex login failed (exit ${r.status})`);
+  const { bin, version } = codexAdapter.detect(loadConfig());
+  if (!bin || !version) throw new Error(`codex was not found on PATH (or set codexBin in the config); install it with: ${CODEX_INSTALL}`);
+  const old = codexUnaudited(version);
+  if (old) throw new Error(old);
+  if (codexCredential(codexAuth())) console.log("This replaces the Task Runner's Codex login. Codex revokes the old one first: calls that are running now may fail, and if you stop before the new login is done, the Task Runner has none until you run this command again.");
+  await withCodexHome(async () => {
+    // Not spawnSync: the lock is touched while the user signs in.
+    const code = await new Promise((done) => {
+      const p = spawn(bin, [...CODEX_OWN_ARGS, "login", ...extra], { stdio: "inherit", env: { ...process.env, CODEX_HOME: codexHome() } });
+      p.on("error", (e) => done(e.message));
+      p.on("exit", (c, signal) => done(c ?? signal));
+    });
+    if (code !== 0) throw new Error(`codex login failed (${typeof code === "number" ? `exit ${code}` : code})`);
+  });
+  if (!codexCallAuth(codexAuth())) throw new Error("this kind of Codex login cannot run calls: log in with a ChatGPT account");
+  rmSync(codexRefusedFile(), { force: true });
   saveConfig({ ...loadConfig(), harness: "codex" });
-  const tiers = loadConfig().tiers ?? {};
-  console.log(`logged Codex in for the helper (its own login in ${codexHome()}); harness set to codex${Object.keys(tiers).length ? "" : `. Set "tiers" in ${join(configDir(), "config.json")}: the Codex model id for top, mid and small`}`);
+  console.log(`logged Codex in for the helper (its own login in ${codexHome()}); harness set to codex ${version}`);
+  // Another account may have other models.
+  const why = await refreshCodexModels(bin, version, true);
+  if (why) { console.log(`${why}; \`autocraft doctor\` tries again`); return; }
+  const { tiers, missing } = codexModelPlan(loadConfig());
+  for (const [t, m] of Object.entries(tiers)) console.log(`  ${t}: ${m}`);
+  for (const [t, w] of Object.entries(missing)) console.log(`  ${t}: no calls; ${w}`);
 }
 
 async function cmdClaim() {
@@ -4645,38 +5148,51 @@ function alive(pid) {
   try { process.kill(pid, 0); return true; } catch (e) { return /** @type {any} */ (e).code === "EPERM"; }
 }
 
+/** How long a lock file may be empty: its holder creates it and then writes its pid. */
+const LOCK_WRITE_MS = 10_000;
+
 /**
  * Takes a lock file naming this process; the release function, or null while a live process holds it. A lock of a dead
- * process, or one not touched for `staleMs` (its holder refreshes it), is taken over.
+ * process, or one not touched for `staleMs` (its holder refreshes it), is taken over, by one waiter at a time (`<file>.take`),
+ * so none removes the lock another has just taken. The release leaves a lock alone that was taken over meanwhile.
  * @param {string} file @param {number} [staleMs]
  */
-function takeLockFile(file, staleMs = Infinity) {
-  for (let i = 0; i < 2; i++) {
-    try {
-      writeFileSync(file, String(process.pid), { flag: "wx", mode: 0o600 });
-      return () => rmSync(file, { force: true });
-    } catch (e) {
+export function takeLockFile(file, staleMs = Infinity) {
+  const mine = `${process.pid} ${randomBytes(8).toString("hex")}`;
+  const text = () => { try { return readFileSync(file, "utf8"); } catch { return ""; } };
+  const age = (/** @type {string} */ f) => { try { return Date.now() - statSync(f).mtimeMs; } catch { return null; } };
+  const create = (/** @type {string} */ f, /** @type {string} */ content) => {
+    try { writeFileSync(f, content, { flag: "wx", mode: 0o600 }); return true; } catch (e) {
       if (/** @type {any} */ (e).code !== "EEXIST") throw e;
-      const pid = Number.parseInt((() => { try { return readFileSync(file, "utf8"); } catch { return ""; } })(), 10);
-      let touched = Date.now();
-      try { touched = statSync(file).mtimeMs; } catch { /* just released */ }
-      if (pid > 0 && alive(pid) && Date.now() - touched < staleMs) return null;
-      rmSync(file, { force: true });
+      return false;
     }
+  };
+  const state = () => {
+    const held = text(), old = age(file), pid = Number.parseInt(held, 10);
+    if (old === null) return "free";
+    return (held === "" ? old < LOCK_WRITE_MS : pid > 0 && alive(pid) && old < staleMs) ? "held" : "dead";
+  };
+  const release = () => { if (text() === mine) rmSync(file, { force: true }); };
+  if (create(file, mine)) return release;
+  if (state() === "held") return null;
+  const take = `${file}.take`;
+  if (!create(take, "")) {
+    if ((age(take) ?? 0) > LOCK_WRITE_MS) rmSync(take, { force: true });
+    return null;
   }
-  return null;
-}
-
-/** Takes the helper-wide lock of one harness; the release function, or null when another process holds it. @param {string} id */
-function takeHarnessLock(id) {
-  privateDir(configDir());
-  return takeLockFile(join(configDir(), `${id}.lock`));
+  try {
+    const now = state();
+    if (now === "held") return null;
+    if (now === "dead") rmSync(file, { force: true });
+    return create(file, mine) ? release : null;
+  } finally { rmSync(take, { force: true }); }
 }
 
 const FETCH_LOCK_STALE_MS = 5 * 60_000;
 
 /**
- * Runs `fn` while holding `file`, waiting while another process holds it (one git fetch per bare repo across processes).
+ * Runs `fn` while holding `file`, waiting while another process holds it (one git fetch per bare repo across processes, one
+ * use of the helper's Codex home).
  * The lock is touched every minute, so a holder that hangs or died with its pid reused is taken over after FETCH_LOCK_STALE_MS.
  * @template T @param {string} file @param {() => Promise<T>} fn @returns {Promise<T>}
  */
@@ -4864,25 +5380,20 @@ async function cmdWork(argv) {
     if (stoppedBy) return 0;
     console.log(`the ${LEGACY_SERVICE} service did not stop; claiming as it is`);
   }
-  // A harness whose login refreshes in place runs one call at a time: parallel calls must not share it.
   const startCfg = loadConfig();
-  const exclusive = adapterOf(startCfg);
+  adapterOf(startCfg);
   if (startCfg.repos) console.log(`the "repos" list in ${join(configDir(), "config.json")} is ignored: My repos on the Connect page (My settings) decide which repos this Task Runner takes`);
   const problem = platformProblem();
   if (problem) throw new Error(problem);
+  try { dropDeadTasks(); if (process.platform === "darwin") dropDeadHomes(); } catch (e) { console.log(`cleaning up after earlier runs failed: ${msg(e)}`); }
   // A failed canary holds the helper (sandbox-failed, see checkReady) and runs again after a while; the process stays up.
   try { requireCanary(); } catch (e) { console.log(msg(e)); }
-  // One more slot beside the slots that takes only short calls and the follow-ups of this helper's sessions, so a lint check or
-  // a fix turn never waits for a long run to end. Not for a harness that runs one call at a time.
-  const fast = !exclusive.exclusive;
-  // And one beside them that takes only calls bound to this user (their own conversation turns and those calls' follow-ups),
-  // which the server counts toward no slot: they run while the slots are busy. Not for a harness that runs one call at a time.
-  // It is not reported as a slot.
-  const own = !exclusive.exclusive;
+  // Beside the slots runs a fast lane, one more slot that takes only short calls and the follow-ups of this helper's sessions, so a
+  // lint check or a fix turn never waits for a long run to end. And an own lane, which takes only calls bound to this user (their
+  // own conversation turns and those calls' follow-ups); the server counts these toward no slot, so they run while the slots are
+  // busy, and the lane is not reported as a slot. And interactive lanes.
   // Whether the own lane runs: the slots then leave the bound calls to it (Claim.withOwnLane). It stops against a server without it.
-  let ownLaneOn = own;
-  // The interactive lanes run where the own lane does (same slot limits).
-  const interactiveOn = own;
+  let ownLaneOn = true;
   const ac = new AbortController();
   // Self-update: a newer runner on the server is downloaded and checked, then claiming stops, running calls finish, and the
   // file is replaced before the process exits (the service starts it again).
@@ -4941,7 +5452,6 @@ async function cmdWork(argv) {
   // The slots run up to this runner's Max calls at once together, as the latest claim reply of any lane gave it (ClaimReply.maxCalls).
   // One until a reply says, and with a server that leaves it out. A lowered limit lets running calls finish.
   let maxCalls = 1;
-  const slotLimit = () => (exclusive.exclusive ? 1 : maxCalls);
   // Wakes the slots when Max calls at once rose (runSlots).
   let slotsChanged = () => {};
   /** @param {ClaimReply} r */
@@ -4949,14 +5459,14 @@ async function cmdWork(argv) {
     if (typeof r.maxCalls !== "number" || r.maxCalls === maxCalls) return;
     const was = maxCalls;
     maxCalls = r.maxCalls;
-    capacity.slots = slotLimit() + (fast ? 1 : 0);
-    if (!exclusive.exclusive) console.log(`Max calls at once: ${maxCalls}${maxCalls < was ? "; running calls finish" : ""}`);
+    capacity.slots = maxCalls + 1;
+    console.log(`Max calls at once: ${maxCalls}${maxCalls < was ? "; running calls finish" : ""}`);
     slotsChanged();
   };
   // Status reports carry these (sendStatus); the loops below count busy around each run.
-  capacity.slots = slotLimit() + (fast ? 1 : 0);
+  capacity.slots = maxCalls + 1;
   capacity.busy = 0;
-  capacity.interactive = interactiveOn;
+  capacity.interactive = true;
   let idleSaid = "", heldSaid = "", failures = 0, notBefore = 0;
   /** @param {number} ms */
   const pause = (ms) => sleep(ms, undefined, { signal: AbortSignal.any([ac.signal, wake.signal]) }).catch(() => {});
@@ -4977,7 +5487,7 @@ async function cmdWork(argv) {
   const offered = new Map();
   // Interactive lanes (Claim.interactiveLane): one loop runs from the start and the server's reply tells how many the user's
   // Interactive slots allow; the rest start then. A loop beyond the slots, or with 0, waits quietly.
-  let interactiveLoops = interactiveOn ? 1 : 0;
+  let interactiveLoops = 1;
   /** @type {Promise<void>[]} */
   const interactiveRuns = [];
   /** @param {number} want */
@@ -4988,7 +5498,7 @@ async function cmdWork(argv) {
   })); } };
   /**
    * Claims and runs calls of one lane until the helper stops or updates. A lane runs one call at a time; the slots (`many`) run
-   * up to slotLimit() calls together (runSlots).
+   * up to maxCalls calls together (runSlots).
    * @param {number | undefined} lifeSlot the macOS slot a lane holds @param {boolean} fastLane @param {boolean} ownLane @param {boolean} [interactiveLane] @param {boolean} [many]
    */
   const claimLoop = async (lifeSlot, fastLane, ownLane, interactiveLane = false, many = false) => {
@@ -5075,7 +5585,7 @@ async function cmdWork(argv) {
     try {
       if (many) {
         const slots = runSlots({
-          limit: slotLimit, signal: AbortSignal.any([ac.signal, wake.signal]),
+          limit: () => maxCalls, signal: AbortSignal.any([ac.signal, wake.signal]),
           claim: async () => {
             const n = await next();
             return n === null || n === "stop" ? n : { run: n.run().then(settle, (e) => console.log(`a call ended with an error: ${msg(e)}`)) };
@@ -5115,7 +5625,7 @@ async function cmdWork(argv) {
     }
   };
   try {
-    await Promise.all([claimLoop(undefined, false, false, false, true), ...(fast ? [loop(true)] : []), ...(own ? [loop(false, true)] : []), ...(interactiveOn ? [loop(false, false, true)] : [])]);
+    await Promise.all([claimLoop(undefined, false, false, false, true), loop(true), loop(false, true), loop(false, false, true)]);
     await Promise.all(interactiveRuns);
   } finally { awake.stop(); }
   if (updating && !ac.signal.aborted) {
@@ -5200,18 +5710,20 @@ async function cmdTry(argv) {
   const cfg = loadConfig();
   const adapter = adapterOf(cfg);
   const d = adapter.detect(cfg);
+  const old = d.version && adapter.unaudited?.(d.version);
+  if (old) throw new Error(old);
+  if (adapter.prepare && d.bin && d.version && d.loggedIn) { const why = await adapter.prepare(cfg, d.bin, d.version); if (why) throw new Error(why); }
   const t = adapter.tokenFor ? adapter.tokenFor(cfg, capOf(b)) : { token: adapter.token(cfg) ?? "" };
   if ("problem" in t) throw new Error(t.problem);
   const token = t.token;
   if (!d.bin || !token) throw new Error(`${adapter.id} binary or login missing`);
-  const model = { ...adapter.defaultTiers, ...cfg.tiers }[b.tier];
-  if (!model) throw new Error(`no ${adapter.id} model is set for the ${b.tier} tier`);
+  const model = adapter.models(cfg)[b.tier];
+  if (!model) throw new Error(`no ${adapter.id} model for the ${b.tier} tier${adapter.missingModels ? `: ${adapter.missingModels(cfg)[b.tier]}` : ""}`);
   const mac = process.platform === "darwin";
   const held = mac ? (() => { const n = i >= 0 ? Number(argv[i + 1]) : 0; const r = Number.isInteger(n) ? takeSlot(slotBase(), n) : null; if (!r) throw new Error(`slot ${argv[i + 1] ?? 0} is busy or not a slot number`); return { n, release: r }; })() : null;
   const root = held ? slotRoot(slotBase(), held.n) : "";
   if (root && !JSON.stringify(b.hints).includes(root)) console.error(`warning: the bundle's arguments do not name ${root}; build it with --root ${root}`);
-  privateDir(join(cacheDir(), "tasks"));
-  const taskDir = mkdtempSync(join(cacheDir(), "tasks", "try-"));
+  const taskDir = newTaskDir("try");
   secretsInUse.add(token);
   try {
     const out = await execute({ ...b, callId: 0, resume: undefined }, { adapter, bin: d.bin, token, model, taskDir, lease: null, root, ...(held && { slot: held.n }) });
@@ -5267,8 +5779,14 @@ async function cmdDoctor() {
     }
   }
   if (adapter.id === "codex" && d.bin && d.loggedIn) {
-    const r = spawnSync(d.bin, ["login", "status"], { encoding: "utf8", timeout: 30_000, env: { PATH: process.env.PATH ?? "/usr/bin", HOME: homedir(), CODEX_HOME: codexHome() } });
-    check(r.status === 0, r.status === 0 ? `codex: ${(r.stderr || r.stdout).trim().split("\n")[0]}` : "codex login status: not logged in; run `autocraft harness codex`");
+    const r = spawnSync(d.bin, ["login", "status"], { encoding: "utf8", timeout: 30_000, env: codexEnv() });
+    check(r.status === 0, r.status === 0 ? `codex: ${redact((r.stderr || r.stdout).trim().split("\n")[0] ?? "")}` : "codex login status: not logged in; run `autocraft harness codex`");
+    if (d.version && !codexUnaudited(d.version)) {
+      const why = await adapter.prepare?.(cfg, d.bin, d.version);
+      const room = adapter.loginRoom?.(cfg) ?? null;
+      check(loginTakesCalls(room), loginTakesCalls(room) ? `codex login valid${room ? ` until ${clock(room.refreshAt)}; the Task Runner refreshes it before that` : " (no expiry)"}` : `the codex login is no longer valid and could not be refreshed${codexRefresh.problem ? ` (${codexRefresh.problem})` : ""}: run \`autocraft harness codex\``);
+      check(!why, why ?? "codex model list read");
+    }
   }
   const token = credentialOf(cfg);
   check(!!cfg.server && !!token, cfg.server ? `server ${cfg.server}${token ? ", credential stored" : ", no credential: run `autocraft login <server-url>`"}` : "not logged in: run `autocraft login <server-url>`");
@@ -5294,8 +5812,9 @@ async function cmdDoctor() {
       try { updateHelperStatus((s) => ({ ...s, updateSource: { path: updated, at: Date.now() } })); } catch (e) { console.log(`warn the update source was not recorded: ${msg(e)}`); }
     }
   }
-  const tiers = Object.entries({ ...adapter.defaultTiers, ...cfg.tiers });
-  check(tiers.length > 0, tiers.length ? `tiers: ${tiers.map(([t, m]) => `${t}=${m}`).join(", ")}` : `no tiers set: add "tiers" with ${adapter.id} model ids to the config`);
+  const tiers = Object.entries(adapter.models(cfg)), without = Object.entries(adapter.missingModels?.(cfg) ?? {});
+  check(tiers.length > 0, tiers.length ? `tiers: ${tiers.map(([t, m]) => `${t}=${m}`).join(", ")}` : `no tier has a model: add "tiers" with ${adapter.id} model ids to the config`);
+  for (const [t, why] of without) console.log(`warn no calls of the ${t} tier: ${why}`);
   if (!mac && existsSync(systemdUnitFile(SERVICE_NAME)) && lingerOff()) console.log(`warn ${LINGER_HINT}`);
   if (bad) console.log("`autocraft setup` offers to install what is missing.");
   return bad ? 1 : 0;
@@ -5323,6 +5842,8 @@ function sandboxProbe() {
  * @property {boolean} bwrapProfile  /etc/apparmor.d/bwrap-userns-restrict exists
  * @property {"claude" | "codex"} harness
  * @property {boolean} harnessBin  the harness binary is found
+ * @property {string | null} [harnessOld]  why the version found may not run calls (Codex)
+ * @property {boolean} [npm]  npm is on PATH
  * @property {string | null} claudeBin  the Claude Code binary found (also outside PATH, through claudeBin or the environment)
  * @property {string | null} claudeDir  the Claude config directory the runner is set to read, when it is not the default one
  * @property {string | null} otherClaude  a Claude Code binary that is not on PATH and not usable as it is (snap, VS Code's own copy)
@@ -5379,6 +5900,12 @@ const APPARMOR_SCRIPT = `set -e; f=${BWRAP_PROFILE}; s=${BWRAP_PROFILE_SHIPPED};
 /** @param {string} s */
 const shq = (s) => /^[A-Za-z0-9_./:=@-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`;
 
+/** @param {string} problem @param {SetupFacts} f @returns {SetupStep} */
+const codexInstallStep = (problem, f) => ({
+  id: "harness-bin", problem, fix: `Install Codex ${CODEX_AUDITED.map((v) => `${v}.x`).join(" or ")}${f.npm ? " with npm" : ` (${CODEX_INSTALL}, which needs npm)`}, or set codexBin in the config.`,
+  ...(f.npm && { cmd: CODEX_INSTALL, defaultNo: true }),
+});
+
 /**
  * The steps that make this machine able to run calls, first to fix first; empty when nothing is missing.
  * @param {SetupFacts} f
@@ -5407,12 +5934,13 @@ export function setupSteps(f) {
     else out.push({ id: "sandbox", problem: `a sandbox does not start: ${f.sandboxError.slice(0, 200)}`, fix: "bubblewrap needs unprivileged user namespaces; check the kernel settings (user.max_user_namespaces, kernel.unprivileged_userns_clone) and AppArmor." });
   }
   if (!f.harnessBin) {
-    if (f.harness === "codex") out.push({ id: "harness-bin", problem: "codex not found on PATH", fix: `Install Codex ${CODEX_AUDITED.map((v) => `${v}.x`).join(" or ")} (npm install -g @openai/codex@<version>), or set codexBin in the config.` });
+    if (f.harness === "codex") out.push(codexInstallStep("codex not found on PATH", f));
     else {
       const why = f.otherClaude ? ` (${f.otherClaude} cannot be used: it is not a standalone binary at a fixed path)` : "";
       out.push({ id: "harness-bin", problem: `claude not found on PATH${why}`, fix: "Download Claude Code's native installer from claude.ai and run it; it installs into ~/.local/bin (no sudo).", cmd: CLAUDE_INSTALL, defaultNo: true });
     }
-  } else if (f.harnessLogin === "available") {
+  } else if (f.harness === "codex" && f.harnessOld) out.push(codexInstallStep(f.harnessOld, f));
+  else if (f.harnessLogin === "available") {
     out.push(mac
       ? { id: "harness-login", problem: "no harness login chosen", fix: "Use Claude Code's own login from the Keychain.", cmd: `${f.me} harness claude --keychain` }
       : { id: "harness-login", problem: "no harness login chosen", fix: "Use the Claude login in your Claude config directory, read before each call.", cmd: `${f.me} harness claude --config-dir` });
@@ -5494,7 +6022,7 @@ function setupFacts(server) {
     platform: process.platform, root: process.getuid?.() === 0, pkg, missing,
     sandbox: probe ? (probe.ok ? "ok" : "failed") : null, sandboxError: probe?.error ?? "",
     userns: read("/proc/sys/kernel/apparmor_restrict_unprivileged_userns") === "1", bwrapProfile: existsSync(BWRAP_PROFILE),
-    harness: adapter.id === "codex" ? "codex" : "claude", harnessBin: !!d.bin, otherClaude, harnessLogin,
+    harness: adapter.id === "codex" ? "codex" : "claude", harnessBin: !!d.bin, harnessOld: (d.version && adapter.unaudited?.(d.version)) || null, npm: onPath("npm"), otherClaude, harnessLogin,
     claudeLogin: cfg.claudeToken ? "token" : cfg.claudeConfigDir ? "config-dir" : cfg.claudeAuth === "keychain" ? "keychain" : null,
     claudeBin: adapter.id === "claude" ? d.bin : null,
     claudeDir: cfg.claudeConfigDir && resolve(cfg.claudeConfigDir) !== resolve(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude")) ? cfg.claudeConfigDir : null,
@@ -5573,9 +6101,10 @@ function macVersion(adapter, bin) {
   const root = scratchSlot("doctor");
   const install = adapter.install(bin);
   const profile = `${root}.sb`;
-  const codex = adapter.id === "codex" && existsSync(codexHome());
-  writeFileSync(profile, macProfile({ deny: macDenied(realpathSync(homedir())), files: install.files, dirs: install.dirs, ...(codex && { writes: [realpathSync(codexHome())] }) }), { mode: 0o600 });
-  return macCommand({ profile, root, argv: [...install.argv, "--version"], env: adapter.id === "codex" ? { CODEX_HOME: codexHome() } : { CLAUDE_CONFIG_DIR: `${root}/tmp/home/.claude`, DISABLE_AUTOUPDATER: "1" } });
+  const home = `${root}/tmp/codex-home`;
+  if (adapter.id === "codex") privateDir(home);
+  writeFileSync(profile, macProfile({ deny: macDenied(realpathSync(homedir())), files: install.files, dirs: install.dirs }), { mode: 0o600 });
+  return macCommand({ profile, root, argv: [...install.argv, "--version"], env: adapter.id === "codex" ? { CODEX_HOME: home } : { CLAUDE_CONFIG_DIR: `${root}/tmp/home/.claude`, DISABLE_AUTOUPDATER: "1" } });
 }
 
 /**
@@ -6904,7 +7433,7 @@ dashboard, default 20%), and holds whenever it cannot read the usage.
 
 Config: ${"$XDG_CONFIG_HOME"}/autocraft-runner/config.json, the credential in credentials.json beside it
 (mode 0600); "tiers" maps top/mid/small to models (Claude defaults to opus, sonnet and haiku;
-Codex has no defaults).`;
+Codex to its newest astra, sol and luna).`;
   return [`autocraft ${HELPER_VERSION}: every command, by topic. \`autocraft help\` is the short version.`, ...TOPICS.map((t) => topicText(t.name)), notes].join("\n\n");
 }
 

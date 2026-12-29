@@ -20,7 +20,7 @@ import { claudePromptOf } from "../../prompts/index.ts";
 import { GIVEN_BACK, type FailedEnd, type KindModule, type PassCall, type PassContext, type PassPlan, type ReviewPasses, type RunEnd, type SessionInput, type SessionReport } from "../contract.ts";
 import { turnText } from "../kinds/prompt-text.ts";
 import { REPORT_MESSAGE, TURN_CALL, type SessionPrompt, type TurnAs } from "../session.ts";
-import { FLOOR_NOTE, itemFile, reviewerAgents, SESSION_REVIEWERS_MAX, sessionSection } from "./reviewers.ts";
+import { FLOOR_NOTE, itemFile, reviewerAgents, SESSION_REVIEWERS_MAX, sessionSection, soloSection } from "./reviewers.ts";
 import { InfraError } from "../../effects/infra.ts";
 import { stopOf, uncoveredOf } from "../kinds/review.ts";
 import { findingClassOf } from "./blocking-ask.ts";
@@ -783,7 +783,7 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule, bou
     prompt: turnText("task.review.integrate", item, reviewBlock("full", input, context, [section])),
     kind, as,
     onTurn: async (r, ms) => {
-      calls.push({ step: "integrator", model: as.model, effort: conf.effort, ms, cost: r.cost, ...(r.stopped && { stopped: r.stopped.limit }) });
+      calls.push({ step: "integrator", model: r.model ?? as.model, effort: conf.effort, ms, cost: r.cost, ...(r.stopped && { stopped: r.stopped.limit }) });
       await c.save(state);
     },
     finish: (end) => withPasses(end, passes()),
@@ -799,7 +799,8 @@ export const SESSION_TURNS = TURN_CALL.maxTurns + INTEGRATOR_TURNS_PER * LISTED_
 
 /**
  * The one-session review (`auto`): the full review's own prompt (task.review.full, so maintainers' edits of it apply) with the
- * reviewers section and the plan the diff suggests, on Opus, with the reviewers as subagents (src/task/review/reviewers.ts). Its
+ * reviewers section and the plan the diff suggests, on the top tier, with the reviewers as subagents (src/task/review/reviewers.ts; a
+ * harness that starts none does their passes itself: soloSection). Its
  * reviewers' work and cost are part of its one call: the call's cost is the harness's total, subagents included. The call's time
  * is bounded by the session limits every turn has (session_cap_minutes, 3 hours by default, and the idle limit, which a
  * reviewer's progress resets): the passes' own bound was 33 minutes and the integrator's checking well under two hours. The item
@@ -811,10 +812,11 @@ async function sessionRun(c: PassContext, base: KindModule, saved: SavedSession[
   const areas = areaFiles(plan, input.diff ?? "");
   await c.place([itemFile(input.item), ...areas]);
   const p = claudePromptOf("task.review.full");
-  const as: TurnAs = { promptId: "task.review.full", model: p.models[0]!, effort: p.effort, maxTurns: SESSION_TURNS, agents: reviewerAgents(item) };
+  const paths = areas.map((f) => f.path), section = sessionSection(plan, paths);
+  const as: TurnAs = { promptId: "task.review.full", model: p.models[0]!, effort: p.effort, maxTurns: SESSION_TURNS, agents: reviewerAgents(item), withoutSubagents: { section, text: soloSection(item, plan, paths) } };
   const calls: PassCall[] = [...(saved.calls ?? [])];
   return {
-    prompt: turnText("task.review.full", item, reviewBlock("full", input, input.context?.text ?? null, [sessionSection(plan, areas.map((f) => f.path))])),
+    prompt: turnText("task.review.full", item, reviewBlock("full", input, input.context?.text ?? null, [section])),
     kind: base, as,
     onTurn: async (r, ms) => {
       calls.push({ step: "integrator", model: r.model ?? as.model, effort: p.effort, ms, cost: r.cost, ...(r.stopped && { stopped: r.stopped.limit }) });

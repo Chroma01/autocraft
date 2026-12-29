@@ -156,7 +156,7 @@ function view(): RouteView {
   return {
     snapshot: {
       at: NOW_MS, runners: [trusted], settings: new Map([["mira", settings()]]), cooled: new Map(), denied: new Set(),
-      leasedByLogin: new Map([["mira", { leased: 0, interactive: 0, bound: 0, asks: 0 }]]), started: { live: [], prs: [] },
+      leasedByLogin: new Map([["mira", { leased: 0, interactive: 0, bound: 0, asks: 0 }]]), started: { live: [], prs: [] }, codexWorkspaces: true,
       restricted: [own], reviewMarks: new Map([[`${REPO}#7`, { login: "lee", at: STARTED }]]),
     },
     accepted: { top: ["opus"], mid: ["sonnet"], small: ["haiku"] }, pending: new Map(), interactivePending: new Map(), now: NOW_MS,

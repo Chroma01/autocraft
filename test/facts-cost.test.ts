@@ -36,8 +36,8 @@ const at = (min: number): string => new Date(Date.parse(T0) + min * 60_000).toIS
  * trips are bounded too (`warmTrips`).
  */
 const BUDGET = {
-  loaders: { cold: { 1: 36, 16: 42, 100: 76 }, warm: { 1: 36, 16: 42, 100: 76 }, step: 87, job: { first: 134, unbound: 136, resumed: 58, wake: 42 } },
-  one: { cold: { 1: 2, 16: 3, 100: 3 }, warm: { 1: 2, 16: 3, 100: 3 }, step: 18, job: { first: 23, unbound: 31, resumed: 20, wake: 42 } },
+  loaders: { cold: { 1: 36, 16: 42, 100: 76 }, warm: { 1: 36, 16: 42, 100: 76 }, step: 87, job: { first: 134, unbound: 136, resumed: 58, wake: 43 } },
+  one: { cold: { 1: 2, 16: 3, 100: 3 }, warm: { 1: 2, 16: 3, 100: 3 }, step: 18, job: { first: 23, unbound: 31, resumed: 20, wake: 43 } },
 } as const;
 /** The reads a facts load keeps (src/item/facts-context.ts KEPT_TOPICS) and the pool's race guard: one statement each. */
 const KEPT_READ = 1;

@@ -8,6 +8,7 @@ import { ArrowDownIcon, ArrowUUpLeftIcon, AtIcon, CaretRightIcon, CircleNotchIco
 import { t } from "../../../../../src/i18n/index.ts";
 import type { ItemEntry, ItemResponse, Part } from "../../../api/v2";
 import { clock, span } from "../../../lib/format";
+import { modelLabel } from "../../../lib/modelLabel";
 import type { Sent } from "../../../lib/useRequest";
 import { Badge } from "../../../ui/atoms/Badge";
 import { Button } from "../../../ui/atoms/Button";
@@ -320,7 +321,7 @@ function ChatRow({ r, me, onShow, onDismiss, onWithdraw }: { r: Exclude<Row<Sent
       const run = e.runs[e.runs.length - 1];
       const running = e.task.state === "running" || e.task.state === "queued";
       const facts = [
-        run?.model,
+        run?.model && modelLabel(run.model),
         run?.runner ? t("{who}'s Task Runner", { who: run.runner }) : null,
         run?.durationMs ? span(run.durationMs) : null,
       ].filter(Boolean).join(" · ");

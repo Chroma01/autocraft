@@ -5,7 +5,7 @@ import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 import { loadPermissionDenials, type Denial } from "../access/index.ts";
-import { loadTrackedRepos } from "../control/index.ts";
+import { loadTrackedRepos, setting, SETTINGS } from "../control/index.ts";
 import { REVIEW_WINDOW_MS, unfinishedReview } from "../discord/reviews.ts";
 import { loadStartedWork } from "../control/started.ts";
 import { loadQueue } from "./calls-read.ts";
@@ -44,12 +44,13 @@ export function loadRunnerSnapshot(db: Db, now: number, deps?: SnapshotDeps): Pr
 async function readSnapshot(db: Db, now: number, deps: SnapshotDeps): Promise<RunnerSnapshot> {
   const q = queryDb(db);
   const cols = snapshotColumns(db, now);
-  const [creds, settingRows, cooled, leases, marks, started, denials] = await db.together(() => Promise.all([
+  const [creds, settingRows, cooled, leases, marks, started, denials, codex] = await db.together(() => Promise.all([
     q.all(cols.creds), q.all(cols.userSettings), q.all(cols.cooled), q.all(cols.leases), q.all(cols.marks),
     deps.started(db, now),
     deps.denials(db, { runners: true }, now),
+    setting(db, SETTINGS.codexWorkspaces.name),
   ]));
-  return snapshotFrom({ creds, userSettings: settingRows, cooled, leases, marks }, now, startedOf(started), denials);
+  return snapshotFrom({ creds, userSettings: settingRows, cooled, leases, marks }, now, startedOf(started), denials, SETTINGS.codexWorkspaces.read(codex));
 }
 
 /** The queries of the snapshot's own rows, for a statement that reads them beside its own (`kx.readColumns`); snapshotFrom maps them. */
@@ -83,8 +84,8 @@ export function snapshotColumns(db: Db, now: number) {
 
 type SnapshotRows = { [K in Exclude<keyof ReturnType<typeof snapshotColumns>, "marks">]: readonly Record<string, unknown>[] } & { marks?: readonly Record<string, unknown>[] | null };
 
-/** The snapshot of snapshotColumns' rows, the started work and the denials (`deps.denials`' map) read with them. Pure. */
-export function snapshotFrom(rows: SnapshotRows, now: number, started: StartedWork, denials: ReadonlyMap<string, unknown>): RunnerSnapshot {
+/** The snapshot of snapshotColumns' rows, the started work, the denials (`deps.denials`' map) and the setting `codex_workspaces` read with them. Pure. */
+export function snapshotFrom(rows: SnapshotRows, now: number, started: StartedWork, denials: ReadonlyMap<string, unknown>, codexWorkspaces: boolean): RunnerSnapshot {
   type Cred = Parameters<typeof runnerRowOf>[0];
   type Lease = { token_id: number | null; user_login: string | null; own_lane: number; n: number; beat: number | null; interactive: number; bound: number; asks: number; yielding: number };
   const creds = rows.creds as unknown as Cred[], leases = rows.leases as unknown as Lease[];
@@ -127,7 +128,7 @@ export function snapshotFrom(rows: SnapshotRows, now: number, started: StartedWo
     ...(marks.length && { reviewMarks: new Map(marks.map((m) => [`${m.repo}#${Number(m.number)}`, { login: m.login, at: m.at, counted: m.counted === null || Number(m.counted) === 1, used: Number(m.used ?? 0) }] as const)) }),
     settings: settingsByLogin(rows.userSettings as never, logins),
     cooled: new Map(cooled.map((c) => [Number(c.token_id), { until: new Date(Number(c.until)).toISOString(), reason: c.reason ?? DROP_REASON }] as const)),
-    denied: new Set(denials.keys()), leasedByLogin, started,
+    denied: new Set(denials.keys()), leasedByLogin, started, codexWorkspaces,
   };
 }
 

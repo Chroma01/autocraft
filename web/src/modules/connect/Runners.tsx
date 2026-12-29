@@ -17,10 +17,17 @@ import { CodeBlock } from "../../ui/molecules/CodeBlock";
 import { ConfirmButton } from "../../ui/molecules/ConfirmButton";
 import { clock, day, nowMs } from "../../lib/format";
 import { useWrite } from "../../lib/hooks";
+import { harnessLabel, modelLabel } from "../../lib/modelLabel";
 import { cn } from "../../ui/cn";
 import { Fold } from "./Fold";
 import { SectionTitle, touch } from "./SectionTitle";
 import { loginCommand, RunnerSetup } from "./Setup";
+
+/** A Task Runner's harness and its top model: "Claude · Opus"; the harness alone where the model's name starts with it. */
+const harnessText = (harness: string, top: string | undefined): string => {
+  const name = harnessLabel(harness), model = top ? modelLabel(top) : "";
+  return !model ? name : model.startsWith(name) ? model : `${name} · ${model}`;
+};
 
 /** A runner made this recently carries a "new" badge, so one the user did not add stands out. */
 const NEW_MS = 24 * 3600_000;
@@ -386,7 +393,7 @@ function RunnerRow({ r, answering, canAdd }: { r: RunnerInfo; answering: boolean
           <MaxCallsField r={r} name={name} onSaved={setMaxSaved} />
           <div className="text-xs text-ink/55">
             {dotted([
-              r.harness && `${r.harness}${r.models.top ? ` · ${r.models.top}` : ""}`,
+              r.harness && harnessText(r.harness, r.models.top),
               r.machine && r.machine.arch,
               `added ${day(r.createdAt)}`,
               `expires ${day(r.expiresAt)}`,

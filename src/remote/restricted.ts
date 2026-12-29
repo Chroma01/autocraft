@@ -45,7 +45,7 @@ import { ROUTES, type Claim, type ClaimReply, type Tier } from "./protocol.ts";
 import { CALLER_STALE_MS } from "./room.ts";
 import { sameLogin } from "./rules.ts";
 import { startedOf } from "./started.ts";
-import { freshReady, isActive, LOGIN_CUT_MIN_MS, olderVersion, settingsOf, tiersOf, tooOldForWorkspaces } from "./view.ts";
+import { freshReady, isActive, LOGIN_CUT_MIN_MS, olderVersion, settingsOf, takesWorkspaces, tiersOf } from "./view.ts";
 import { RUNNER_TOKEN_PREFIX, RUNNER_TOKEN_TTL, type NewCredential, type RestrictedCaller } from "../dash/mcp/tokens.ts";
 import { cfAccessConfig, deleteServiceToken, mintServiceToken, type CfAccessConfig } from "../dash/server/cf-access.ts";
 import { randomToken, sha256hex } from "../dash/server/crypto.ts";
@@ -93,7 +93,7 @@ export const restrictedCapOf = (r: Pick<RunnerRow, "maxCalls"> | undefined, cap:
  * and offers `tier` (any, without one); 0 when there is none. Pure.
  */
 export function restrictedRoomOf(s: RunnerSnapshot, login: string, now: number, cap: number, o: { accepted?: Record<Tier, string[]>; tier?: Tier; pending?: number } = {}): number {
-  return Math.max(0, ...(s.restricted ?? []).filter((r) => lower(r.login) === lower(login) && freshReady(s, r, now) && isActive(r, now) && r.harness === "claude" && !tooOldForWorkspaces(r)
+  return Math.max(0, ...(s.restricted ?? []).filter((r) => lower(r.login) === lower(login) && freshReady(s, r, now) && isActive(r, now) && takesWorkspaces(s, r)
     && (o.tier === undefined || !o.accepted || tiersOf(r.models, o.accepted).has(o.tier)))
     .map((r) => restrictedCapOf(r, cap) - r.leased - (o.pending ?? 0)));
 }
@@ -167,8 +167,9 @@ export async function claimRestricted(db: Db, caller: RestrictedCaller, claim: C
     if (cut && room < LOGIN_CUT_MIN_MS) { tooLong++; continue; }
     const got = await leaseRestricted(db, caller, claim, r, r.parent_id !== null ? cap + 1 : cap, cut ? Math.floor(room / 1000) * 1000 : null);
     if (got === "limit") return none(reserve, cap, `this Task Runner runs ${cap} calls at once, the most a restricted Task Runner runs`);
-    if (got === "old") return none(reserve, cap, "a queued review needs a newer Task Runner: update it");
-    if (got && got !== "gone") return { lease: got, reserve, maxCalls: cap };
+    if (got === "gone" || !got) continue;
+    if ("needs" in got) return none(reserve, cap, `a queued review was not taken: this Task Runner ${got.needs}`);
+    return { lease: got, reserve, maxCalls: cap };
   }
   return none(reserve, cap, tooLong ? `${tooLong} queued call${tooLong === 1 ? " needs" : "s need"} more time than this Task Runner's harness login has before its refresh` : undefined);
 }

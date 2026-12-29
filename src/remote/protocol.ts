@@ -305,7 +305,7 @@ export type TaskBundle = {
   itemSession?: true;
   /**
    * Stored with the call only, never sent (bundleOf leaves it out): the workspace tools the session may call (WorkspaceCallRequest.tools),
-   * which the dashboard enforces on each tool call (src/remote/tools.ts callTaskTool); absent, every workspace tool.
+   * which the dashboard enforces on each tool call (src/remote/tools.ts callTaskTool); an empty list allows no tool of any server; absent, every workspace tool.
    */
   workspaceTools?: string[];
   /**
@@ -313,6 +313,11 @@ export type TaskBundle = {
    * give it only reviews by people with checked write access (src/remote/tools.ts callTaskTool).
    */
   writersOnly?: true;
+  /**
+   * Stored with the call only, never sent (bundleOf leaves it out): the part of `stdin` on the session's subagents (`hints.claude.agents`)
+   * and the `text` a harness that starts none reads in its place (forHarness).
+   */
+  withoutSubagents?: { section: string; text: string };
   maxTurns: number | null;
   /** The task budget of a call retried after it used every turn (src/remote/turn-limit.ts), in place of its prompt's; the `claude` hints carry it as they would the prompt's. */
   taskBudget?: number;

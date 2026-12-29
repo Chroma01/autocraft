@@ -38,10 +38,11 @@ export async function loadSessionParents(db: Db, ids: number[], nowMs: number): 
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("main.remote_calls as c")
     .leftJoin("main.mcp_tokens as t", (j) => j.onRef("t.id", "=", "c.token_id").on("t.expires_at", ">", new Date(nowMs).toISOString()))
-    .select(["c.id", "c.state", "c.session_id", "c.user_login", "c.token_id", "c.ended_at", "t.id as live_token"]).where(inList(db, "c.id", ids, "bigint")));
+    .leftJoin("main.remote_helpers as h", (j) => j.onRef("h.token_id", "=", "c.token_id").on("h.reported_at", ">", 0))
+    .select(["c.id", "c.state", "c.session_id", "c.harness", "h.harness as runner_harness", "h.helper_version", "c.user_login", "c.token_id", "c.ended_at", "t.id as live_token"]).where(inList(db, "c.id", ids, "bigint")));
   return new Map(rows.map((r) => [Number(r.id), {
-    id: Number(r.id), state: r.state as CallState, sessionId: r.session_id, userLogin: r.user_login, tokenId: r.token_id === null ? null : Number(r.token_id),
-    endedAt: r.ended_at === null ? null : Number(r.ended_at), tokenLive: r.live_token !== null,
+    id: Number(r.id), state: r.state as CallState, sessionId: r.session_id, harness: r.harness, userLogin: r.user_login, tokenId: r.token_id === null ? null : Number(r.token_id),
+    endedAt: r.ended_at === null ? null : Number(r.ended_at), tokenLive: r.live_token !== null, runner: r.runner_harness === null ? null : { harness: r.runner_harness, helperVersion: r.helper_version },
   }]));
 }
 
@@ -135,7 +136,7 @@ export async function loadCallPolls(db: Db, ids: number[], nowMs: number): Promi
     // The reply only of a done call: it is up to 4 MB and every poll would carry it.
     q.all(q.k.selectFrom("main.remote_calls").select((eb) => ["id", "state", eb.case().when("state", "=", "done").then(eb.ref("reply")).end().as("reply"), "error", "progress", "run_id", "leased_at", "attempt", "consumed_at", "usage", "turns", "session_id", "stop",
       "parent_id", "queued_ms", "queued_since", "since", "prompt_id", "tier", "items", "repo", "repos", "room_seen_at", "refused_token", "ended_at",
-      eb.case().when("state", "=", "done").then(schemaEb(eb).selectFrom("main.agent_runs as ar").select("ar.reported_model").where("ar.id", "=", ref<number>("remote_calls.run_id"))).end().as("reported_model")])
+      eb.case().when(eb.or([eb("state", "=", "done"), eb("stop", "is not", null)])).then(schemaEb(eb).selectFrom("main.agent_runs as ar").select("ar.reported_model").where("ar.id", "=", ref<number>("remote_calls.run_id"))).end().as("reported_model")])
       .where(inList(db, "id", ids, "bigint"))),
     q.get(q.k.selectFrom("main.remote_liveness").select(["alive_at", "since"]).where("id", "=", 1)),
     q.all(q.k.selectFrom("main.remote_calls").select("id").where(inList(db, "id", ids, "bigint")).where((eb) => lostLeaseExpr(db, eb, nowMs))),

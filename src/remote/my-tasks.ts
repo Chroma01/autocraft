@@ -16,7 +16,7 @@ export const SKIP_TASKS_KEY = "skip_tasks";
  */
 export const OTHER_TASK = "other";
 
-/** `about`: the first sentence of the stage's description; `models`: the Claude models its calls ask for, largest first. */
+/** `about`: the first sentence of the stage's description; `models`: the models its prompts name, largest first; a Codex Task Runner runs its own model of the same tier. */
 export type TaskChoice = { id: string; title: string; about: string; models: string[] };
 
 const CLAUDE_MODELS = ["opus", "sonnet", "haiku"] as const;

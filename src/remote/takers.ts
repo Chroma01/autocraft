@@ -7,7 +7,7 @@
 // dashboard's minute maintenance runs sweepTakers: a queued call with no taker for NO_TAKER_MS is withdrawn, and pipeline-on
 // repos with no taker are recorded for the remote-no-taker health check. Follow-up turns and calls with a pick that counts
 // keep their own rules (calls.ts awaitCall, picks). A call bound to a user (a core task's call, a maintainer's conversation turn)
-// has a taker only in that user's runners (for a workspace session's call, only their claude runners); of those, only an item
+// has a taker only in that user's runners (for a workspace session's call, only those that take workspace calls: view.ts workspaceGap); of those, only an item
 // session's turn whose user's runners reported a hold end within the turn's queue limit is spared the withdrawal until then
 // (sweepTakers). A call with a tier, bound or not, has a taker only in runners that offer that tier.
 import { NO_TAKER_PREFIX } from "./calls.ts";
@@ -25,7 +25,7 @@ import type { ItemRef } from "../../web/src/api/types.ts";
 import { scaled } from "./time-scale.ts";
 import type { Db } from "../db/index.ts";
 import { loadSweepState, loadTakerSignature, loadUserSettings, pickerLoginsOf, saveTakerSweep, takeableBound, withdrawGoneCalls } from "../data/runners/index.ts";
-import { canWriteOf, freeSlotsOf, heldUntil, isActive, itemFilterIn, loadView, settingsOf, takersIn, type RemoteView, type Runner } from "./view.ts";
+import { canWriteOf, freeSlotsOf, heldUntil, isActive, itemFilterIn, loadView, runsCall, settingsOf, takersIn, workspaceGap, workspaceNeeds, type RemoteView, type Runner } from "./view.ts";
 import { itemFilterOf } from "./task-items.ts";
 import { STATUS_FRESH_MS } from "./helpers.ts";
 import { slotsOf } from "./interactive-slots.ts";
@@ -49,7 +49,7 @@ export type TakerCall = {
   refusedToken?: number | null;
   /** An unbound call's fallback login (NewCall.fallbackLogin): their runners count as for their started work (StartedCalls.waitersFor). */
   fallbackLogin?: string | null;
-  /** A workspace session's call, which only the claude harness takes (calls.ts leaseOne). */
+  /** A workspace session's call, which only runners that take workspace calls take (view.ts workspaceGap). */
   workspace?: boolean;
 };
 
@@ -75,10 +75,10 @@ export async function takerSignature(db: Db, nowMs: number = Date.now()): Promis
 export function takerTestIn(v: RemoteView): (c: TakerCall) => boolean {
   const runners = takersIn(v), canWrite = canWriteOf(v.snapshot), owner = startedOf(v);
   const bound = (r: Runner, login: string, c: TakerCall): boolean =>
-    r.login.toLowerCase() === login && r.tokenId !== c.refusedToken && (!c.workspace || r.row.harness === "claude") && (c.tier === undefined || r.tiers.has(c.tier)) && roleFits(r.role, c) && c.repos.every((x) => canWrite(r.login, x));
+    r.login.toLowerCase() === login && r.tokenId !== c.refusedToken && runsCall(v.snapshot, r.row, c) && (c.tier === undefined || r.tiers.has(c.tier)) && roleFits(r.role, c) && c.repos.every((x) => canWrite(r.login, x));
   return (c) => c.forLogin
     ? runners.some((r) => bound(r, c.forLogin!.toLowerCase(), c))
-    : runners.some((r) => (c.tier === undefined || r.tiers.has(c.tier)) && !(c.someTask && r.skip.size >= TASK_CHOICES.length) && !(c.filtered && !r.items) && autoTakes(r, c, canWrite)) || owner.waitersFor(c).size > 0;
+    : runners.some((r) => runsCall(v.snapshot, r.row, c) && (c.tier === undefined || r.tiers.has(c.tier)) && !(c.someTask && r.skip.size >= TASK_CHOICES.length) && !(c.filtered && !r.items) && autoTakes(r, c, canWrite)) || owner.waitersFor(c).size > 0;
 }
 
 /**
@@ -89,12 +89,12 @@ export function takerTestIn(v: RemoteView): (c: TakerCall) => boolean {
 export function freeTakerTestIn(v: RemoteView): (c: TakerCall) => boolean {
   const free = takersIn(v).filter((r) => isActive(r.row, v.now) && freeSlotsOf(r.row) > 0);
   const canWrite = canWriteOf(v.snapshot), owner = startedOf(v);
-  const offers = (r: Runner, c: TakerCall): boolean => c.tier === undefined || r.tiers.has(c.tier);
+  const offers = (r: Runner, c: TakerCall): boolean => runsCall(v.snapshot, r.row, c) && (c.tier === undefined || r.tiers.has(c.tier));
   return (c) => {
     const mine = free.filter((r) => offers(r, c));
     if (c.forLogin) {
       const login = c.forLogin.toLowerCase();
-      return mine.some((r) => r.login.toLowerCase() === login && r.tokenId !== c.refusedToken && (!c.workspace || r.row.harness === "claude") && roleFits(r.role, c) && c.repos.every((x) => canWrite(r.login, x)));
+      return mine.some((r) => r.login.toLowerCase() === login && r.tokenId !== c.refusedToken && roleFits(r.role, c) && c.repos.every((x) => canWrite(r.login, x)));
     }
     if (mine.some((r) => autoTakes(r, c, canWrite))) return true;
     const owners = owner.ownersFor(c);
@@ -213,8 +213,8 @@ export function tierTaker(v: RemoteView, c: TakerCall & { tier: Tier }, exceptTo
   // An unbound call also runs on a runner of the people whose started work it is, whatever their My repos, tasks or Manual only.
   const owners = logins ? null : s.ownersFor({ repos: c.repos, ...(c.refs && { refs: c.refs }), ...(c.step !== undefined && { step: c.step }), tier: c.tier, fallbackLogin: c.fallbackLogin ?? null });
   const asPerson = (r: Runner): boolean => roleFits(r.role, c) && c.repos.every((x) => canWrite(r.login, x));
-  return takersIn(v).some((r) => r.tokenId !== exceptToken && r.tiers.has(c.tier) && (logins
-    ? logins.has(r.login.toLowerCase()) && (!c.workspace || r.row.harness === "claude") && asPerson(r)
+  return takersIn(v).some((r) => r.tokenId !== exceptToken && r.tiers.has(c.tier) && runsCall(v.snapshot, r.row, c) && (logins
+    ? logins.has(r.login.toLowerCase()) && asPerson(r)
     : autoTakes(r, c, canWrite) || (owners!.has(r.login.toLowerCase()) && asPerson(r))));
 }
 
@@ -258,8 +258,14 @@ export const noTakerReason = (repos: readonly string[], step?: string, items?: r
 };
 
 /** Whether one of `login`'s own Task Runners is a taker for a call bound to them (NewCall.forLogin) on `repos` now. */
-export async function ownTaker(db: Db, login: string, c: { prompt_id: string; repos: readonly string[]; tier: Tier }, nowMs: number = Date.now()): Promise<boolean> {
+export async function ownTaker(db: Db, login: string, c: { prompt_id: string; repos: readonly string[]; tier: Tier; workspace?: boolean }, nowMs: number = Date.now()): Promise<boolean> {
   return takerTestIn(await loadView(db, nowMs))({ ...c, forLogin: login });
+}
+
+/** Why none of `login`'s own Task Runners takes a call bound to them now (whyNoTaker), or null when one does (ownTaker). */
+export async function noOwnTaker(db: Db, login: string, c: { prompt_id: string; repos: readonly string[]; tier: Tier; workspace?: boolean }, nowMs: number = Date.now()): Promise<string | null> {
+  const v = await loadView(db, nowMs), takes = takerTestIn(v);
+  return takes({ ...c, forLogin: login }) ? null : whyNoTaker(v, takes, { ...c, step: "", forLogin: login });
 }
 
 /**
@@ -283,8 +289,12 @@ export const noTierReason = (repos: readonly string[], tier: Tier): string =>
 
 /** The error of a bound call withdrawn because none of its user's Task Runners is ready: its caller skips the work (NoTakerError). */
 export const noOwnRunnerReason = (login: string): string => `${NO_TAKER_PREFIX} for ${login}: none of their Task Runners is connected and ready`;
-/** The error of a bound workspace call withdrawn because the user's ready Task Runners do not run the claude harness. */
-export const noOwnHarnessReason = (login: string): string => `${NO_TAKER_PREFIX} for ${login}: none of their ready Task Runners runs the claude harness`;
+/** The error of a bound workspace call withdrawn because none of the user's ready Task Runners takes workspace calls, naming what each lacks (view.ts workspaceGap). */
+export const noOwnWorkspaceReason = (v: RemoteView, login: string): string => {
+  const mine = takersIn(v).filter((r) => r.login.toLowerCase() === login.toLowerCase());
+  const needs = mine.flatMap((r) => { const gap = workspaceGap(r.row, v.snapshot.codexWorkspaces); return gap ? [workspaceNeeds(gap, r.row)] : []; });
+  return `${NO_TAKER_PREFIX} for ${login}: none of their ready Task Runners takes pull request or issue work${needs.length ? ` (${[...new Set(needs)].map((x) => `one ${x}`).join("; ")})` : ""}`;
+};
 
 /**
  * Why no taker takes a call `takes` says no to: its user's runners for a bound call; else its tier when a runner would take it on
@@ -293,7 +303,7 @@ export const noOwnHarnessReason = (login: string): string => `${NO_TAKER_PREFIX}
  */
 function whyNoTaker(v: RemoteView, takes: (c: TakerCall) => boolean, c: { prompt_id: string; repos: readonly string[]; step: string; forLogin?: string | null; refs?: readonly ItemRef[]; tier?: Tier; fallbackLogin?: string | null; refusedToken?: number | null; workspace?: boolean }): string {
   if (c.forLogin) {
-    if (c.workspace && takes({ ...c, workspace: false })) return noOwnHarnessReason(c.forLogin);
+    if (c.workspace && takes({ ...c, workspace: false })) return noOwnWorkspaceReason(v, c.forLogin);
     return noOwnRunnerReason(c.forLogin);
   }
   const { tier, ...anyTier } = c;
@@ -343,7 +353,7 @@ export async function sweepTakers(db: Db, nowMs: number = Date.now(), o: { stall
   for (const c of orderedOf(st.queue, nowMs).all) {
     const since = st.marked.get(c.id);
     // Only an item session's turn bound to a login whose runners that would take it (offering its tier, not its refused credential,
-    // and claude on a helper recent enough for workspaces for a workspace session) reported when they are back (a login refresh, a
+    // and taking workspace calls for a workspace session) reported when they are back (a login refresh, a
     // usage hold) waits for that end, and only while it comes before the turn has waited TURN_QUEUE_WAIT_MS in the queue: its
     // give-back check keeps it until then and gives it back at that limit (core-route.ts giveBackCheck).
     // Any other bound call, or a later end, gets the usual wait.

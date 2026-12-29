@@ -146,20 +146,22 @@ test("codex --json output gives the last message, uncached and cached input, the
 });
 
 test("codex runs without a shell or --sandbox, reads through the file tools, and keeps tokens out of its arguments", () => {
-  const args = helper.codexArgs({ model: "gpt-6.2-astra", effort: "high", system: null, server: "https://ac.example", servers: ["build", "items"], files: "http://127.0.0.1:4100/mcp", keepSession: false, toolTimeoutSec: 900 });
+  const args = helper.codexArgs({ model: "gpt-6.2-astra", effort: "high", system: null, server: "https://ac.example", servers: ["build", "items"], files: "http://127.0.0.1:4100/mcp", toolTimeoutSec: 900 });
   const line = args.join(" ");
   assert.deepEqual(args.slice(0, 2), ["exec", "--json"]);
   assert.equal(args.at(-1), "-");
   assert.ok(!args.includes("--ephemeral") && !args.includes("--sandbox") && !args.includes("-s"));
-  assert.match(line, /features=\{shell_tool=false, unified_exec=false/);
+  assert.ok(line.includes("--disable shell_tool") && line.includes("--disable view_image") && line.includes("--disable statsig_gates"));
+  assert.ok(args.includes('approval_policy="never"'), "exec asks for approval by default");
   assert.match(line, /permissions=\{autocraft=\{extends=":read-only", filesystem=\{"\/codex-home"="deny"\}\}\}/);
   assert.match(line, /files=\{url="http:\/\/127\.0\.0\.1:4100\/mcp", bearer_token_env_var="AUTOCRAFT_RUNNER_FILES_TOKEN"/);
-  assert.match(line, /items=\{url="https:\/\/ac\.example\/mcp\/task\/items", bearer_token_env_var="AUTOCRAFT_RUNNER_LEASE_SECRET", default_tools_approval_mode="approve"/);
+  assert.match(line, /items=\{url="https:\/\/ac\.example\/mcp\/task\/items", bearer_token_env_var="AUTOCRAFT_RUNNER_LEASE_SECRET", default_tools_approval_mode="approve", required=true/);
   const thread = "019a8c2e-5b7d-7e31-9a0c-3f4d2b1e6a90";
-  const resumed = helper.codexArgs({ model: "m", effort: "low", system: "Answer as JSON.", server: "https://ac.example", servers: [], files: "http://127.0.0.1:1/mcp", keepSession: true, resumeId: thread, toolTimeoutSec: 60 });
+  const resumed = helper.codexArgs({ model: "m", effort: "low", system: "Answer as JSON.", server: "https://ac.example", servers: [], files: "http://127.0.0.1:1/mcp", resumeId: thread, toolTimeoutSec: 60 });
   assert.deepEqual(resumed.slice(-3), ["resume", thread, "-"]);
+  assert.ok(!helper.codexArgs({ model: "m", effort: "low", system: null, server: "https://ac.example", servers: ["work"], toolTimeoutSec: 60 }).join(" ").includes("AUTOCRAFT_RUNNER_FILES_TOKEN"), "no file tools without mounts");
   assert.ok(resumed.includes('developer_instructions="Answer as JSON."'));
-  assert.throws(() => helper.codexArgs({ model: "m", effort: "low", system: null, server: "s", servers: [], files: "f", keepSession: true, resumeId: "last-review", toolTimeoutSec: 60 }), /thread id/);
+  assert.throws(() => helper.codexArgs({ model: "m", effort: "low", system: null, server: "s", servers: [], files: "f", resumeId: "last-review", toolTimeoutSec: 60 }), /thread id/);
   const c = helper.codexSandbox({ codexBin: "/bin/codex", codexHome: "/cfg/codex-home", codexArgs: args, mounts: [{ host: "/cache/tree", path: "/repo" }, { host: "/cache/fw", path: "/repos/framework" }], env: { AUTOCRAFT_RUNNER_FILES_TOKEN: "files-secret", AUTOCRAFT_RUNNER_LEASE_SECRET: "aclease_secret" } });
   assert.ok(!c.args.join(" ").includes("secret"));
   assert.equal(c.env.CODEX_HOME, "/codex-home");
@@ -287,9 +289,9 @@ test("a run whose MCP server did not start runs once more, unless the check says
   assert.ok(busy.waits[0]! >= 20_000 && busy.started === 2, "a rate refusal's wait is kept before the second start");
 });
 
-test("only audited Codex versions run, and a tool outside the call's MCP servers and view_image fails the call", () => {
-  assert.equal(helper.codexUnaudited("0.170.3"), null);
-  assert.match(helper.codexUnaudited("0.171.0") ?? "", /not a version this helper has audited \(0\.170\.x\)/);
+test("only audited Codex versions run, and a tool outside the call's MCP servers fails the call", () => {
+  assert.equal(helper.codexUnaudited("0.180.3"), null);
+  assert.match(helper.codexUnaudited("0.181.0") ?? "", /not a version this helper has audited \(0\.180\.x\).*npm install -g @openai\/codex@0\.180\.0/);
   assert.match(helper.codexUnaudited("1.0.0-beta") ?? "", /not a version/);
   const servers = ["build", "items"];
   const line = (item: object) => JSON.stringify({ type: "item.started", item: { id: "item_1", ...item } });
@@ -297,16 +299,25 @@ test("only audited Codex versions run, and a tool outside the call's MCP servers
   assert.equal(helper.codexStreamProblem(line({ type: "mcp_tool_call", server: "items", tool: "item" }), servers), null);
   assert.equal(helper.codexStreamProblem(line({ type: "command_execution", command: "cat /codex-home/auth.json" }), servers), "unexpected tool: command_execution");
   assert.equal(helper.codexStreamProblem(line({ type: "mcp_tool_call", server: "github", tool: "get_file" }), servers), "unexpected tool: MCP server github");
-  const rollout = (calls: object[]) => calls.map((payload) => JSON.stringify({ timestamp: "2026-11-19T10:00:00.000Z", type: "response_item", payload })).join("\n");
+  // Codex's own resource tools ask the call's servers; a list of all of them shows as server "codex".
+  assert.equal(helper.codexStreamProblem(line({ type: "mcp_tool_call", server: "codex", tool: "list_mcp_resources" }), servers), null);
+  assert.match(helper.codexStreamProblem(line({ type: "mcp_tool_call", server: "codex", tool: "shell" }), servers) ?? "", /unexpected tool/);
+  // A call Codex answered itself, such as one with broken arguments, is a tool_call.
+  assert.equal(helper.codexStreamProblem(line({ type: "tool_call", tool: "mcp__itemsitem" }), servers), null);
+  assert.equal(helper.codexStreamProblem(line({ type: "tool_call", tool: "view_image" }), servers), "unexpected tool: view_image");
+  const at = "2026-11-19T10:00:00.000Z", end = { timestamp: at, type: "event_msg", payload: { type: "task_complete" } };
+  const rollout = (calls: object[]) => [...calls.map((payload) => ({ timestamp: at, type: "response_item", payload })), end].map((l) => JSON.stringify(l)).join("\n");
   const fine = [
     { type: "message", role: "user", content: [] },
     { type: "function_call", name: "read_file", namespace: "mcp__files__", arguments: "{}", call_id: "c1" },
     { type: "function_call", name: "mcp__items__item", arguments: "{}", call_id: "c2" },
-    { type: "function_call", name: "view_image", arguments: "{}", call_id: "c3" },
+    { type: "function_call", name: "read_mcp_resource", arguments: '{"server":"items","uri":"x"}', call_id: "c3" },
     { type: "function_call_output", call_id: "c1", output: "x" },
   ];
   assert.equal(helper.codexRolloutProblem(rollout(fine), servers), null);
-  assert.deepEqual(helper.codexRolloutTools(rollout(fine)).map((t) => [t.name, t.args, t.resultBytes]), [["Read", "{}", 1], ["mcp__items__item", "{}", null], ["view_image", "{}", null]]);
+  assert.deepEqual(helper.codexRolloutTools(rollout(fine)).map((t) => [t.name, t.args, t.resultBytes]), [["Read", "{}", 1], ["mcp__items__item", "{}", null], ["read_mcp_resource", '{"server":"items","uri":"x"}', null]]);
+  assert.equal(helper.codexRolloutProblem(rollout([{ type: "function_call", name: "read_mcp_resource", arguments: '{"server":"other","uri":"x"}', call_id: "c8" }]), servers), "unexpected tool: read_mcp_resource of MCP server other");
+  assert.equal(helper.codexRolloutProblem(rollout([{ type: "function_call", name: "view_image", arguments: "{}", call_id: "c9" }]), servers), "unexpected tool: view_image");
   assert.equal(helper.codexRolloutProblem(rollout([...fine, { type: "function_call", name: "read_file", arguments: "{}", call_id: "c4" }]), servers), "unexpected tool: read_file");
   assert.equal(helper.codexRolloutProblem(rollout([{ type: "function_call", name: "list_dir", namespace: "mcp__reference__", arguments: "{}", call_id: "c5" }]), servers), "unexpected tool: mcp__reference__list_dir");
   assert.equal(helper.codexRolloutProblem(rollout([{ type: "custom_tool_call", name: "exec", input: "", call_id: "c6" }]), servers), "unexpected tool: custom_tool_call");
@@ -408,9 +419,9 @@ test("macOS runs: the canary verdict, the command line, Codex's paths in the slo
   assert.equal(c.cwd, `${root}/work`);
   assert.equal(c.env.HOME, `${root}/tmp/home`);
   assert.equal(c.env.CLAUDE_CODE_TMPDIR, `${root}/tmp/t`);
-  const args = helper.codexArgs({ model: "m", effort: "low", system: null, server: "s", servers: [], files: "f", keepSession: false, toolTimeoutSec: 60, paths: { work: `${root}/work`, home: `${root}/tmp/home`, codexHome: "/Users/ann/.config/autocraft-runner/codex-home" } });
+  const args = helper.codexArgs({ model: "m", effort: "low", system: null, server: "s", servers: [], files: "f", toolTimeoutSec: 60, paths: { work: `${root}/work`, home: `${root}/tmp/home`, codexHome: `${root}/tmp/codex-home` } });
   const line = args.join(" ");
-  assert.ok(line.includes(`-C ${root}/work`) && line.includes('filesystem={"/Users/ann/.config/autocraft-runner/codex-home"="deny"}') && !line.includes('{"/codex-home"') && !line.includes("/home/sandbox"));
+  assert.ok(line.includes(`-C ${root}/work`) && line.includes('filesystem={"' + root + '/tmp/codex-home"="deny"}') && !line.includes('{"/codex-home"') && !line.includes("/home/sandbox"));
   assert.deepEqual(helper.claudeKeychainItem({ USER: "ann" }), { service: "Claude Code-credentials", account: "ann" });
   assert.match(helper.claudeKeychainItem({ USER: "a b", CLAUDE_CONFIG_DIR: "/Users/ann/.claude-work" }).service, /^Claude Code-credentials-[0-9a-f]{8}$/);
   assert.equal(helper.claudeKeychainItem({ USER: "a b" }).account, "claude-code-user");
@@ -480,7 +491,10 @@ test("a provider's refusal for its usage limit parks until the reset it names, c
   assert.equal(helper.parseRefusal("model error max turns reached", now), null);
 });
 
-test("Codex gets at most its top effort; Claude takes the whole ladder", () => {
+test("a harness gets at most the top effort its model lists", () => {
+  const model = (...e: string[]) => ({ slug: "m", supported_reasoning_levels: e.map((effort) => ({ effort })) });
+  assert.equal(helper.codexMaxEffort(model("low", "medium", "high", "xhigh", "max", "ultra", "persistent")), "max");
+  assert.equal(helper.codexMaxEffort(model("low", "medium", "high", "xhigh")), "xhigh");
   assert.equal(helper.harnessEffort("max", "xhigh"), "xhigh");
   assert.equal(helper.harnessEffort("medium", "xhigh"), "medium");
   assert.equal(helper.harnessEffort("max", "max"), "max");

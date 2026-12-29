@@ -120,7 +120,7 @@ test("with a service token the sandbox's MCP servers are a loopback proxy: its c
       assert.notEqual(mcp.base, f.url);
       assert.match(mcp.base, /^http:\/\/127\.0\.0\.1:\d+$/);
       const config = JSON.stringify(helper.mcpConfig(mcp.base, ["github"], "lease-secret"));
-      const codex = helper.codexArgs({ model: "m", effort: "low", system: null, server: mcp.base, servers: ["github"], files: "http://127.0.0.1:1/mcp", keepSession: false, toolTimeoutSec: 60 }).join(" ");
+      const codex = helper.codexArgs({ model: "m", effort: "low", system: null, server: mcp.base, servers: ["github"], files: "http://127.0.0.1:1/mcp", toolTimeoutSec: 60 }).join(" ");
       for (const c of [config, codex]) { assert.ok(!c.includes(SECRET)); assert.ok(c.includes(mcp.base)); }
 
       const url = `${mcp.base}${helper.ROUTES.mcp}/github`;
