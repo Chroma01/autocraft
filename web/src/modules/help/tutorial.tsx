@@ -64,7 +64,7 @@ type Harness = "linux" | "mac" | "codex";
 const HARNESS: Record<Harness, string> = {
   linux: "autocraft harness claude --config-dir",
   mac: "autocraft harness claude --keychain",
-  codex: "autocraft harness codex\n# on a machine without a browser: autocraft harness codex --device-auth",
+  codex: "autocraft harness codex\n\n# on a machine without a browser\nautocraft harness codex --device-auth",
 };
 
 function RunnerStep({ done }: { done?: boolean }) {
