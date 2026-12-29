@@ -96,6 +96,14 @@ export async function liveTasksMany(db: Db, items: ItemKey[]): Promise<Map<strin
   return out;
 }
 
+/** The tasks of `repos` in `state`, oldest first, up to `limit`, as full rows (TASK_COLS); tasksOfRows makes them Tasks. */
+export const tasksInStateQuery = (db: Db, repos: readonly string[], state: TaskState, limit: number) =>
+  queryDb(db).k.selectFrom("tasks").select(TASK_COLS).where(kx.inList(db, "repo", [...repos])).where("state", "=", state)
+    .orderBy("created_at").orderBy("id").limit(limit);
+
+/** Task rows (TASK_COLS, as tasksInStateQuery and liveTasksQuery select them) as Tasks, in row order. */
+export const tasksOfRows = (rows: readonly unknown[]): Task[] => rows.map((r) => taskOf(r as TaskDbRow));
+
 /** The live tasks of `pairs`, oldest first (liveTasksMany's statement). */
 export const liveTasksQuery = (db: Db, pairs: readonly (readonly [string, number])[]) =>
   queryDb(db).k.selectFrom("tasks").select(TASK_COLS).where(kx.refIn(db, "tasks", pairs)).where("state", "in", ["queued", "running"]).orderBy("id");
