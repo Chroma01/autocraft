@@ -1,6 +1,6 @@
 // The Stats page: the headline of the last 7 or 30 days, the item numbers (open items by label, what AutoCraft carried to done,
 // closes per hour, each repo), the work of the last 7 days from tasks, the inference cost, and the model calls per step folded
-// under Details. Everyone reads it; costs are staff only.
+// under Details. Everyone reads it; costs need write access to a tracked repo.
 import { t } from "../../../../src/i18n/index.ts";
 import { useQuery } from "../../api/client";
 import { Pending } from "../../ui/atoms/Pending";
@@ -8,6 +8,7 @@ import { costText, num } from "../../lib/format";
 import { useUser } from "../../shell/UserContext";
 import { CostBlock, StatsDetails } from "./cost";
 import { Overview } from "./views";
+import { holdsCredentials } from "../../registry/permissions";
 
 function TasksBlock() {
   const { data: s, error } = useQuery("v2:stats", (a) => a.v2.stats());
@@ -45,7 +46,7 @@ function TasksBlock() {
 }
 
 export function StatsView() {
-  const staff = useUser().role !== "viewer";
+  const staff = holdsCredentials(useUser());
   return (
     <Overview>
       <TasksBlock />

@@ -1,5 +1,4 @@
 // What may merge into which base: the default branch only.
-import { dropCachedDiff } from "../task/review/diff.ts";
 import { applyLocal, loadRepos } from "../data/mirror/index.ts";
 import type { Db } from "../db/index.ts";
 
@@ -14,10 +13,11 @@ export async function baseRefusal(db: Db, repo: string, liveBase: string): Promi
 }
 
 /**
- * A live read found the PR on another base than the mirror holds: the mirror takes the live base and the cached diff of the
- * old base is dropped. `keepDiff`: the cached diff was just read against the live base (a review's own read), so it stays.
+ * A live read at `head` found the PR on the base branch `to` where the mirror had `from`: the mirror takes it, unless it holds another
+ * than `from` by now (a retarget read since). With the base, the item's read time moves forward to `startedAt`, when that live read
+ * started, so a sync read that started before it and is saved later is dropped whole, as saveItems drops any older read, and does not
+ * bring `from` back.
  */
-export async function recordLiveBase(db: Db, repo: string, number: number, head: string, liveBase: string, o: { by?: string; keepDiff?: boolean } = {}): Promise<void> {
-  if (!o.keepDiff) dropCachedDiff(repo, number, head);
-  await applyLocal(db, [{ kind: "base", repo, number, baseRef: liveBase, head, keepDiff: o.keepDiff, ...(o.by ? { by: o.by } : {}) }]);
+export async function recordLiveBase(db: Db, item: { repo: string; number: number }, head: string, { from, to }: { from: string; to: string }, startedAt: Date): Promise<void> {
+  await applyLocal(db, [{ kind: "base", repo: item.repo, number: item.number, baseRef: to, from, head, by: "github", readAt: startedAt.toISOString().replace(/\.\d+Z$/, "Z") }]);
 }

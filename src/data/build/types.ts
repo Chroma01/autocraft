@@ -13,7 +13,7 @@ import type { RefKey } from "../mirror/types.ts";
 export type Ref = RefKey;
 export type HiddenRepos = string[] & { visible?: string[] };
 /** Which rows a viewer may see: hidden repos are filtered out, and only staff read logs and patches. */
-export type ViewScope = { hiddenRepos: HiddenRepos; staff: boolean };
+export type ViewScope = { hiddenRepos: HiddenRepos; /** Repos whose private steps a reader without `staff` sees too. */ privateIn?: string[]; staff: boolean };
 /** A list of ids, or an id subquery from a module's `fragments.ts`. */
 export type IdSource = number[] | SelectQueryBuilder<any, any, { id: number }>;
 export type RefSource = KeySource;
@@ -33,6 +33,15 @@ export const WARM_STEP = "warm";
 export const BUILD_CHECK_STEP = "ci-build-test";
 /** The step of AutoCraft CI's build tasks (src/autoci): a repo's CI on a PR or default-branch head. */
 export const AUTOCRAFT_CI_STEP = "autocraft-ci";
+/** The merge train's check of a car's tip (src/train/car-check.ts). */
+export const CAR_CHECK_STEP = "car-check";
+/** The same check's look at the commit that the car stands on: what was wrong there already is not the car's. */
+export const CAR_BASE_STEP = "car-check-base";
+/** Behind all work that a person waits for, as the builds of pull requests are: the train goes on without the check. */
+export const CAR_PRIORITY = -5;
+/** The gate's lint of a commit that conflict resolutions are made onto, without any of them (src/task/build-check.ts baseLint). It belongs to no item. */
+export const LINT_BASE_STEP = "gate-lint-base";
+export const CAR_STEPS: readonly string[] = [CAR_CHECK_STEP, CAR_BASE_STEP, LINT_BASE_STEP];
 /** An environment is online when it called within this long. */
 export const ONLINE_MS = 60_000;
 /** A private task's wait while no confidential environment can take it. */
@@ -148,8 +157,19 @@ export type ClaimInputs = {
   env: EnvRecord | null; running: number; candidates: TaskRecord[]; otherEnvs: EnvRecord[]; sizings: Map<string, RepoSizing>; warm: Map<string, WarmFacts>;
   startedRefs: Set<Ref>; batches: Map<number, BatchByTask>; repinMovers: Map<number, number[]>; tracked: Map<string, TrackedRepo>;
   pendingUpdate: UpdateSpec | null;
+  /** With the claim's look for them: the open tasks whose worker stopped answering (loadStaleTasks), to lose before a pick. */
+  stale?: number[];
 };
-export type EnvPassState = { envs: EnvRecord[]; tasks: Map<string, EnvTasks>; reservations: { node: string; cpuM: number; memBytes: number }[] };
+/** The toolchain image whose warm facts a warm writer's claim reads (loadClaimInputs). */
+export type WarmImage = { version: string; rev: number; image: string | null };
+/**
+ * `runs`: every pod run, placed on a node or not, with its current pod and what it reserved (limits null on runs of before
+ * they were stored), so the quota can count the share a run holds beyond its current pod (src/build/launcher.ts readView).
+ */
+export type EnvPassState = {
+  envs: EnvRecord[]; tasks: Map<string, EnvTasks>; reservations: { node: string; cpuM: number; memBytes: number }[];
+  runs: { envId: string; pod: string | null; cpuM: number; memBytes: number; limCpuM: number | null; limMemBytes: number | null }[];
+};
 /** `step`: the step of the newest chunk read (null without one). */
 export type LogTail = { text: string; bytes: number; truncated: boolean; step: string | null };
 
@@ -191,15 +211,19 @@ export type WarmNote = { warm: string | null; warmCommit: string | null };
 export type WorkspaceRequest = { repo: string; baseSha: string; envId: string; app?: string | null; limits?: { deadlineSec?: number }; owner: string | null; ciCheckout: boolean; toolchain: string };
 export type WorkspaceMove = { id: number; from: WorkspaceStateName[]; to: WorkspaceStateName; set?: Partial<Omit<WorkspaceRow, "id">> };
 export type WorkspaceSource = { ids: number[] } | { env: string; states: WorkspaceStateName[] } | { remoteCallIds: number[] } | { idsFrom: SelectQueryBuilder<any, any, { id: number }> };
-/** `running`: calls in `running` state within their deadline. `background`: the done shell, shell_status and shell_kill calls since the pod was created, with the bookkeeping of `result.acct`. */
+/**
+ * `running`: calls in `running` state within their deadline. `background`: the done shell, shell_status and shell_kill calls since the pod
+ * was created, with the bookkeeping of `result.acct` (`later` 1: the command's build pod is made later, while it waits in line).
+ */
 export type CallActivity = {
   running: { id: number; tool: string; deadlineAt: string }[];
-  background: { id: number; tool: string; startedAt: string | null; finishedAt: string | null; bg: number | null; limit: number | null; ref: number | null; ended: number | null }[];
+  background: { id: number; tool: string; startedAt: string | null; finishedAt: string | null; bg: number | null; limit: number | null; ref: number | null; ended: number | null; later: number | null }[];
 };
 /** `queuedSince`: per workspace whose bound calls are all queued, when the latest of them went into the queue (ms). */
 export type WorkspacePass = { rows: WorkspaceRow[]; calls: Map<number, CallActivity>; bound: Map<number, "queued" | "leased">; queuedSince: Map<number, number> };
 /** A call bound to a workspace while it is queued or leased; `queuedSince` (ms) while it is queued. */
-export type BoundCall = { id: number; state: "queued" | "leased"; alone: boolean; queuedSince: number | null };
+/** A live call bound to a workspace; `leasedSince` (ms): when a Task Runner leased it, for a leased one. */
+export type BoundCall = { id: number; state: "queued" | "leased"; alone: boolean; queuedSince: number | null; leasedSince?: number | null };
 /** `agent_login`, `progress` and `parent_id` are set only by the MCP Connector's workspace tools. */
 export type NewWorkspaceCall = Omit<WorkspaceCallRow, "id" | "agent_login" | "progress" | "parent_id" | "held_by"> & { agent_login?: string | null; progress?: string | null; parent_id?: number | null; held_by?: string | null };
 /** `parentId`: the rows a build ran (src/build/agent-workspaces.ts). */

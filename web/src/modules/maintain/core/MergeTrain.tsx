@@ -8,7 +8,7 @@ import { t } from "../../../../../src/i18n/index.ts";
 import type { CarLanding, QueueCarShape, QueueEntryShape, QueueResponse, QueueWaitShape } from "../../../api/v2";
 import type { ItemState } from "../../../api/types";
 import { clock, day } from "../../../lib/format";
-import { itemPath } from "../../../lib/links";
+import { itemPath, repoLabel } from "../../../lib/links";
 import { useNow } from "../../../lib/useNow";
 import { useUser } from "../../../shell/UserContext";
 import { useScope } from "../../../api/scope";
@@ -90,6 +90,8 @@ function When({ l, now, none }: { l: CarLanding | null; now: number; none: strin
 /** What a car waits on, in one line. */
 function carLine(c: QueueCarShape): string {
   const l = c.lands;
+  // The row says at its end that the car does not land.
+  if (c.wait.kind === "held") return c.wait.why ? c.wait.why[0]!.toUpperCase() + c.wait.why.slice(1) : t("Passed");
   if (l?.via && l.last) return t("Waits on {name} (~{time}), then {last}", { name: l.via.name, time: clock(l.via.at), last: l.last });
   if (c.phase === "green") return t("Green; lands on the next pass");
   if (!l && !RED.has(c.phase)) return t("Built on a red car; waits for it to be fixed or split");
@@ -102,6 +104,7 @@ function nextLine(w: QueueWaitShape | null, leaves: string | null, running: numb
     : w.kind === "now" ? t("leaves on the next pass")
     : w.kind === "quiet" || w.kind === "hold" ? t("waiting for more PRs")
     : w.kind === "pace" ? t("paced after the last car")
+    : w.kind === "publish" ? t("cars did not publish")
     : w.kind === "slots" ? (running === 1 ? t("every CI run in use") : t("every CI run in use ({n} cars)", { n: running }))
     : t("waiting for the cars ahead");
   return [leaves ? t("Leaves ~{time}", { time: clock(leaves) }) : null, why].filter(Boolean).join(", ");
@@ -189,7 +192,7 @@ function RepoTrain({ r, keep, filtering, now, showName }: { r: Repo; keep: (e: Q
   return (
     <section aria-label={t("Merge train of {repo}", { repo: r.repo })} className="flex flex-col gap-2">
       <h2 className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
-        {showName && <span className="text-sm font-semibold">{r.repo}</span>}
+        {showName && <span className="text-sm font-semibold">{repoLabel(r.repo)}</span>}
         <span className="num text-xs text-ink/60">{summary}{red > 0 && <span className="text-bad"> · {red === 1 ? t("1 car red") : t("{n} cars red", { n: red })}</span>}</span>
       </h2>
       <ol aria-label={t("Cars of {repo}, the next to land first", { repo: r.repo })} className="divide-y divide-line overflow-hidden rounded border border-line bg-panel">
@@ -240,7 +243,7 @@ function RepoTrain({ r, keep, filtering, now, showName }: { r: Repo; keep: (e: Q
 }
 
 /**
- * The trains of every repo with something queued, with the filters above them. Filters live in the URL so a link keeps them. With
+ * The merge trains of every repo with something queued, with the filters above them. Filters live in the URL so a link keeps them. With
  * nothing queued it shows that and Add: the toolbar keeps one shape, so Add is the same element before and after a PR is queued
  * (its reply and the overlay's return focus survive the reload).
  */
@@ -274,8 +277,8 @@ export function MergeTrains({ repos, onAdded }: { repos: Repo[]; onAdded: () => 
         {any && picker && (
           <Select size="sm" aria-label={t("Repo")} value={repo} onChange={(e) => set("repo", e.target.value)}>
             {!pick && <option value="">{t("All repos")}</option>}
-            {queued.map((r) => <option key={r.repo} value={r.repo}>{r.repo}</option>)}
-            {repo && !queued.some((r) => r.repo === repo) && <option value={repo}>{repo}</option>}
+            {queued.map((r) => <option key={r.repo} value={r.repo}>{repoLabel(r.repo)}</option>)}
+            {repo && !queued.some((r) => r.repo === repo) && <option value={repo}>{repoLabel(repo)}</option>}
           </Select>
         )}
         {any && <div className="min-w-[12rem] flex-1"><SearchField label={t("Find a PR")} placeholder={t("Title, number or login")} value={q} onChange={(v) => set("q", v)} /></div>}

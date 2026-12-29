@@ -6,12 +6,12 @@ import { headlineFacts, taskStats } from "../../../data/views/funnel.ts";
 import type { TaskKind } from "../../../task/contract.ts";
 import type { Req } from "../../types.ts";
 import { HttpError } from "../../server/util.ts";
-import { canSeeInternals } from "../staff.ts";
 import { stepTitle } from "../step-title.ts";
 import { hiddenRepos, visibleRepos } from "../visible.ts";
 import type { Db } from "../../../db/index.ts";
 import { reader } from "./common.ts";
 import type { CostResponse, HeadlineResponse, RatesResponse, SpendTotals, StatsResponse } from "./shapes.ts";
+import { hiddenInternals, isWriter } from "../visible.ts";
 
 const DAYS = 7;
 const DAY_MS = 86_400_000;
@@ -57,13 +57,13 @@ const bySpend = (a: SpendTotals, b: SpendTotals) => b.usd - a.usd || b.calls - a
 
 /** Spend of the model calls that ended in the last `days` UTC days (today included), over the repos the reader sees. */
 export async function cost(db: Db, req: Req): Promise<CostResponse> {
-  if (!canSeeInternals(req)) throw new HttpError(403, "operators and maintainers only");
+  if (!await isWriter(db, req)) throw new HttpError(403, "spend needs write access to a tracked repo");
   const days = Number(req.query.get("days") ?? DAYS);
   if (!(COST_PERIODS as readonly number[]).includes(days)) throw new HttpError(400, `days must be one of ${COST_PERIODS.join(", ")}`);
   const now = Date.now();
   const start = periodStart(now, days);
   const from = new Date(start).toISOString();
-  const s = await loadCallSpend(db, { from, vis: { hidden: await hiddenRepos(db, req), staff: true } });
+  const s = await loadCallSpend(db, { from, vis: { hidden: await hiddenInternals(db, req), staff: true } });
 
   const perDay = Array.from({ length: days }, (_, i) => ({ day: new Date(start + i * DAY_MS).toISOString().slice(0, 10), usd: 0, calls: 0, models: [] as { model: string; usd: number }[], steps: [] as { step: string; usd: number }[] }));
   const dayAt = new Map(perDay.map((d) => [d.day, d]));

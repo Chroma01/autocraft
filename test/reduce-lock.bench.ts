@@ -9,7 +9,7 @@ import { reduceItem, recheckItem, REDUCE_DEPS, type ReduceDeps } from "../src/it
 import { T0, T1, world } from "./world-db.ts";
 
 const w = await (await world()).repo();
-installFactsDeps({ sensitive: async () => [] });
+installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }) });
 for (const n of [1, 2, 3]) {
   await w.pr(n);
   await w.db.prepare("UPDATE items SET base_ref = 'main' WHERE repo = 'app' AND number = ?").run(n);
@@ -46,7 +46,7 @@ w.db.observe((e) => {
   const s = e.site.replace(/\(?file:\S*\/(?=src\/)/, "").replace(/\)$/, "");
   sites.set(s, (sites.get(s) ?? 0) + 1);
 }, { sites: true });
-const deps: Partial<ReduceDeps> = { lockItemRow: async (db, item) => { if (db.inTransaction("write")) inside = true; return REDUCE_DEPS.lockItemRow(db, item); }, emit: async () => {} };
+const deps: Partial<ReduceDeps> = { lockItemRowApplied: async (db, item, key) => { if (db.inTransaction("write")) inside = true; return REDUCE_DEPS.lockItemRowApplied(db, item, key); }, emit: async () => {} };
 
 async function measure(name: string, run: () => Promise<unknown>) {
   trips = 0; holdMs = 0; sites.clear();

@@ -1,5 +1,6 @@
 import type { Selectable } from "kysely";
 import type { HiddenRepos } from "../control/types.ts";
+import type { SensitiveStored } from "../item/sensitive.ts";
 import type { DB } from "../../db/types.ts";
 import type { ItemShown } from "../../../web/src/api/types.ts";
 
@@ -19,8 +20,8 @@ type Pick2<K extends keyof ItemRowAll> = Pick<ItemRowAll, K>;
 export type ItemRef = Pick2<"repo" | "number" | "kind" | "state">;
 export type ItemLabels = ItemRef & Pick2<"url" | "labels">;
 export type ItemCard = ItemRef & Pick2<"title" | "url" | "author" | "author_type" | "labels" | "assignees" | "comments_count" | "is_draft" | "created_at" | "updated_at" | "closed_at" | "merged_at" | "merged_by" | "state_reason">;
-export type ItemPr = ItemRef & Pick2<"author" | "author_id" | "author_type" | "assignees" | "is_draft" | "updated_at" | "additions" | "deletions" | "changed_files" | "head_oid" | "head_ref" | "head_repo" | "base_ref" | "mergeable" | "maintainer_can_modify" | "review_decision" | "ci_state" | "closing_issues" | "closed_at" | "merged_at">;
-export type ItemText = ItemCard & Pick2<"body" | "author_id" | "author_association" | "additions" | "deletions" | "changed_files" | "closing_issues" | "text_refs" | "head_oid" | "embed_hash" | "class_hash" | "class_scheme">;
+export type ItemPr = ItemRef & Pick2<"author" | "author_id" | "author_type" | "assignees" | "is_draft" | "created_at" | "updated_at" | "additions" | "deletions" | "changed_files" | "head_oid" | "head_ref" | "head_repo" | "base_ref" | "mergeable" | "maintainer_can_modify" | "review_decision" | "ci_state" | "closing_issues" | "closed_at" | "merged_at">;
+export type ItemText = ItemCard & Pick2<"body" | "author_id" | "author_association" | "additions" | "deletions" | "changed_files" | "closing_issues" | "text_refs" | "head_oid" | "base_ref" | "embed_hash" | "class_hash" | "class_scheme">;
 /** Every column of `items` (no `fts`). */
 export type ItemFull = Omit<ItemRowAll, "jev_failed_hash">;
 export type ItemOf<P extends ItemPreset> = P extends "ref" ? ItemRef : P extends "labels" ? ItemLabels : P extends "card" ? ItemCard : P extends "pr" ? ItemPr : P extends "text" ? ItemText : ItemFull;
@@ -43,10 +44,15 @@ export type ItemFilter = {
 export type PrChecksRow = Omit<Selectable<DB["pr_checks"]>, "merge_state" | "rerun_at" | "ci_started_at"> & { merge_state?: string | null; rerun_at?: string | null; ci_started_at?: string | null };
 /** A checks row whose `checks` text is null when the loader was asked to read it only for a failing PR and `overall` is not "failure". */
 export type PrChecksView = Omit<PrChecksRow, "checks"> & { checks: string | null };
-export type PrMirror = { item: ItemOf<"pr">; checks: PrChecksView | null };
+/** `sensitive`: what is stored of the PR's sensitive-content check (sensitive_answers), read in the same statement. */
+export type PrMirror = { item: ItemOf<"pr">; checks: PrChecksView | null; sensitive: SensitiveStored };
 export type OpenPrRow = { repo: string; number: number; author: string | null; closing_issues: string | null; text_refs: string | null; title?: string | null; body?: string | null };
-/** PR counts of one account under a login (`author_id` null for rows mirrored before ids were stored); `repos` are the repos of those PRs. */
-export type AuthorHistory = { login: string; author_id: number | null; merged: number; closed: number; open: number; lastMerge: string | null; repos: string[] };
+/**
+ * PR counts of one account under a login (`author_id` null for rows mirrored before ids were stored); `repos` are the repos of those
+ * PRs. `merged` counts the merges a person was behind; `ruleMerged` the merges AutoCraft made on the automatic merge rule's approval
+ * alone, which count as neither merged nor closed.
+ */
+export type AuthorHistory = { login: string; author_id: number | null; merged: number; ruleMerged: number; closed: number; open: number; lastMerge: string | null; repos: string[] };
 /** `score`: lower is better. `snippets` holds the title and body snippets that contain a match. */
 export type ItemHit = { ref: RefKey; score?: number; snippets?: string[] };
 export type CommentHit = { ref: RefKey; id: string; author: string | null; score?: number; snippet?: string };
@@ -76,7 +82,12 @@ export type DiffFactsKey = { ref: RefKey; head: string };
 export type RepoCiSignals = { known: boolean; noCi: boolean };
 
 export type RepoRow = Selectable<DB["repos"]>;
-export type RepoMeta = { name: string; owner: string; visibility?: string | null; default_branch?: string | null; open_prs?: number | null; open_issues?: number | null };
+/**
+ * A repo as GitHub answered for it: its current `owner` and `name`, and its id. `key` is the row a read by name asked about, when it
+ * was one (GitHub follows a rename or transfer and answers with the repo's current owner and name).
+ */
+export type RepoSeen = { key?: string; owner: string; name: string; github_id?: number | null };
+export type RepoMeta = RepoSeen & { visibility?: string | null; default_branch?: string | null; open_prs?: number | null; open_issues?: number | null };
 export type SyncPlan = { repos: Map<string, RepoRow>; synced: Set<string>; broken: Set<string>; /** Every repo with a failure on record. */ failing: Set<string>; state: SyncState };
 
 /** The one `sync_state` row. */
@@ -93,8 +104,28 @@ export type LocalPatch =
   | { kind: "merged"; repo: string; number: number; at: string }
   | { kind: "state"; repo: string; number: number; state: "CLOSED" | "MERGED"; at?: string }
   /** `stage` is the log row of the label write (`planner.addStageEvents`), written in the same transaction. */
-  | { kind: "labels"; repo: string; number: number; labels: string[]; stage?: { at: string; actor: string | null; note: string | null } }
-  | { kind: "base"; repo: string; number: number; baseRef: string; by?: string; head: string; keepDiff?: boolean }
+  /**
+   * `updatedAt`: GitHub's update time of the item before (`before`, read live just before the write) and after (`after`, from the
+   * write's answer) AutoCraft's own label write. The mirror takes `after` only when it already held the item at `before` or later,
+   * so a change by someone else between the mirror's read and that live read is not marked as stored. The caller gives it only
+   * when the write's answer shows no change of the labels but ours (src/labels/github.ts): a label change by someone else between
+   * the live read and the write leaves the item's update time, so the next poll reads it. Another kind of change in that short
+   * window (a comment, an edit) cannot be told from ours: `after` covers it, and the poll, that person's own webhook delivery or
+   * the item's next change closes it.
+   */
+  | { kind: "labels"; repo: string; number: number; labels: string[]; stage?: { at: string; actor: string | null; note: string | null }; updatedAt?: { before: string; after: string } }
+  /**
+   * The assignees AutoCraft's own assignment left (src/github/claim.ts), with GitHub's update time before and after it under the
+   * same rule as `labels`: the caller gives `updatedAt` only when the write's answer shows no change of the assignees but ours.
+   */
+  | { kind: "assignees"; repo: string; number: number; assignees: string[]; updatedAt?: { before: string; after: string } }
+  /**
+   * A comment AutoCraft posted or edited itself, as GitHub answered the write (src/prstatus/write.ts). `created`: a new comment,
+   * which adds one to the item's comment count and takes the item's update time from `before` to `after` (the comment's time)
+   * under the same rule as `labels`; neither moves when the mirror did not hold the item at `before`. An edit writes the row alone.
+   */
+  | { kind: "comment"; repo: string; number: number; comment: CommentInsert; created: boolean; updatedAt?: { before: string; after: string } }
+  | { kind: "base"; repo: string; number: number; baseRef: string; /** Written only while the mirror holds this base. */ from?: string; by?: string; head: string; keepDiff?: boolean; /** When the live GitHub read that found this base started: the item's read time moves forward to it with the base, so a read that began before it does not bring the old base back (saveItems). */ readAt?: string }
   | { kind: "live"; repo: string; number: number; pr: LivePr; at: string };
 
 export type CommentInsert = Selectable<DB["comments"]>;
@@ -103,8 +134,23 @@ export type ItemRowInput = ItemFull;
 /** The item columns the hash functions read. */
 export type HashFields = Pick<ItemFull, "repo" | "number" | "kind" | "title" | "body" | "additions" | "deletions" | "changed_files" | "author_association">;
 export type ItemHashes = { embed_hash: string | null; class_hash: string | null; class_scheme: string | null };
-export type ItemEntry = { repo: string; kind: ItemKind; detail: "full" | "light"; row: ItemRowInput; comments: CommentInsert[]; readAt?: string };
-export type SaveItemsOptions = { readAt: string; force?: boolean; advanceOrgHighWater?: string };
+export type ItemEntry = { repo: string; kind: ItemKind; detail: "full" | "light"; row: ItemRowInput; comments: CommentInsert[]; readAt?: string; /** SaveItemsOptions' `force`, for this item alone. */ force?: boolean };
+/** `gates`: readings of PRs' writer opinions to store with the items (saveGates' rule). */
+export type SaveItemsOptions = { readAt: string; force?: boolean; advanceOrgHighWater?: string; gates?: readonly GateRead[] };
+/** What saveItems changed, for the item core (src/mirror-events.ts) and the author bindings after it (bindAuthors). */
+export type SavedItems = {
+  stored: number;
+  /** Each page item's stored row before the write; absent when the mirror did not hold it. */
+  before: Map<RefKey, Record<string, unknown>>;
+  /** Each page item's stored row after the write: the row written, or the stored one when nothing was written. */
+  after: Map<RefKey, Record<string, unknown>>;
+  /** Items written with their comments: the comment ids stored before, and the comments stored after. */
+  comments: Map<RefKey, { before: string[]; after: { id: string; author: string | null; created_at: string | null }[] }>;
+  /** Each PR given a reading of its writer opinions: the stored reading before and after. */
+  gates: Map<RefKey, { before: Gate | null; after: Gate | null }>;
+  /** The logins of the page's rows, written or unchanged (not those of an older read), with their account ids, for bindAuthors. */
+  authors: Map<string, number>;
+};
 
 /** One head of a poll with its state classified by the caller; `failing` and `checks` are JSON text. */
 export type MainHead = { repo: string; sha: string; branch: string; state: string; failing: string; checks: string; committed_at: string | null; headline: string | null };
@@ -140,8 +186,11 @@ export type ReleaseAssetIn = {
 };
 /** One repo's reading with every decision made: `gone` are the stored assets GitHub no longer lists; `app` is null when no counted release is left. */
 export type ReleaseReading = { repo: string; assets: ReleaseAssetIn[]; gone: number[]; app: { name: string; stars: number } | null };
-/** `updatedAt` is an asset's last stored read: an image whose registry read fails keeps its row, so its `updatedAt` stays at the last good read. */
-export type ReleaseState = { assets: Map<number, { downloads: number; repo: string; updatedAt: string }>; lastRead: Map<string, string>; lastStars: Map<string, number> };
+/** `updatedAt` is an asset's last stored read: an image whose registry read fails keeps its rows, so their `updatedAt` stays at the last good read. */
+export type ReleaseState = {
+  assets: Map<number, { downloads: number; repo: string; updatedAt: string; name: string; releaseId: number; prerelease: number }>;
+  lastRead: Map<string, string>; lastStars: Map<string, number>;
+};
 export type DownloadAsset = {
   asset_id: number; repo: string; tag: string; release_id: number; published_at: string | null; prerelease: number; platform: string | null; processor: string | null;
   format: string | null; downloads: number; first_seen: string; gone_at: string | null;

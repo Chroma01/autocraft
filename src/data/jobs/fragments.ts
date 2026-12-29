@@ -31,6 +31,16 @@ export const liveJobOfFinding = (db: Db, eb: kx.AnyEb, steps: string[], repoRef:
 export const jobEnded = (eb: kx.AnyEb, jobIdRef: kx.Ex): AliasableExpression<SqlBool> =>
   eb.exists(kx.schemaEb(eb).selectFrom("main.jobs as je").select(one(eb)).where("je.id", "=", kx.exprOf(eb, jobIdRef)).where("je.state", "in", ENDED));
 
+/**
+ * The job in `jobIdRef` is a core task job (step `task`) that ended, and the item task it ran (its params' `task`) is no longer
+ * queued or running: no later job of that task comes back for what it left.
+ */
+export const endedTaskJob = (db: Db, eb: kx.AnyEb, jobIdRef: kx.Ex): AliasableExpression<SqlBool> => {
+  const t = kx.schemaEb(eb);
+  return eb.exists(t.selectFrom("main.jobs as jt").select(one(eb)).where("jt.id", "=", kx.exprOf(eb, jobIdRef)).where("jt.step", "=", "task").where("jt.state", "in", ENDED)
+    .where((e) => e.not(e.exists(t.selectFrom("main.tasks as tt").select(one(eb)).where("tt.id", "=", kx.jsonNum(db, "jt.params", "$.task") as any).where("tt.state", "in", ["queued", "running"])))));
+};
+
 /** The job in `jobIdRef` is of the approved lane: a person started or approved the PR it works on (src/runner/concurrency.ts). */
 export const approvedLaneJob = (db: Db, eb: kx.AnyEb, jobIdRef: kx.Ex): AliasableExpression<SqlBool> =>
   eb.exists(kx.schemaEb(eb).selectFrom("main.jobs as ja").select(one(eb)).where("ja.id", "=", kx.exprOf(eb, jobIdRef)).where((e) => approvedOf(db, e, "ja.params")));
@@ -79,8 +89,14 @@ export const earlierRunCall = (db: Db, eb: kx.AnyEb): AliasableExpression<SqlBoo
 export const itemsSumSince = (eb: kx.AnyEb, step: string, sinceRef: kx.Ex): Expression<number> =>
   kx.schemaEb(eb).selectFrom("main.jobs as js").select((e) => e.fn.coalesce(e.fn.sum<number>("js.items"), e.lit(0)).as("n")).where("js.step", "=", step).where("js.started_at", ">=", kx.exprOf(eb, sinceRef)) as unknown as Expression<number>;
 
-/** Error text of jobs a runner stop or restart ended without resuming them; the planner does not count them as failures. */
+/** Error text of jobs a runner stop or restart ended without resuming them; the planner does not count them as failures. A restart's end past the crash limit is RUNNER_CRASH_LIMIT instead, which it does count. */
 export const RUNNER_STOPPED = "The runner stopped while this job ran; start it again if needed.";
+/**
+ * Error text of a job whose crash resume recovery refused at MAX_RESUMES (src/runner/resuming.ts): its runner crashed or its lease ran
+ * out, after resumes from such ends or from a lost database connection. Unlike
+ * RUNNER_STOPPED it counts as the step's failure, and it warns until an operator acknowledges it (loadDeadlineStops).
+ */
+export const RUNNER_CRASH_LIMIT = "This job ended uncleanly (a crash, a lost lease or database connection) more often than a job may resume from; it is not resumed again: start it again if needed.";
 /** Error text of a job whose run found saved state newer than its build and that could not be handed over (src/runner/lifecycle.ts endJob); like RUNNER_STOPPED, the planner does not count it as a failure. */
 export const NEWER_STATE_FAILED = "The job's saved state is newer than this build, and it could not be queued for a newer one; start it again if needed.";
 /** The summary prefix of a job that ended waiting for the GitHub write budget (src/runner/exec.ts): it says nothing about its items, so it neither counts as a failure nor ends a failure streak. */

@@ -9,10 +9,17 @@ import { SectionTitle } from "./SectionTitle";
 type Alt = { key: string; label: string; text: string };
 type Step = { label: string; alts: Alt[] };
 
+/** Downloads the `autocraft` command into ~/.local/bin; `then` runs after it. */
+export const installCommand = (origin: string, then: string) => `mkdir -p ~/.local/bin && curl -fsSL ${origin}/mcp/autocraft.mjs -o ~/.local/bin/autocraft && chmod +x ~/.local/bin/autocraft && ~/.local/bin/autocraft ${then}`;
+
+/** Stores a Task Runner's credential (shown once by Add Task Runner) for `origin`. The credential is pasted when the command waits for input, so it stays out of shell history and the process list. */
+export const loginCommand = (origin: string) => `autocraft login ${origin} --stdin --runner`;
+
 /** A Task Runner's setup, one command per step (or one per alternative); `origin` is this dashboard. The same for everyone, always. */
 const steps = (origin: string): Step[] => [
-  // `setup` asks before installing what is missing (bubblewrap, git, tar, the AppArmor rule, Claude Code), then logs in.
-  { label: "Install and set up, then approve the code here", alts: [{ key: "", label: "", text: `mkdir -p ~/.local/bin && curl -fsSL ${origin}/mcp/autocraft.mjs -o ~/.local/bin/autocraft && chmod +x ~/.local/bin/autocraft && ~/.local/bin/autocraft setup ${origin}` }] },
+  // `setup` asks before installing what is missing (bubblewrap, git, tar, the AppArmor rule, Claude Code).
+  { label: "Install and set up", alts: [{ key: "", label: "", text: installCommand(origin, "setup") }] },
+  { label: "Log in with this command, then paste the credential Add Task Runner shows you once", alts: [{ key: "", label: "", text: loginCommand(origin) }] },
   {
     label: "Harness, if setup did not pick one",
     alts: [
@@ -58,7 +65,7 @@ export function RunnerSetup({ className }: { className?: string }) {
   );
 }
 
-/** The setup guide as a block of its own, below the Task Runners: the same for everyone, always. */
+/** The setup guide as a block of its own (the Connect page's Setup guide view): the same for everyone, always. */
 export function RunnerGuide() {
   return (
     <Block dense flush className="mt-4" title={<SectionTitle icon={ListNumbersIcon}>Set up a Task Runner</SectionTitle>}>

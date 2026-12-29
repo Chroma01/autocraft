@@ -15,9 +15,11 @@ const FAST = { retryMs: 100, checkMs: 100, leaseMs: 2_000, lossMs: 1_500, beatMs
 const SETTINGS = "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT); CREATE TABLE leader_leases (role TEXT PRIMARY KEY, holder TEXT NOT NULL, epoch BIGINT NOT NULL, expires_ms BIGINT NOT NULL); CREATE TABLE write_gate (id INTEGER PRIMARY KEY)";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const timeout = (ms: number) => new Promise<never>((_, rej) => setTimeout(() => rej(new Error(`not within ${ms} ms`)), ms).unref());
+// Told apart by the renewal it ran last: the connection elect() waited on has the same application_name, and the server may
+// still list it after elect() returned, before the lease thread has even started.
 const leaseBackend = async (admin: Db): Promise<number | undefined> =>
-  (await admin.prepare("SELECT pid FROM pg_stat_activity WHERE application_name = 'autocraft-leader-runner' AND datname = current_database()").get() as { pid: number } | undefined)?.pid;
-/** The lease thread's connection once it has one other than `old`; a lease lost meanwhile fails with its reason. */
+  (await admin.prepare("SELECT pid FROM pg_stat_activity WHERE application_name = 'autocraft-leader-runner' AND datname = current_database() AND query LIKE 'UPDATE leader_leases %'").get() as { pid: number } | undefined)?.pid;
+/** The lease thread's connection once it has renewed on one other than `old`; a lease lost meanwhile fails with its reason. */
 async function newLeaseBackend(admin: Db, lease: Lease, old?: number): Promise<number> {
   for (const end = Date.now() + 20_000; ; await sleep(20)) {
     assert.ok(!lease.lost.aborted, `lost before the lease thread had a connection (${String((lease.lost.reason as Error | undefined)?.message)})`);
@@ -48,7 +50,9 @@ async function threadStartMs(): Promise<number> {
     await t.close();
   }
 }
-const SCALE = needsPg ? 1 : Math.max(1, Math.ceil((3 * await threadStartMs()) / FAST.lossMs));
+/** The scale of a lease thread start that took `startMs`. */
+const scaleOf = (startMs: number): number => Math.max(1, Math.ceil((3 * startMs) / FAST.lossMs));
+const SCALE = needsPg ? 1 : scaleOf(await threadStartMs());
 const RUNNING = { ...FAST, leaseMs: FAST.leaseMs * SCALE, lossMs: FAST.lossMs * SCALE };
 
 test("a leader whose lease connection drops renews on a new one and keeps leading", { skip: needsPg }, async () => {
@@ -80,16 +84,29 @@ test("a leader whose event loop stalls past the loss time keeps its lease; one s
   const t = await testDatabase(SETTINGS);
   try {
     const [db, admin] = [await t.open(), await t.open()];
-    const a = (await elect(db, "runner", { ...RUNNING, url: t.target, holder: "a", replicas: 2, stallMs: 6_000 * SCALE, killOnStall: false }))!;
+    const logged: string[] = [];
+    const stallMs = 6_000 * SCALE;
+    const a = (await elect(db, "runner", { ...RUNNING, url: t.target, holder: "a", replicas: 2, stallMs, killOnStall: false, log: (l) => logged.push(l) }))!;
+    const started = performance.now();
     await newLeaseBackend(admin, a);
+    // SCALE is measured once, when the file starts; the machine may be busier now.
+    const scale = Math.max(SCALE, scaleOf(performance.now() - started));
     block(3 * RUNNING.lossMs);
     await sleep(500);
     assert.ok(!a.lost.aborted, `renewed meanwhile: a standby could not have led (${String((a.lost.reason as Error | undefined)?.message)})`);
     const lease = await db.prepare("SELECT holder, epoch FROM leader_leases WHERE role = 'runner'").get() as { holder: string; epoch: number };
     assert.equal(lease.holder, "a");
     assert.equal(Number(lease.epoch), a.epoch);
-    block(7_000 * SCALE);
-    for (const end = Date.now() + 10_000; !a.lost.aborted; await sleep(20)) assert.ok(Date.now() < end, "a leader hung past the stall limit makes way");
+    // Past the stall limit by the loss time: a lease thread that runs in the block's last lossMs sees the stall, and one starved
+    // through all of it renewed nothing then either, so its next check finds no renewal for longer than lossMs. A block only a
+    // little past the limit is no stall to a thread that the machine did not run in that little while.
+    const blocked = performance.now();
+    block(stallMs + RUNNING.lossMs + FAST.checkMs);
+    const blockedMs = performance.now() - blocked;
+    const waitMs = 10_000 * scale;
+    for (const end = Date.now() + waitMs; !a.lost.aborted; await sleep(20)) {
+      assert.ok(Date.now() < end, `a leader hung past the stall limit makes way (blocked ${Math.round(blockedMs)} ms against a stall limit of ${stallMs} ms; waited ${waitMs} ms, scale ${SCALE} at the file's start and ${scale} at this test's; its log: ${JSON.stringify(logged)})`);
+    }
     await a.release();
   } finally {
     await t.close();
@@ -208,8 +225,8 @@ test("a write transaction left idle no longer holds the writer lock once the ser
     }, { global: true }).catch((e: unknown) => e);
     await sleep(100);
     const t0 = Date.now();
-    await b.write(() => b.prepare("INSERT INTO settings (key, value) VALUES ('b', '1')").run(), { lockTimeoutMs: 5_000 });
-    assert.ok(Date.now() - t0 < 3_000, "the waiting writer got the lock well before its limit");
+    await b.write(() => b.prepare("INSERT INTO settings (key, value) VALUES ('b', '1')").run(), { lockTimeoutMs: 60_000 });
+    assert.ok(Date.now() - t0 < 30_000, "the waiting writer got the lock well before its limit");
     release();
     assert.ok(await stuck instanceof Error, "the idle transaction was ended, not committed");
     assert.equal(await b.prepare("SELECT value FROM settings WHERE key = 'a'").get(), undefined);

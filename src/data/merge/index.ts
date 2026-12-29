@@ -12,3 +12,6 @@ export * from "./flakes.ts";
 export * from "./train.ts";
 export * from "./metrics.ts";
 export * from "./repins.ts";
+export * from "./lanes.ts";
+export * from "./landing-reads.ts";
+export * from "./quiet.ts";
