@@ -105,7 +105,7 @@ async function setUp(o: Options): Promise<Replay> {
   const { createEnv } = await import("../../../src/build/envs.ts");
   const { savePermissions } = await import("../../../src/data/access/index.ts");
   const { REPO_SETTINGS, saveSettings } = await import("../../../src/data/control/index.ts");
-  installFactsDeps({ sensitive: async () => [] });
+  installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }) });
   const w = await (await world()).repo(), db = w.db as Db;
   for (const [k, v] of [["core_v2", "1"], ["pipeline_login", "box"]] as const) await db.prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").run(k, v);
   await saveSettings(db, [

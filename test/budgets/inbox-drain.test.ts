@@ -15,7 +15,7 @@ afterEach(() => installFactsDeps({}));
 test("the inbox drain costs the same for one event and for a round of them", async () => {
   await expectBudget("inbox drain", async (k) => {
     const w = await (await world()).repo();
-    installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
+    installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }), readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
     await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1')").run();
     const events: ItemEvent[] = [];
     for (let i = 1; i <= k; i++) {

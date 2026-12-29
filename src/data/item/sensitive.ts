@@ -9,9 +9,10 @@ import type { ItemKey } from "../../item/contract.ts";
 
 /**
  * An answer of the check: the `reasons` (none: empty) of the PR's diff at `head` against its base branch `base`, read at `at` by the
- * rules `rules` (src/core/sensitive-read.ts sensitiveRules).
+ * rules `rules` (src/core/sensitive-read.ts sensitiveRules). `mergeBase`: the commit that diff is against, which moves without the head or
+ * the branch's name when the branch gains commits the head holds; an answer counts only for its own (sensitive-read.ts answerIsOf).
  */
-export type SensitiveAnswer = { head: string; base: string; rules: string; reasons: string[]; at: string };
+export type SensitiveAnswer = { head: string; base: string; mergeBase: string; rules: string; reasons: string[]; at: string };
 
 /**
  * The reads of `head` against `base` that gave no answer since the last one that did: the first at `since`, the last that counts at
@@ -40,10 +41,10 @@ const parsed = (text: unknown): unknown => {
   try { return typeof text === "string" ? JSON.parse(text) : null; } catch { return null; }
 };
 
-/** An answer whose reasons do not read as a list of texts is none: the head is read again. */
+/** An answer whose reasons do not read as a list of texts, or stored before its merge base was, is none: the head is read again. */
 function answerOf(r: Record<string, any>): SensitiveAnswer | null {
   const reasons = parsed(r.reasons);
-  return Array.isArray(reasons) && reasons.every((x) => typeof x === "string") && r.head && r.at ? { head: r.head, base: r.base ?? "", rules: r.rules ?? "", reasons, at: r.at } : null;
+  return Array.isArray(reasons) && reasons.every((x) => typeof x === "string") && r.head && r.at && r.merge_base ? { head: r.head, base: r.base ?? "", mergeBase: r.merge_base, rules: r.rules ?? "", reasons, at: r.at } : null;
 }
 
 function unreadOf(r: Record<string, any>): SensitiveUnread | null {
@@ -87,13 +88,13 @@ export async function saveSensitive(db: Db, read: readonly SensitiveRow[]): Prom
   // In key order, so two processes that store the same PRs wait for each other instead of ending in a deadlock.
   const rows = read.map((r) => {
     const a = "answer" in r ? r.answer : null;
-    return { repo: r.item.repo, number: r.item.number, head: a?.head ?? null, base: a?.base ?? null, rules: a?.rules ?? null, reasons: a ? JSON.stringify(a.reasons) : null, at: a?.at ?? null,
+    return { repo: r.item.repo, number: r.item.number, head: a?.head ?? null, base: a?.base ?? null, merge_base: a?.mergeBase ?? null, rules: a?.rules ?? null, reasons: a ? JSON.stringify(a.reasons) : null, at: a?.at ?? null,
       unread: "unread" in r ? JSON.stringify(r.unread) : null, barred: a?.reasons.length ? `${a.head} ` : null };
   }).sort((a, b) => (a.repo === b.repo ? a.number - b.number : a.repo < b.repo ? -1 : 1));
   const writes = kx.batches(rows).map((part) => q.k.insertInto("main.sensitive_answers").values(part).onConflict((oc) => {
     const was = (c: string) => `sensitive_answers.${c}` as "head";
     return oc.columns(["repo", "number"]).doUpdateSet((eb) => ({
-      ...Object.fromEntries((["head", "base", "rules", "reasons", "at"] as const).map((c) => [c, eb.fn.coalesce(eb.ref(`excluded.${c}`), eb.ref(was(c)))])),
+      ...Object.fromEntries((["head", "base", "merge_base", "rules", "reasons", "at"] as const).map((c) => [c, eb.fn.coalesce(eb.ref(`excluded.${c}`), eb.ref(was(c)))])),
       unread: eb.ref("excluded.unread"),
       barred: barredNow(eb),
     })).where((eb) => eb.or([

@@ -33,7 +33,7 @@ for (const stored of [true, false]) test(`a sweep in a new process of pull reque
     const w = await settled(k);
     await w.db.prepare("UPDATE item_state SET approved_by = ? WHERE repo = 'app'").run(AUTO_RULE);
     let read = 0;
-    installFactsDeps({ sensitive: async () => { read++; return []; }, readHead: async () => ({ kind: "skip", why: "not read in this test" }), oneQuery: true });
+    installFactsDeps({ sensitive: async () => { read++; return { reasons: [], mergeBase: "b".repeat(40) }; }, readHead: async () => ({ kind: "skip", why: "not read in this test" }), oneQuery: true });
     return {
       db: w.db, file: w.file,
       warm: async (on) => {
@@ -82,7 +82,7 @@ async function ended(w: World, k: number): Promise<void> {
 test("a hundred closed pull requests whose tasks stop cost the round trips of one", async () => {
   const { many } = await expectBudget("steps that stop tasks", async (k) => {
     const w = await (await world()).repo();
-    installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }), oneQuery: true });
+    installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }), readHead: async () => ({ kind: "skip", why: "not read in this test" }), oneQuery: true });
     await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1')").run();
     for (const n of range(1, k)) await closedAtWork(w, n);
     await addInbox(w.db, closes(range(1, k)), T0, T0);
@@ -104,7 +104,7 @@ test("an item job with inbox rows of every kind and due waits makes at most twen
   const now = at(INFRA_RECHECK_MS + 60_000);
   const { many } = await expectBudget("item job", async (k) => {
     const w = await (await world()).repo();
-    installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }), oneQuery: true });
+    installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }), readHead: async () => ({ kind: "skip", why: "not read in this test" }), oneQuery: true });
     const health = { releasedFor: [codeVersion()], layers: {}, releases: [] };
     await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1'), ('core_health', ?), ('core_due_at', ?)").run(JSON.stringify(health), T0);
     // Groups of k: a comment each, a wait on the repo's switch, a backoff that ended, a red default branch's head each, and a PR that closed while its fix ran.

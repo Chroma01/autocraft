@@ -207,6 +207,12 @@ export async function bindTaskSession(db: Db, taskId: number, sessionId: number)
   }));
 }
 
+/** The run's first model call (task_runs.first_call_id, noteRun), null before it has one. 1 statement. */
+export async function loadFirstCallId(db: Db, runId: number): Promise<string | null> {
+  const q = queryDb(db);
+  return str((await q.get(q.k.selectFrom("main.task_runs").select("first_call_id").where("id", "=", runId)))?.first_call_id);
+}
+
 /**
  * Records the workspace and the latest model call of a live run (its first in first_call_id), and adds a turn's cost (`addCostUnreported`: turns that reported none).
  * `fellBack`: a follow-up turn was withdrawn for a fresh session (`from`) and asked again as call `to`; a first_call_id that names

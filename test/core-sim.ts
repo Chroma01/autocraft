@@ -195,7 +195,7 @@ export async function coreSimDeps(world: Sim, o: { realMerge?: boolean; forkWork
   const real = o.train || o.realMerge ? trainMerge(world.state, world.github, o.trainPass ? { pass: o.trainPass } : {}) : null;
   if (real) world.deps = { ...world.deps, merge: real.adapter };
   installFactsDeps({ readHead: simHeadRead(world), ownDiffs: async () => ({ ok: true, before: "", after: "" }),
-    tested: async (repo, _n, head, shas) => new Set(shas.filter((s) => s !== world.state.repos.get(repo)?.mainHead || reaches(world.state, head, s))), sensitive: async () => [],
+    tested: async (repo, _n, head, shas) => new Set(shas.filter((s) => s !== world.state.repos.get(repo)?.mainHead || reaches(world.state, head, s))), sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }),
     // A running review's start head is read in the simulated history, not AutoCraft's clone.
     startsUnder: async (_repo, _n, head, shas) => new Set(shas.filter((s) => reaches(world.state, head, s))),
     // The simulated build pods run AutoCraft's build and test at every head.

@@ -57,7 +57,7 @@ const IDLE_KEEP_MS = 2 * SCALE_EVERY_MS;
 import { wakeDueJobs } from "./park.ts";
 import { jobsWithLeasedCalls } from "../data/runners/index.ts";
 import { toolHostMode } from "../build/workspace-host.ts";
-import { claimJob, dispatchJobs, failQueued, loadDispatchRoom, loadLiveJobs, loadRunnerTick, saveLaneState, setPids, taskJobItems, type QueuedJob } from "../data/jobs/index.ts";
+import { claimJob, dispatchJobs, failQueued, loadDispatchRoom, loadLiveJobs, loadRunnerTick, loadStepDurations, saveLaneState, setPids, taskJobItems, type QueuedJob } from "../data/jobs/index.ts";
 import { AUTO_RULE } from "../item/contract.ts";
 import { loadSyncState } from "../data/mirror/index.ts";
 import { refreshReadIdentity } from "../github/read.ts";
@@ -508,7 +508,10 @@ export class Runner {
     ]));
     this.admitCfg = { mode: cfg.taskAdmission, limit: cfg.taskAdmissionLimit };
     this.jobHost = cfg.jobHost;
-    return { jobs, live, on: cfg.pipelineEnabled, draining: cfg.pipelineDraining, cap: cfg.stepParallel, room, limits: { sessionCapMinutes: cfg.sessionCapMinutes } satisfies DeadlineLimits, poolSteps: parsePoolSteps(cfg.runnerPoolSteps), admit: this.admitCfg, jobHost: cfg.jobHost, workerRoom };
+    // The sweep's deadline follows its recent run times (src/runner/deadlines.ts): read only when a sweep waits to start.
+    const sweepMs = jobs.queued.some((j) => j.step === "sweep") ? (await loadStepDurations(db, ["sweep"])).get("sweep") ?? [] : undefined;
+    const limits: DeadlineLimits = { sessionCapMinutes: cfg.sessionCapMinutes, ...(sweepMs ? { sweepMs } : {}) };
+    return { jobs, live, on: cfg.pipelineEnabled, draining: cfg.pipelineDraining, cap: cfg.stepParallel, room, limits, poolSteps: parsePoolSteps(cfg.runnerPoolSteps), admit: this.admitCfg, jobHost: cfg.jobHost, workerRoom };
   }
 
   /** A querier the runner keeps for its life: the test's, else a mirror Client keeping SYNC_RESERVE. */

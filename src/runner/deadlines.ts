@@ -65,8 +65,11 @@ export const SLICE_SHARE = 0.5;
 /** Margin on the bound: a quarter and a few minutes for the work around the calls (git, GitHub, the database). */
 const margin = (min: number): number => Math.ceil(min * 1.25) + 5;
 
-/** The settings job deadlines follow: the hard cap of an item session's turn (setting `session_cap_minutes`). */
-export type DeadlineLimits = { sessionCapMinutes: number };
+/**
+ * The settings job deadlines follow: the hard cap of an item session's turn (setting `session_cap_minutes`), and the run times of
+ * recent done sweep jobs in ms, newest first (loadStepDurations), when a sweep is about to start.
+ */
+export type DeadlineLimits = { sessionCapMinutes: number; sweepMs?: readonly number[] };
 const DEFAULT_LIMITS: DeadlineLimits = { sessionCapMinutes: SESSION_LIMIT_DEFAULTS.capMinutes };
 
 /**
@@ -80,8 +83,29 @@ const CORE_BOUNDS: Record<string, (l: DeadlineLimits) => { bound: number; longes
   },
 };
 
+/**
+ * The item core's sweep (src/runner/core-steps.ts sweepStep) follows its own history: the nearest-rank p95 of the newest
+ * SWEEP_SAMPLES done sweeps times SWEEP_HEADROOM, held between the registry's `maxMin` (the floor, and the deadline with fewer than
+ * SWEEP_MIN_SAMPLES) and SWEEP_CEILING_MIN. A sweep stops starting batches at SLICE_SHARE of it and leaves the rest to the next
+ * job, so the deadline covers the passes after its re-runs; the ceiling keeps a sweep's mark well inside the `core` health
+ * check's staleness window of three sweep periods (src/health-checks.ts).
+ */
+const SWEEP_SAMPLES = 24;
+const SWEEP_MIN_SAMPLES = 5;
+const SWEEP_HEADROOM = 1.5;
+const SWEEP_CEILING_MIN = 20;
+
+function sweepDeadlineMin(samples: readonly number[] | undefined): number {
+  const floor = stepMaxMin("sweep");
+  const recent = (samples ?? []).slice(0, SWEEP_SAMPLES).filter((ms) => Number.isFinite(ms) && ms >= 0).sort((a, b) => a - b);
+  if (recent.length < SWEEP_MIN_SAMPLES) return floor;
+  const p95 = recent[Math.ceil(0.95 * recent.length) - 1]!;
+  return Math.max(floor, Math.min(SWEEP_CEILING_MIN, Math.ceil((p95 * SWEEP_HEADROOM) / 60_000)));
+}
+
 /** The deadline of a job of `step` in minutes. `items`: the job's `limit` param, when it has one; `limits`: the settings as they are now. */
 export function stepDeadlineMin(step: string, items?: number, limits: DeadlineLimits = DEFAULT_LIMITS): number {
+  if (step === "sweep") return sweepDeadlineMin(limits.sweepMs);
   const core = CORE_BOUNDS[step];
   if (core) return Math.max(stepMaxMin(step), margin(core(limits).bound));
   const bound = stepBoundMin(step, items);
@@ -94,8 +118,13 @@ export function longestCallMin(step: string): number | null {
   return plan ? Math.max(...plan.calls.map(callMin)) : null;
 }
 
-/** Minutes a job of `step` may show no progress (no new job log line): its longest single call plus 10; the registry floor for a step with no model call. */
+/**
+ * Minutes a job of `step` may show no progress (no new job log line): its longest single call plus 10; the registry floor for a step
+ * with no model call. The sweep's is its deadline (sweepDeadlineMin): it logs only as its batches and passes end, and may log nothing
+ * before its end when it needs no slice.
+ */
 export function stepNoProgressMin(step: string, limits: DeadlineLimits = DEFAULT_LIMITS): number {
+  if (step === "sweep") return sweepDeadlineMin(limits.sweepMs);
   const core = CORE_BOUNDS[step];
   const call = core ? core(limits).longest : longestCallMin(step);
   return call === null ? stepMaxMin(step) : Math.ceil(call) + 10;

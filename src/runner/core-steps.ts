@@ -1196,12 +1196,20 @@ async function sweepRound(db: Db, now: string, o: StepOptions): Promise<StepRepo
   });
   noteUnits(r.checked);
   const log = o.log ?? (() => {});
+  // The sweeps go on from one another's `resumeAfter`: the pass that began at the first item (this sweep's `start` is none, or the
+  // previous mark says when it did) ends with the sweep that reached the last item, and the last whole pass stays in the mark until
+  // another ends (the `core` health check, src/health-checks.ts).
+  const since = r.start === null ? now : prev?.passSince;
+  const pass: Pick<SweepMark, "full" | "passSince"> = r.resumeAfter === null
+    ? (since ? { full: { since, at: now } } : prev?.full ? { full: prev.full } : {})
+    : { ...(since ? { passSince: since } : {}), ...(prev?.full ? { full: prev.full } : {}) };
   const kept = await earlierFaults(db, prev?.violations ?? [], r).catch((e): StoredFault[] => (log(`earlier sweep faults: ${e instanceof Error ? e.message : String(e)}`), []));
   await saveSweepMark(db, {
     at: now, checked: r.checked,
     corrected: r.corrected.map((c) => ({ ref: itemId(c.item), waitKind: c.waitKind })),
     violations: [...r.violations.map((v) => ({ ref: itemId(v.item), invariant: v.invariant, detail: v.detail })), ...kept],
     resumeAfter: r.resumeAfter,
+    ...pass,
   });
   const left = r.resumeAfter ? `stopped after ${itemId(r.resumeAfter)} at its time slice; the rest go in the next sweep` : null;
   if (left) log(`sweep: ${left}`);

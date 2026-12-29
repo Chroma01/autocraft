@@ -21,7 +21,7 @@ const MAIN = "e".repeat(40);
 /** Tracked repo "app" with its merge check on and PRs 1..n approved for merge and queued, the item core on. */
 export async function setup(n: number): Promise<World> {
   const w = await (await world()).repo();
-  installFactsDeps({ sensitive: async () => [] });
+  installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }) });
   await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1'), ('merge_check:app', 'on')").run();
   for (let i = 1; i <= n; i++) {
     const head = `${i}`.padEnd(40, "a");

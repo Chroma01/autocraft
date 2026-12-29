@@ -1442,8 +1442,10 @@ async function advance(c: EnvCtx, run: Run): Promise<void> {
       }
       if (unscheduled) {
         // Later stages are pinned to the node that holds the task's volume, and so is a task pod recreated after a
-        // disruption; only a first pod that never ran has an unbound volume.
-        const kind = pendingKind(pod, age, run.stage !== STAGE_TASK || run.disruptions > 0);
+        // disruption once its volume is bound. One recreated before any pod was scheduled has an unbound volume and only
+        // prefers its node, so it is placed again like a first pod. A volume missing from the list is waitsOnVolume's case.
+        const unbound = !!pvc && pvc.status?.phase !== "Bound";
+        const kind = pendingKind(pod, age, run.stage !== STAGE_TASK || (run.disruptions > 0 && !unbound));
         const stuck = sched?.reason === "Unschedulable" && age > STUCK_STAGE_MS;
         if (stuck && run.stage >= FIRST_GROUP && shrinkable(why)) {
           const plan = json<TaskStep[]>(t.plan, []);
@@ -1502,6 +1504,11 @@ function disruptionText(pod: KPod): string {
 async function disrupted(c: EnvCtx, run: Run, t: TaskRow, pod: KPod | null, why: string): Promise<void> {
   const { db } = c.d;
   if (pod) await recordPodPhases(db, { kind: "build", refId: run.task_id, stage: run.stage, pod: pod.metadata.name, podCreatedAt: run.pod_created_at ?? run.started_at, phases: podPhases(pod) }, c.d.log);
+  else if (run.pod) {
+    // A vanished pod leaves no status: its creation is recorded, so the next pod is not taken for the claim's first.
+    const created = run.pod_created_at ?? run.started_at;
+    await recordPodPhases(db, { kind: "build", refId: run.task_id, stage: run.stage, pod: run.pod, podCreatedAt: created, phases: [{ phase: "created", startedAt: created, endedAt: null }] }, c.d.log);
+  }
   if (!disruptionPolicy(run.disruptions).recreate) return lose(c, run, `The cluster took this task's build pods away ${MAX_DISRUPTIONS + 1} times; the last: ${why}`.slice(0, 300));
   c.d.log(`pod launcher: task ${run.task_id}: stage ${run.stage} pod taken away (${why}); running it again`);
   if (pod && statusOf(pod, WARM_GC_CONTAINER)) await releaseGc(db, c.now());

@@ -26,7 +26,7 @@ afterEach(() => { for (const w of current) w.close(); current = []; installFacts
 async function setup(n: number): Promise<World> {
   const w = await (await world()).repo();
   current.push(w);
-  installFactsDeps({ sensitive: async () => [] });
+  installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }) });
   const run = (sql: string, ...args: (string | number | null)[]) => w.db.prepare(sql).run(...args);
   for (let i = 1; i <= n; i++) {
     const head = `${i}`.padEnd(40, "a"), older = `${i}`.padEnd(40, "b"), author = `dev${i}`;
@@ -93,7 +93,7 @@ test("each item's facts from loadFactsMany are the ones loadFacts gives it alone
 for (const oneQuery of [false, true]) for (const many of [false, true]) {
   test(`an item's facts after its own writes, applied in memory, are the ones a full load gives${oneQuery ? ", with the facts statement" : ""}${many ? ", from a load of several items" : ""}`, async () => {
     const w = await setup(3);
-    installFactsDeps({ sensitive: async () => [], oneQuery });
+    installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }), oneQuery });
     const k = { repo: "app", number: 2 };
     // A load of several items (a page of events, src/item/batch.ts reduceBatch) applies each item's writes on the shared reads.
     const prior = many ? (await loadFactsMany(w.db, keys(3), T1)).get("app#2") : await loadFacts(w.db, k, T1);

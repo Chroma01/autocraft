@@ -345,8 +345,10 @@ function ciSlow(out: Map<string, Group>, f: Facts, now: number): void {
       const claimLabel = requeued ? "last claim" : "claimed";
       const parts = [`queued → ${claimLabel} ${dur(claimed - Date.parse(b.queuedAt))}`];
       if (pods.length) {
-        const first = requeued ? pods.find((p) => p.launched >= claimed) : pods[0];
-        if (first && first.scheduled !== null) parts.push(`${claimLabel} → first pod scheduled ${dur(first.scheduled - claimed)}`);
+        // A pod that vanished before it was scheduled leaves only its creation: the first pod of this claim that was scheduled counts.
+        const ofClaim = requeued ? pods.filter((p) => p.launched >= claimed) : pods;
+        const at = ofClaim.findIndex((p) => p.scheduled !== null);
+        if (at >= 0) parts.push(`${claimLabel} → first pod scheduled ${dur(ofClaim[at]!.scheduled! - claimed)}${at > 0 ? ` (${plural(at, "earlier pod")} vanished first)` : ""}`);
         const nodeWait = pods.reduce((n, p) => n + (p.scheduled === null ? 0 : Math.max(0, p.scheduled - p.createdAt)), 0);
         const pulls = pods.reduce((n, p) => n + startWaits(p).reduce((m, w) => m + w.ms, 0), 0);
         parts.push(`${plural(pods.length, "pod")}: waiting for a node ${dur(nodeWait)}, image pulls and container starts ${dur(pulls)}`);
@@ -373,11 +375,14 @@ function podStartSlow(out: Map<string, Group>, f: Facts): void {
   for (const b of f.builds) {
     if (b.claimedAt === null) continue;
     const claimed = Date.parse(b.claimedAt);
-    const first = podsOf(phasesOf(builds, b.id))[0];
+    // A pod that vanished before it came up leaves only its creation (src/build/launcher.ts disrupted): the first pod with an up time counts.
+    const pods = podsOf(phasesOf(builds, b.id));
+    const at = pods.findIndex((p) => upAt(p) !== null);
+    const first = pods[at];
     const up = first ? upAt(first) : null;
     if (!first || up === null || up - claimed <= L.podStartMs) continue;
     collect(out, `pod-start:build:${b.step}`, "pod-start-slow", {
-      id: `build:${b.id}`, at: b.claimedAt, note: `${b.step} on ${b.repo}${b.number ? `#${b.number}` : ""}: first pod up ${dur(up - claimed)} after the claim: ${podLine(first, claimed)}`.slice(0, 600),
+      id: `build:${b.id}`, at: b.claimedAt, note: `${b.step} on ${b.repo}${b.number ? `#${b.number}` : ""}: first pod up ${dur(up - claimed)} after the claim${at > 0 ? ` (${plural(at, "earlier pod")} vanished first)` : ""}: ${podLine(first, claimed)}`.slice(0, 600),
       ...(b.number && { ref: { repo: b.repo, number: b.number } }),
     });
   }

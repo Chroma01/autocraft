@@ -3022,10 +3022,12 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
       // The head a pre-merge review covered, when it is the head that merged: the post-merge review then reads only what the merge
       // landed beyond it (a conflict resolution made on AutoCraft's side, a car fix), and none runs when it landed nothing more.
       const reviewed = facts.kind === "pr" && facts.review.preMerge?.covered ? facts.github.head : null;
+      // The base branch that review read its diff against: the post-merge review reads the reviewed head's diff against it too.
+      const reviewedBase = reviewed !== null && facts.kind === "pr" ? facts.review.preMerge?.base : undefined;
       const combined = facts.kind === "pr" && !!facts.landing.resolution?.commit;
       const due = sha ? await d.postMergeReviewDue(db, original, sha, { carFixed: carFixes.length > 0, reviewed, combined }) : null;
       if (sha && due) {
-        const trigger = { ...(carFixes.length ? { carFixes } : {}), ...(due.reviewed ? { reviewed: due.reviewed } : {}) };
+        const trigger = { ...(carFixes.length ? { carFixes } : {}), ...(due.reviewed ? { reviewed: due.reviewed, ...(reviewedBase && { reviewedBase }) } : {}) };
         await d.insertTask(db, { item, kind: "review", scope: "post-merge", pushes: false, instruction: null, trigger, requestedBy: null, headAtStart: sha }, at);
         started = true;
       }
