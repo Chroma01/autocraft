@@ -27,7 +27,8 @@ const unreadSince = new Map<string, number>();
  * UNREAD_BOUND_MS it goes with no tests named. Sends `main-moved` for each repo whose latest head (the one the item facts
  * compare with) differs from the one last sent and has not settled. Returns how many events were sent.
  *
- * One read of every repo's deciding heads, latest head and the stored failures of its settled red head; the logs of red heads
+ * One read of every repo's deciding heads, latest head, the stored failures of its settled red head and the heads marked to be
+ * read again (src/db/node-test-reads.ts; their repos' views and optional checks are read once, when there are any); the logs of red heads
  * whose failures are not read yet (a GitHub read each, then one read of what they stored); one write that puts every event in
  * the item core's inbox, which applies them after the call returns. `coreOn`: the caller read the core's switch and found it on.
  */
@@ -36,7 +37,11 @@ export async function emitMainCi(db: Db, o: { gh?: Gh; nowMs?: number; coreOn?: 
   const nowMs = o.nowMs ?? Date.now();
   const at = new Date(nowMs).toISOString();
   const gh = o.gh ?? ghExec;
-  const [deciding, latest, failureRows] = await db.together(() => Promise.all([loadDecidingHeads(db, []), loadLatestMainHeads(db), loadSettledRedFailureRows(db)]));
+  // The heads marked to be read again (below) are listed in the same wave, so a poll with none costs no round trip for them.
+  const wantedCount = REREADS_PER_POLL + rereadUnread.size;
+  const [deciding, latest, failureRows, marked] = await db.together(() => Promise.all([
+    loadDecidingHeads(db, []), loadLatestMainHeads(db), loadSettledRedFailureRows(db), loadMainRereads(db, wantedCount, new Date(nowMs - UNREAD_BOUND_MS).toISOString()),
+  ]));
   const settled = settledFrom(deciding, nowMs);
   let stored = failuresFrom<MainFailures>(failureRows);
   const events: Event[] = [];
@@ -51,11 +56,13 @@ export async function emitMainCi(db: Db, o: { gh?: Gh; nowMs?: number; coreOn?: 
   // The red heads whose logs are read now: those first sent before all their checks ended (checks that failed since are read
   // into the stored set), and those not sent yet whose failures are not read.
   const fresh: string[] = [];
+  const readNow = new Set<string>();
   for (const [repo, head] of settled) {
     if (!head.red) continue;
     const state = stored.get(failuresKey(repo, head.sha))?.state;
     const again = sent.get(repo) === `${head.sha}:red`;
     if (again ? state !== "read" : state === "read" || state === "gone") continue;
+    readNow.add(`${repo}@${head.sha}`);
     try {
       await recordMainFailures(db, gh, repo, head.sha, new Date(nowMs));
     } catch (e) {
@@ -92,13 +99,14 @@ export async function emitMainCi(db: Db, o: { gh?: Gh; nowMs?: number; coreOn?: 
   // again. A read that stays unread keeps its mark and is taken again (up to the comparison's wait after the drop, when the head
   // counts as late), but it goes behind the marked heads not tried yet, so one head whose log stays unread for a while does not
   // keep the others from being read; the rest wait for the next poll too, as GitHub may be failing.
-  const wanted = await loadMainRereads(db, REREADS_PER_POLL + rereadUnread.size, new Date(nowMs - UNREAD_BOUND_MS).toISOString());
   const keyOf = (r: { repo: string; headSha: string }): string => `${r.repo}@${r.headSha}`;
   // Marks no longer listed (read, gone or past the wait) are forgotten, once every mark is listed.
-  if (wanted.length < REREADS_PER_POLL + rereadUnread.size) {
-    const listed = new Set(wanted.map(keyOf));
+  if (marked.length < wantedCount) {
+    const listed = new Set(marked.map(keyOf));
     for (const k of rereadUnread.keys()) if (!listed.has(k)) rereadUnread.delete(k);
   }
+  // A head the settled-head reads above took this poll is not read twice.
+  const wanted = marked.filter((r) => !readNow.has(keyOf(r)));
   // Array.sort is stable: heads tried alike stay in the stored order.
   const order = wanted.map((r, i) => ({ r, i })).sort((a, b) => (rereadUnread.get(keyOf(a.r)) ?? -1) - (rereadUnread.get(keyOf(b.r)) ?? -1) || a.i - b.i);
   const taken = order.slice(0, REREADS_PER_POLL).map((x) => x.r);
