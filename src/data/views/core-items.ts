@@ -220,7 +220,8 @@ export async function loadLiveTasks(db: Db, repos: readonly string[], limit: num
   const q = queryDb(db);
   const ids = (state: "queued" | "running") => q.all(q.k.selectFrom("tasks").select("id").where(kx.inList(db, "repo", [...repos])).where("state", "=", state).orderBy("created_at").orderBy("id").limit(limit));
   const [running, queued] = await Promise.all([ids("running"), ids("queued")]);
-  return loadTasks(db, [...running, ...queued].map((r) => Number(r.id)));
+  // A task that moves from queued to running between the two reads comes back in both: load it once.
+  return loadTasks(db, [...new Set([...running, ...queued].map((r) => Number(r.id)))]);
 }
 
 /** The newest ended tasks. */
