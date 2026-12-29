@@ -4177,6 +4177,35 @@ CREATE TABLE IF NOT EXISTS resolutions (
 );
 CREATE INDEX IF NOT EXISTS resolutions_item ON resolutions(repo, number, head);
 CREATE UNIQUE INDEX IF NOT EXISTS resolutions_task ON resolutions(task_id);
+-- The repair batches (src/repair): pull requests a person sent with `batch and fix`, merged together on AutoCraft's branch
+-- autocraft/repair-<id> and repaired in its own pull request `pr`. origin: what made the batch (a command, or the batch it goes on
+-- from, `parent`), one row per origin, so a repeated step makes none twice. state: building, open, ending, ended or landed. asked_by:
+-- JSON By, who approved it. members: JSON [{number, head}]; members_key the same set as sorted number@head. base: the default
+-- branch's commit it is built on; tip: its branch's commit; merged: JSON, the members tip holds. plan: JSON, how it ends, stored
+-- before it is carried out. failed: 1 when its repair failed, so the same set at the same heads is never built again. next_at: when
+-- its step is due.
+CREATE TABLE IF NOT EXISTS repair_batches (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo TEXT NOT NULL,
+  origin TEXT NOT NULL UNIQUE,
+  parent INTEGER,
+  state TEXT NOT NULL,
+  asked_by TEXT NOT NULL,
+  members TEXT NOT NULL,
+  members_key TEXT NOT NULL,
+  base TEXT,
+  tip TEXT,
+  merged TEXT NOT NULL,
+  pr INTEGER,
+  plan TEXT,
+  why TEXT,
+  failed INTEGER NOT NULL DEFAULT 0,
+  next_at TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS repair_batches_live ON repair_batches(next_at) WHERE state IN ('building', 'open', 'ending');
+CREATE INDEX IF NOT EXISTS repair_batches_failed ON repair_batches(repo, members_key) WHERE failed = 1;
 -- A merge train car's CI fix: the commit on the car's tip that makes the car pass a job its PRs pass alone, kept for the PR the car
 -- ended with, at its head, onto the commit before that PR's merge in the car (`base`). The car builder merges it in that PR's place.
 -- The rows of a PR go once it merges or closes.

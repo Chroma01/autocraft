@@ -1448,14 +1448,15 @@ const INTEGRATION_BRANCH = /^integration-[A-Za-z0-9._-]+-\d{8}-\d+$/;
 /** A car's branch, named after its commit (src/train/io.ts carBranch). */
 const TRAIN_BRANCH = /^autocraft-train\/[0-9a-f]{40,64}$/;
 const isCarBranch = (branch: string): boolean => INTEGRATION_BRANCH.test(branch) || TRAIN_BRANCH.test(branch);
+const isRepairBranch = (branch: string): boolean => /^autocraft\/repair-\d+$/.test(branch);
 
 /**
  * Deletes one of the pipeline's own branches (`autocraft/…`, or a merge train car's integration branch) of `remote`: the base
  * repository on the app identity, else the pipeline account's fork. A branch that is gone already counts as deleted.
  */
 export async function ghDeleteOwnBranch(w: Writer, g: GuardedRepo, exec: Exec, o: { repo: string; remote: string; branch: string }, details: Details = {}, action = "branch-delete"): Promise<ExecResult> {
-  // An ended car's branch is cleanup of AutoCraft's own, as closing the car's PR is: a close-own grant covers it.
-  covers(g, o.repo, undefined, isCarBranch(o.branch) ? { closeOwn: true } : {});
+  // An ended car's or repair batch's branch is cleanup of AutoCraft's own, as closing the car's PR is: a close-own grant covers it.
+  covers(g, o.repo, undefined, isCarBranch(o.branch) || isRepairBranch(o.branch) ? { closeOwn: true } : {});
   if (!(/^autocraft\/[A-Za-z0-9._/-]+$/.test(o.branch) || isCarBranch(o.branch)) || o.branch.includes("..")) throw new Error("not one of the pipeline's own branches");
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9._-]+$/.test(o.remote)) throw new Error("the branch's repository is not owner/name");
   exec = await laneExec(w, g, exec);
@@ -2018,9 +2019,22 @@ export function pushCarryBranch(w: Writer, g: GuardedRepo, git: Pick<Git, "git">
   return pushed(w, g, git, "carry-push", refOf(o.repo, o.number), o, `--force-with-lease=refs/heads/${o.branch}:${o.expect ?? ""}`, details, { repo: o.repo, number: null });
 }
 
-const pushKey = (o: { remote: string; branch: string; sha: string }): string => onceKey(o.remote, o.branch, o.sha);
+/**
+ * Pushes a repair batch's tip to its branch (`autocraft/repair-<id>`) of `remote` (src/repair), with a lease like pushCarryBranch's.
+ * Its commits are the members' own and the merges of their approved heads, so none is recorded as AutoCraft's own.
+ */
+export function pushRepairBranch(w: Writer, g: GuardedRepo, git: Pick<Git, "git">, o: { repo: string; remote: string; branch: string; sha: string; expect: string | null }, details: Details = {}): Promise<ExecResult> {
+  opensOwnPr(g, o.repo);
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9._-]+$/.test(o.remote) || !/^autocraft\/repair-\d+$/.test(o.branch) || !/^[0-9a-f]{40,64}$/.test(o.sha)) throw new Error("the push target is not a repository and repair branch");
+  if (o.expect !== null && !/^[0-9a-f]{40,64}$/.test(o.expect)) throw new Error("the repair branch's expected commit is not a commit id");
+  // The key names the commit the branch moves from: a job's run that is resumed puts the branch back to a commit it pushed earlier in
+  // the job too, and that push must not read as the earlier one (madeBefore).
+  return pushed(w, g, git, "repair-push", `${o.repo}:${o.branch}`, o, `--force-with-lease=refs/heads/${o.branch}:${o.expect ?? ""}`, details, { repo: o.repo, number: null }, o.expect ?? "");
+}
 
-async function pushed(w: Writer, g: Guarded | Grant, git: Pick<Git, "git">, action: string, target: string, o: { remote: string; branch: string; sha: string }, lease: string, details: Details, pr: { repo: string; number: number | null }): Promise<ExecResult> {
+const pushKey = (o: { remote: string; branch: string; sha: string }, from?: string): string => (from === undefined ? onceKey(o.remote, o.branch, o.sha) : onceKey(o.remote, o.branch, o.sha, from));
+
+async function pushed(w: Writer, g: Guarded | Grant, git: Pick<Git, "git">, action: string, target: string, o: { remote: string; branch: string; sha: string }, lease: string, details: Details, pr: { repo: string; number: number | null }, from?: string): Promise<ExecResult> {
   // A contributor's fork is outside the installation: that push keeps the installation-wide token.
   git = await laneGit(w, g, git, o.remote.toLowerCase() === slugOf(g.repo).toLowerCase() ? undefined : { wide: true });
   const identity = idOf(w, g);
@@ -2034,7 +2048,7 @@ async function pushed(w: Writer, g: Guarded | Grant, git: Pick<Git, "git">, acti
     },
     undefined,
     (r) => (r.code === 0 ? null : oneLine(r.stderr) || `exit code ${r.code}`),
-    { key: pushKey(o), replay: () => ({ code: 0, stdout: "", stderr: "" }) });
+    { key: pushKey(o, from), replay: () => ({ code: 0, stdout: "", stderr: "" }) });
   // Also for a push the job's earlier run made: that run may have stopped before recording it as done.
   // The push stands even when its bookkeeping cannot be written.
   if (r.code === 0 && own) try { await landOwnPush(w.db, own); } catch (e) { console.error(`push not recorded as done: ${oneLine(String((e as Error).message ?? e))}`); }

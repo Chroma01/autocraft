@@ -260,10 +260,10 @@ export function carryWriters(deps?: Partial<CarryDeps>): Pick<EffectWriters, "ca
 // ---- GitHub ---------------------------------------------------------------------------------------------------------------
 
 const oneLine = (s: string): string => s.replace(/\s+/g, " ").trim().slice(0, 300);
-const PR_URL = /^https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]+\/pull\/(\d+)$/;
+export const PR_URL = /^https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]+\/pull\/(\d+)$/;
 
 /** A failed write: GitHub's refusal is final, anything else is retried by the outbox. */
-function failed(what: string, r: ExecResult): Error {
+export function failed(what: string, r: ExecResult): Error {
   const why = `${what}: ${oneLine(r.stderr || r.stdout) || `exit code ${r.code}`}`;
   const status = httpStatus(r);
   return status !== null && status >= 400 && status < 500 && status !== 429 ? new Error(why) : new InfraError("github", why);
@@ -273,7 +273,7 @@ function failed(what: string, r: ExecResult): Error {
  * The repo grant of the PR's merge, which the carry serves: it passes the switches while a person started or approved the PR.
  * `orOwn`: a read that also serves closing AutoCraft's own carrying PR falls back to the close-own grant, which passes them always.
  */
-async function grantOf(db: Db, item: ItemKey, o: { orOwn?: true } = {}): Promise<GuardedRepo> {
+export async function grantOf(db: Db, item: ItemKey, o: { orOwn?: true } = {}): Promise<GuardedRepo> {
   const row = await loadItemRow(db, item);
   const g = await guardRepo(db, item.repo, "merge", "pipeline", undefined, { members: [{ ok: !!row && startedByPerson(row) }] });
   if (!("refused" in g)) return g;
@@ -283,17 +283,29 @@ async function grantOf(db: Db, item: ItemKey, o: { orOwn?: true } = {}): Promise
 }
 
 /** The close-own grant, or null when refused. */
-async function ownGrant(db: Db, repo: string): Promise<GuardedRepo | null> {
+export async function ownGrant(db: Db, repo: string): Promise<GuardedRepo | null> {
   const g = await guardRepo(db, repo, "close-own", "pipeline");
   return "refused" in g ? null : g;
 }
 
 /** The commit `branch` of `remote` (owner/name) points at, or null when it does not exist. */
-async function branchAt(run: Exec, remote: string, branch: string): Promise<string | null> {
+export async function branchAt(run: Exec, remote: string, branch: string): Promise<string | null> {
   const r = await run("gh", ["api", `repos/${remote}/git/ref/heads/${branch}`, "--jq", ".object.sha"]);
   if (r.code === 0) return r.stdout.trim() || null;
   if (httpStatus(r) === 404) return null;
   throw failed(`${remote}: the branch ${branch} could not be read`, r);
+}
+
+/** The files the commits of `head` change since their merge base with the default branch `main` at `mainHead`; git only, both commits are in the clone. */
+export async function changedFrom(git: Pick<Git, "git">, item: ItemKey, o: { mainHead: string; main: string; head: string }): Promise<string[]> {
+  const { mainHead, main, head } = o;
+  const base = await git.git(["merge-base", mainHead, head]);
+  // A merge-base killed at its time limit also exits 1 with no output: it reaches the infra error below, not this one.
+  if (base.code === 1 && !base.signal && !base.stdout.trim()) throw new Error(`${itemId(item)}: the head ${short(head)} has no merge base with ${main}`);
+  if (base.code !== 0) throw new InfraError("github", `${itemId(item)}: git merge-base failed: ${failReason(base)}`);
+  const diff = await git.git(["diff", "--no-renames", "--name-only", "-z", base.stdout.trim(), head]);
+  if (diff.code !== 0) throw new InfraError("github", `${itemId(item)}: git diff failed: ${oneLine(diff.stderr) || `exit code ${diff.code}`}`);
+  return diff.stdout.split("\0").filter(Boolean);
 }
 
 /** GitHub through src/github/write.ts: the head is fetched into the cached bare clone and pushed to AutoCraft's own branch. */
@@ -345,13 +357,7 @@ export function githubOf(o: { exec?: Exec; root?: string; querier?: () => Querie
       } catch (x) {
         throw x instanceof InfraError ? x : new InfraError("github", `${itemId(item)}: ${main} could not be fetched: ${x instanceof Error ? x.message : String(x)}`);
       }
-      const base = await git.git(["merge-base", mainHead, head]);
-      // A merge-base killed at its time limit also exits 1 with no output: it reaches the infra error below, not this one.
-      if (base.code === 1 && !base.signal && !base.stdout.trim()) throw new Error(`${itemId(item)}: the head ${short(head)} has no merge base with ${main}`);
-      if (base.code !== 0) throw new InfraError("github", `${itemId(item)}: git merge-base failed: ${failReason(base)}`);
-      const diff = await git.git(["diff", "--no-renames", "--name-only", "-z", base.stdout.trim(), head]);
-      if (diff.code !== 0) throw new InfraError("github", `${itemId(item)}: git diff failed: ${oneLine(diff.stderr) || `exit code ${diff.code}`}`);
-      return diff.stdout.split("\0").filter(Boolean);
+      return await changedFrom(git, item, { mainHead, main, head });
     },
 
     openOn: list,

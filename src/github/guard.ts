@@ -205,15 +205,15 @@ export const SWITCH_OFF = "switch-off";
  * its members, so no car is rebuilt without one of them for it. A member of a running car passes with the approval of the version the
  * car holds (mergeRowAt); `rides`: the PR is not queued at that head any more.
  */
-async function storedMerges(db: Db, repo: string, members: readonly LandMember[]): Promise<{ as: Identity[]; passed: (LandMember & { rides: boolean })[]; refusal: MemberRefused | null }> {
+async function storedMerges(db: Db, repo: string, members: readonly LandMember[]): Promise<{ as: Identity[]; passed: (LandMember & { rides: boolean })[]; refusal: MemberRefused | null; rows: ReadonlyMap<string, ItemRow> }> {
   const refs = members.map((m) => ({ repo, number: m.number }));
   const [coreOn, off, rows, gate, ejections, released, sensitive] = await db.together(() => Promise.all([
     loadCoreOn(db), trainBreak(db, repo), loadItemRows(db, refs), loadRepoGuards(db, [repo]).then((g) => g.get(repo)),
     loadEjectionsAt(db, members.map((m) => ({ repo, number: m.number, head: m.head }))), loadReleasedHeads(db, refs), loadSensitive(db, refs),
   ]));
   const as: Identity[] = [];
-  if (gate?.disabled) return { as, passed: [], refusal: { refused: `${repo}: ${repoDisabledText(repo)}`, code: "repo-disabled" } };
-  if (!coreOn) return { as, passed: [], refusal: { refused: `${repo}: the item core is off` } };
+  if (gate?.disabled) return { as, passed: [], refusal: { refused: `${repo}: ${repoDisabledText(repo)}`, code: "repo-disabled" }, rows };
+  if (!coreOn) return { as, passed: [], refusal: { refused: `${repo}: the item core is off` }, rows };
   const viewOf = (m: LandMember): ItemRow | null => mergeRowAt(rows.get(itemId({ repo, number: m.number })), m.head, m.car);
   const stored = (m: LandMember): Refused | null => {
     const name = `${repo}#${m.number}`;
@@ -244,7 +244,31 @@ async function storedMerges(db: Db, repo: string, members: readonly LandMember[]
     if (r) { refusal = { ...r, number: m.number }; break; }
     passed.push({ ...m, rides: rows.get(itemId({ repo, number: m.number }))?.mergeQueued?.head !== m.head });
   }
-  return { as, passed, refusal };
+  return { as, passed, refusal, rows };
+}
+
+/**
+ * Why a repair batch's pull request among `numbers` may not land, or null: a member left it (src/repair), or has an event the item core
+ * has not handled yet, which may be the hold or push that takes it out. The batch row hears of that only once the item core did, so the
+ * members are read here, as the landing's own items are. `rows`, `pending`: the reads the caller made already.
+ */
+async function batchMembersStop(db: Db, repo: string, numbers: readonly number[], rows: ReadonlyMap<string, ItemRow>, pending?: ReadonlySet<number>): Promise<(Refused & { number: number }) | null> {
+  const batches = numbers.flatMap((number) => { const r = rows.get(itemId({ repo, number }))?.repair; return r?.kind === "batch" ? [{ number, repair: r }] : []; });
+  if (!batches.length) return null;
+  const [members, waiting] = await db.together(() => Promise.all([
+    loadItemRows(db, batches.flatMap((b) => b.repair.members.map((member) => ({ repo, number: member })))), pending ? Promise.resolve(pending) : itemsWithPending(db, repo),
+  ]));
+  for (const { number, repair } of batches) {
+    const name = shownRef(repo, number);
+    if (repair.left?.length) return { refused: `${name}: ${repair.left.map((n) => shownRef(repo, n)).join(", ")} left its repair batch`, number };
+    for (const member of repair.members) {
+      const row = members.get(itemId({ repo, number: member }));
+      if (row?.state === "merged") continue;
+      if (waiting.has(member)) return { refused: `${name}: an event of ${shownRef(repo, member)}, a member of its repair batch, is not handled yet`, number };
+      if (row?.repair?.kind !== "member" || row.repair.batch !== repair.id || row.parked) return { refused: `${name}: ${shownRef(repo, member)} left its repair batch`, number };
+    }
+  }
+  return null;
 }
 
 /**
@@ -255,7 +279,8 @@ async function storedMerges(db: Db, repo: string, members: readonly LandMember[]
  * has the head GitHub shows for each such PR.
  */
 async function queuedMerges(db: Db, repo: string, members: readonly LandMember[], live: Live): Promise<{ as: Identity[]; moved: ReadonlyMap<number, string> } | MemberRefused> {
-  const { as, passed, refusal } = await storedMerges(db, repo, members);
+  const { as, passed, refusal: stored, rows } = await storedMerges(db, repo, members);
+  const refusal = stored ?? await batchMembersStop(db, repo, members.map((m) => m.number), rows);
   let read: Live = live;
   if (live.heads && passed.length) {
     try {
@@ -347,6 +372,8 @@ export async function guardTrain(db: Db, repo: string, land: readonly TrainMembe
     const later = laterApproval(row, head, approvedAt);
     if (later !== null && later !== newer) return { refused: `${name}: approved at ${short(later)} since` };
   }
+  const stopped = await batchMembersStop(db, repo, land.map((l) => l.number), rows, pending);
+  if (stopped) return { refused: stopped.refused };
   return { scope: "repo", need: "merge", repo, as: "app", land: land.map(({ number, head }) => ({ number, head })), moved: new Map() } as unknown as GuardedLand;
 }
 
@@ -354,7 +381,10 @@ export async function guardTrain(db: Db, repo: string, land: readonly TrainMembe
  * Why what guardLand let through may not land any more by what the tables say now, or null: read right before the landing's GitHub
  * writes begin, since the live reads between the grant and them take time in which a switch or a PR's place in the queue may change.
  */
-export const landingStopped = async (db: Db, g: GuardedLand): Promise<Refused | null> => (await storedMerges(db, g.repo, g.land)).refusal;
+export const landingStopped = async (db: Db, g: GuardedLand): Promise<Refused | null> => {
+  const { refusal, rows } = await storedMerges(db, g.repo, g.land);
+  return refusal ?? await batchMembersStop(db, g.repo, g.land.map((m) => m.number), rows);
+};
 
 /**
  * The item core's grant to approve the fork runs GitHub holds on a batch PR at its tip: every member passes guardQueuedMerge at its

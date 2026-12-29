@@ -16,7 +16,7 @@ export interface SimClock {
 
 /** GitHub as the core sees it: writes go into the mirror tables and send the events a webhook or poll would. */
 export interface FakeGithub {
-  openPr(o: { repo: string; author: string; draft?: boolean; fork?: boolean }): Promise<ItemKey>;
+  openPr(o: { repo: string; author: string; draft?: boolean; fork?: boolean; title?: string }): Promise<ItemKey>;
   openIssue(o: { repo: string; author: string }): Promise<ItemKey>;
   /** A push by someone other than AutoCraft; returns the new head. */
   push(item: ItemKey, by: string): Promise<string>;

@@ -418,7 +418,7 @@ export function commandsOf(p: Exclude<Parsed, { kind: "ambiguous" }>, o: { repo:
       case "ignore": if (x.args) out.push({ word: "ignore", target: x.args }); break;
       // A written `owner/repo` is resolved to a tracked repo, and `#n` (an empty repo here) to each item's own, before it applies (resolveAfter).
       case "after": out.push({ word: "after", on: x.on.map((k) => ({ repo: k.repo ?? "", number: k.number })) }); break;
-      case "backlog": case "hold": case "resume": case "take": case "release": case "update": out.push({ word: x.word }); break;
+      case "backlog": case "hold": case "resume": case "take": case "release": case "update": case "batch-and-fix": out.push({ word: x.word }); break;
     }
   }
   const implement = out.find((c): c is Extract<Command, { word: "implement" }> => c.word === "implement");
@@ -1011,7 +1011,7 @@ async function checkItem(db: Db, req: Request, by: By, s: RequestStore, o: Reque
     holds: holdsOf(facts), implementationPr: implementationPrOf(facts), approverOut: approverOutOn(facts), refused: refusedHere(facts), ...(req.replyTo ? { replyRef: req.replyTo } : {}),
   });
   // Merge train off: a merge command, or an answer that approves a merge, is refused; an approval given before stays.
-  const approves = runs.some((c) => c.word === "merge" || ((c.word === "implement" || c.word === "plan") && c.thenMerge))
+  const approves = runs.some((c) => c.word === "merge" || c.word === "batch-and-fix" || ((c.word === "implement" || c.word === "plan") && c.thenMerge))
     || (applied.row.approved !== null && applied.row.approved.login !== row.approved?.login);
   if (approves) {
     const off = await s.trainOff(db, key.repo);

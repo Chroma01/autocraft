@@ -26,7 +26,7 @@ export type CloseReason = { as: "completed" | "not-planned" } | { as: "duplicate
 
 /** One command word with its arguments, as the parser understood it. */
 export type CommandPart =
-  | { word: "review" | "investigate" | "fix-up" | "implement" | "plan" | "merge" | "backlog" | "hold" | "resume" | "take" | "release" | "autorepin" | "ignore" | "update"; args?: string }
+  | { word: "review" | "investigate" | "fix-up" | "implement" | "plan" | "merge" | "backlog" | "hold" | "resume" | "take" | "release" | "autorepin" | "ignore" | "update" | "batch-and-fix"; args?: string }
   /** `args`: the person's own words for the author, as written. */
   | { word: "ask-author"; args?: string }
   /** `comment`: the person's words after `close:`, as written, posted as the closing comment. */

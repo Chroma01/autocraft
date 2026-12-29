@@ -5,13 +5,14 @@
 // a PR's CI read is due, at most once a minute; one `effects` job when other writes are due; one `status`
 // job once a merge, CI read or effects job that acted, failed, was cancelled or was resumed has ended since the last one, or a row changed
 // since (at most once a minute for those alone), or the last one failed (after a minute); a `sweep` job every SWEEP_EVERY_MS, and at once
-// when new code runs; an `estimates` job every ESTIMATES_EVERY_MS (src/sched/estimates.ts); and one `task` job per task a
+// when new code runs; a `repair` job when a repair batch is due or pull requests wait for one (src/repair); an `estimates` job every ESTIMATES_EVERY_MS (src/sched/estimates.ts); and one `task` job per task a
 // Task Runner may take now, with the login the routing bound it to, or whose run is open.
 import type { Db } from "../db/index.ts";
 import { enqueueJobs, loadLastJobPerStep, loadLiveJobs, loadSweepVersion, saveSweepVersion, type NewJob } from "../data/jobs/index.ts";
 import { SWEEP_EVERY_MS } from "../item/sweep.ts";
 import { CI_READ_MS, ciReadWork } from "../item/ci-poll.ts";
 import { ESTIMATES_EVERY_MS } from "../sched/estimates.ts";
+import { REPAIR_EVERY_MS, repairWork } from "../repair/run.ts";
 import { CORE_USER, coreOn, effectsWork, itemWork, scheduleMerges, statusDue, taskWork } from "./core-steps.ts";
 export { CORE_USER, QUEUE_POLL_MS } from "./core-steps.ts";
 import { codeVersion } from "./core-health.ts";
@@ -26,7 +27,7 @@ export async function scheduleCore(db: Db, nowMs: number = Date.now(), version?:
   const now = new Date(nowMs).toISOString();
   const live = await loadLiveJobs(db);
   const has = (step: string) => live.some((j) => j.step === step);
-  const last = await loadLastJobPerStep(db, ["ci-read", "effects", "status", "sweep", "estimates"]);
+  const last = await loadLastJobPerStep(db, ["ci-read", "effects", "status", "sweep", "repair", "estimates"]);
   const ago = (step: string) => {
     const at = last.get(step)?.requested_at;
     return at ? nowMs - Date.parse(at) : Infinity;
@@ -47,6 +48,7 @@ export async function scheduleCore(db: Db, nowMs: number = Date.now(), version?:
     if ((await loadSweepVersion(db)) !== v) newVersion = v;
     if (newVersion !== null || ago("sweep") >= SWEEP_EVERY_MS) job("sweep");
   }
+  if (!has("repair") && ago("repair") >= REPAIR_EVERY_MS && (await repairWork(db, nowMs))) job("repair");
   if (!has("estimates") && ago("estimates") >= ESTIMATES_EVERY_MS) job("estimates");
   const taken = new Set(live.filter((j) => j.step === "task").map((j) => taskOfParams(j.params)));
   for (const { task: t, login } of await taskWork(db, now)) {

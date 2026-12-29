@@ -8,7 +8,7 @@ import { tk } from "../i18n/index.ts";
 import { WEIGHT_NORMAL, WEIGHT_WORDS, type Control, type Entry, type WeightWord } from "../commands/parsed.ts";
 
 /** The command words the parser reads today (vocab.ts COMMANDS). */
-export type CommandWord = "review" | "investigate" | "fix-up" | "implement" | "plan" | "merge" | "drop" | "fix" | "ask-author" | "backlog" | "close" | "hold" | "resume" | "take" | "release" | "autorepin" | "ignore" | "update";
+export type CommandWord = "review" | "investigate" | "fix-up" | "implement" | "plan" | "merge" | "drop" | "fix" | "ask-author" | "backlog" | "close" | "hold" | "resume" | "take" | "release" | "autorepin" | "ignore" | "update" | "batch-and-fix";
 
 export type SkillId = CommandWord | "plan" | "weight" | "after";
 export type SequenceId = "review and merge" | "review and plan" | "review and plan and merge" | "review and implement" | "investigate and implement" | "investigate and implement and merge" | "fix-up and merge" | "implement and merge";
@@ -248,6 +248,15 @@ export const SKILLS: readonly SkillDef[] = [
     example: "update: move the builds into workspaces",
     routerHint: "Merges the default branch (main or master) into the pull request's branch, keeping the author's commits, with conflicts resolved by a model; then carries out the person's further instructions, if any, on the merged head. People say: merge main first, update the branch, bring it up to date with main, sync with master, merge main in and then rework the builds. Put the work asked for after the merge in its instructions. Not merge (which lands the pull request in the default branch).",
     applies: { kinds: PR }, takes: ["instructions"], steps: [{ task: "update" }, { task: "do", optional: true, back: true }], approvesMerge: false, risk: "medium", who: STAFF, available: true,
+  },
+  {
+    kind: "skill", id: "batch-and-fix", word: "batch-and-fix", name: "batch and fix", usage: "batch and fix[: <pull requests>]", aliases: ["batch and fix", "batch-fix"], entry: null, more: true,
+    summary: tk("Merge stuck pull requests together into one pull request of AutoCraft's own, and fix that one."),
+    does: tk("Approves each named pull request for merge at its head, then merges them together on a branch of AutoCraft's own and opens one pull request from it, where AutoCraft can push: conflicts, red CI and blocking findings are fixed there, and the merge train lands it. The authors' commits stay as they are, so each pull request shows merged when it lands. At most 8 go into one pull request. One that cannot be resolved, or that a failure points at, leaves with the reason and gets its question back; the rest go on. A pull request whose own commits change CI workflows is refused."),
+    back: tk("Only at a blocker."),
+    example: "batch and fix: photocraft#12, photocraft#15",
+    routerHint: "Merges several stuck pull requests together on a branch of AutoCraft's own, repairs them there in one pull request and lands them, which approves the merge of each. People say: batch and fix these, take them all, merge them together and fix them. Not a plain merge (merge), not a fix-up of one pull request's findings (fix-up).",
+    applies: { kinds: PR }, takes: [], steps: MERGE_STEPS, approvesMerge: true, risk: "high", who: STAFF, available: true,
   },
   {
     kind: "skill", id: "autorepin", word: "autorepin", name: "autorepin", usage: "autorepin <pull request> [via <branch>]", aliases: ["auto-repin", "auto repin"], entry: null, more: true,

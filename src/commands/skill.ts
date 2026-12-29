@@ -97,7 +97,7 @@ export function skillCommands(name: string, a: SkillArgs, repo: string): SkillCo
     // `after` only holds the goal work of the same command, so it is never a skill run alone.
     case "after":
       return no(t("after holds the goal work of a command until the items it names have landed: send it at the end of that command, as in implement and merge after #443."));
-    case "backlog": case "hold": case "resume": case "take": case "release":
+    case "backlog": case "hold": case "resume": case "take": case "release": case "batch-and-fix":
       out.push({ word: e.id });
       break;
     case "ask": case "do":

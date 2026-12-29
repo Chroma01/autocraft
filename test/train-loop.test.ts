@@ -587,6 +587,22 @@ test("the grant to land reads the items again: a hold, a withdrawn approval or a
   assert.match((await refused())!, /held by ola/);
 });
 
+test("the grant to land a repair batch's pull request reads its members: one that left, or has an event not taken, refuses it", async () => {
+  const w = await setup([1, 2], "new");
+  await w.db.prepare("DELETE FROM item_event_inbox").run();
+  const batch = JSON.stringify({ kind: "batch", id: 7, members: [2] }), member = JSON.stringify({ kind: "member", head: "sha2", at: T0, by: { login: "ola", at: T0, via: "github" }, batch: 7, pr: 1, asked: null });
+  await w.db.prepare("UPDATE item_state SET repair = ? WHERE number = 1").run(batch);
+  await w.db.prepare("UPDATE item_state SET repair = ? WHERE number = 2").run(member);
+  const land = [{ number: 1, head: "sha1", approvedAt: Date.parse(T0), newer: null }];
+  const refused = async () => { const g = await guardTrain(w.db, "app", land, false); return "refused" in g ? g.refused : null; };
+  assert.equal(await refused(), null, "its members still hold");
+  await w.db.prepare("INSERT INTO item_event_inbox (event, event_key, next_at, created_at) VALUES (?, ?, ?, ?)").run(JSON.stringify({ item: { repo: "app", number: 2 }, at: T0, kind: "command" }), "hold", T0, T0);
+  assert.match((await refused())!, /an event of .*2, a member of its repair batch, is not handled yet/);
+  await w.db.prepare("DELETE FROM item_event_inbox").run();
+  await w.db.prepare("UPDATE item_state SET repair = NULL WHERE number = 2").run();
+  assert.match((await refused())!, /2 left its repair batch/);
+});
+
 test("switched back while a car lands: what GitHub merged is recorded first, then the other cars end", async () => {
   const w = await setup([1], "new");
   const { gh, parts } = outside();

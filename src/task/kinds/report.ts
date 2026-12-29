@@ -59,17 +59,17 @@ export const RECOMMENDED = /^\(?recommended\)?\s*[:.\-–—]?\s*/i;
  */
 export type QuestionRead = { doOptions?: "push" | "read-only"; again?: true };
 
-/** Commands that end the item's work for good: a yes runs them only when the model marked their option (questionOf). */
-const FINAL: ReadonlySet<Command["word"]> = new Set(["merge", "close"]);
+/** Commands that end the item's work for good (`batch and fix` approves its merge): a yes runs them only when the model marked their option (questionOf). */
+const FINAL: ReadonlySet<Command["word"]> = new Set(["merge", "close", "batch-and-fix"]);
 const final = (commands: readonly Command[]): boolean => commands.some((c) => FINAL.has(c.word));
 
 /**
  * The report's question, checked. Maintainers answer in words (owner, 11-24), so a question is read whenever it has text: given
  * as plain text it is a decision with no options. An option's commands are its own, else its label read as plain commands, else
- * (`doOptions`) `do <label>`, else (`again`) `answer <label>`; a label reads as merge or close only on the marked option. When every option reads, the options are kept, so a later yes runs what they say; otherwise the
+ * (`doOptions`) `do <label>`, else (`again`) `answer <label>`; a label reads as merge, close or batch and fix only on the marked option. When every option reads, the options are kept, so a later yes runs what they say; otherwise the
  * question lists the options' labels in its text and the maintainer answers in words. The recommendation, which a yes runs, is the
  * report's own when it reads, else the option marked recommended (a `recommended` flag or a label that starts with Recommended),
- * else (`doOptions`, `again`) the first option unless it merges or closes. Null only when the question has no text.
+ * else (`doOptions`, `again`) the first option unless it merges, closes or batches. Null only when the question has no text.
  */
 export function questionOf(r: SessionReport, repo: string, o: QuestionRead = {}): Question | null {
   const raw: unknown = r.question;

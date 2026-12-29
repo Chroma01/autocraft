@@ -161,10 +161,10 @@ function unsent(dropped: readonly DroppedWork[], list: readonly Command[], refus
 const endsDropped = (c: Command): boolean => c.word === "merge" || c.word === "answer" || c.word === "implement" || (c.word === "do" && c.form === "push");
 
 /** Goal work a command sets: without an `after` beside it, it clears the `after` an earlier command set (ItemRow.after). */
-const CLEARS_AFTER: ReadonlySet<Command["word"]> = new Set(["review", "merge", "fix", "implement", "plan", "release", "close"]);
+const CLEARS_AFTER: ReadonlySet<Command["word"]> = new Set(["review", "merge", "fix", "implement", "plan", "release", "close", "batch-and-fix"]);
 
-/** Commands that leave an open question open: they change the priority, park the item, take it over, or only ask about it. */
-const ASIDE: ReadonlySet<Command["word"]> = new Set(["weight", "hold", "backlog", "take", "update"]);
+/** Commands that leave an open question open: they change the priority, park the item, take it over, or only ask about it; `batch and fix` leaves it until the batch's pull request holds the item. */
+const ASIDE: ReadonlySet<Command["word"]> = new Set(["weight", "hold", "backlog", "take", "update", "batch-and-fix"]);
 
 /** Whether the commands answer the item's open question; otherwise they apply beside it and it stays open. */
 export function answersQuestion(commands: readonly Command[]): boolean {
@@ -339,6 +339,19 @@ export function applicable(row: ItemRow, commands: Command[], linked: readonly L
           return no(t("{ref} merges into {base}, not the default branch {branch}; update merges only the default branch into a pull request.", { ref, base: branches.base, branch: branches.defaultBranch }));
         }
         break;
+      case "batch-and-fix": {
+        if (row.kind === "issue") return no(t("{ref} is an issue; batch and fix is for pull requests.", { ref }));
+        if (words.length > 1) return no(t("batch and fix is sent alone, or with a weight: AutoCraft makes every other step on the batch's own pull request."));
+        if (branches?.base && branches.defaultBranch && branches.base !== branches.defaultBranch) {
+          return no(t("{ref} merges into {base}, not the default branch {branch}; batch and fix merges only into the default branch.", { ref, base: branches.base, branch: branches.defaultBranch }));
+        }
+        if (row.repair?.kind === "batch") return no(t("{ref} is a repair batch's own pull request already.", { ref }));
+        if (row.repair?.kind === "member") {
+          return no(row.repair.pr ? t("{ref} is being fixed in #{pr} already.", { ref, pr: row.repair.pr }) : t("{ref} is being put into a repair batch already.", { ref }));
+        }
+        if (row.mergeStarted || row.mergeRiding) return no(t("{ref} is being merged already.", { ref }));
+        break;
+      }
       case "ignore": {
         if (row.kind === "issue" && !linkedNamed(linked, c.target).length) return no(t("{ref} is an issue; ignore is for pull requests, and for an item the issue's work waits for.", { ref }));
         if (!linkedNamed(linked, c.target).length && !pinsNamed(offDefault, c.target).length) {
@@ -575,6 +588,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
     r.requests = [];
     r.updateFirst = null;
     if (r.carry && r.carry.off === undefined) r.carry = null;
+    if (r.repair?.kind === "member") r.repair = null;
   };
 
   let stands = true, asksReview = false;
@@ -909,6 +923,22 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         lines.push(c.reason?.as === "duplicate"
           ? t("Closing as a duplicate of {of}, as {login}.", { of: `${c.reason.of.repo}#${c.reason.of.number}`, login: by.login })
           : reason === "not-planned" ? t("Closing as not planned, as {login}.", who) : t("Closing as completed, as {login}.", who));
+        break;
+      }
+      case "batch-and-fix": {
+        // The open question stays until the batch's pull request holds this one (next.ts keptBeside), and is asked again if it gives it back.
+        const q = o.question && !proposalOf(o.question) ? o.question : null;
+        start("merge");
+        // The sender approves, at the head they saw, whoever approved the merge before: the batch is formed per approver (src/repair/step.ts
+        // gather), so what one person sends together stays one group, and it is opened in their name.
+        r.approved = atSeen(by);
+        clearWork();
+        const head = o.seenHead ?? o.head ?? "";
+        r.repair = {
+          kind: "member", head, at: by.at, by: r.approved, batch: null, pr: null,
+          asked: q ? { kind: q.kind, text: q.text, recommendation: q.recommendation, ...(q.options ? { options: q.options } : {}), cause: q.cause, ...(q.inbox ? { inbox: q.inbox } : {}) } : null,
+        };
+        lines.push(t("Approved for merge by {login}: AutoCraft merges it with the others sent with it into one pull request of its own, fixes that one and lands it.", { login: r.approved.login }));
         break;
       }
       case "ignore": {

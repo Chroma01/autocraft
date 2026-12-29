@@ -211,7 +211,9 @@ export async function followUpEffects(db: Db, item: ItemKey, at: string, lows: s
   };
   // Listed parts are filed only for items a person approved (design 2.1); a goal review's PR merged by hand files none.
   if (row.approved) {
-    const listed = row.parts.filter((p) => p.state === "listed" && p.filedAs === undefined && !uncounted(p));
+    // A blocker the item's repair batch took over (Part.inBatch) is the batch's to make while the item is still its member.
+    const batchMade = (p: Part): boolean => p.inBatch !== undefined && read.repair?.kind === "member" && read.repair.batch === p.inBatch;
+    const listed = row.parts.filter((p) => p.state === "listed" && p.filedAs === undefined && !uncounted(p) && !batchMade(p));
     const { filed, named } = await placementRepos(db, item, listed);
     for (const p of listed) {
       const up = p.placement?.upstream;

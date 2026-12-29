@@ -16,12 +16,12 @@ import { recordedMergeBase } from "../task/review/diff.ts";
 import { autoEligible } from "../core/rules.ts";
 import { answerHolds, answerIsOf, readLogged, sensitiveReader, sensitiveRules, type SensitiveRead } from "../core/sensitive-read.ts";
 import { refereeClosed } from "../classify/settled.ts";
-import { isCarryBranch, isTrainBranch, itemId, type AutoReviewMark, type ItemKey } from "./contract.ts";
+import { isCarryBranch, isRepairBranch, isTrainBranch, itemId, type AutoReviewMark, type ItemKey } from "./contract.ts";
 import { emit } from "./events.ts";
 import { keepSensitive, loadFactsMany } from "./facts.ts";
 
 /**
- * An idle open PR nobody started, not a draft and not on a carry branch, with its mirror row, whether the automatic review was
+ * An idle open PR nobody started, not a draft and not on a carry or repair branch, with its mirror row, whether the automatic review was
  * decided on it (ItemRow.autoReview) and when a sync last saw it marked ready (ItemRow.readyAt).
  */
 export type IdlePr = { item: ItemKey; head: string; base: string; author: string; authorId: number | null; authorType: string | null; autoReview: AutoReviewMark | null; readyAt: string | null; createdAt: string | null };
@@ -55,7 +55,7 @@ export async function idlePrs(db: Db, repo: string, items?: readonly ItemKey[]):
   const own = [...prs.values()].some((p) => isTrainBranch(p.head_ref)) ? await loadOwnIntegration(db, [repo]) : null;
   return keys.flatMap((k) => {
     const p = prs.get(itemId(k));
-    if (p?.state !== "OPEN" || Number(p.is_draft ?? 0) === 1 || !p.head_oid || !p.author || isCarryBranch(p.head_ref) || own?.has(`${k.repo}#${k.number}`)) return [];
+    if (p?.state !== "OPEN" || Number(p.is_draft ?? 0) === 1 || !p.head_oid || !p.author || isCarryBranch(p.head_ref) || isRepairBranch(p.head_ref) || own?.has(`${k.repo}#${k.number}`)) return [];
     return [{ item: k, head: p.head_oid, base: p.base_ref ?? "", author: p.author, authorId: p.author_id ?? null, authorType: p.author_type ?? null, autoReview: rows.get(itemId(k))?.autoReview ?? null, readyAt: rows.get(itemId(k))?.readyAt ?? null, createdAt: p.created_at ?? null }];
   });
 }
