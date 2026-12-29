@@ -19,7 +19,8 @@ import { ghRepo, writtenRepoOf } from "../owners.ts";
 import { Client, type Querier } from "../mirror.ts";
 import { CLAUDE_PROMPTS } from "../prompts/index.ts";
 import { checksOfAll } from "../github/pr-checks.ts";
-import { cachedDiff, codeDiff, ghDiff, type DiffFetcher } from "../task/review/diff.ts";
+import { codeDiff, ghDiff, type DiffFetcher } from "../task/review/diff.ts";
+import { cachedOrGit, orGit } from "../task/review/own-diffs.ts";
 import { REPO_PATH } from "../sandbox/command.ts";
 import type { Lint } from "../replylint.ts";
 import { compareCanonical, canonInfo, canonInfoAll, pickCanonical, type CanonInfo } from "./canonical.ts";
@@ -144,7 +145,11 @@ async function prInput(x: Ctx, repo: string, numbers: number[]): Promise<Compare
     const it = bodyOf(x, repo, n);
     let diff = "", files: string[] = [];
     if (it.head_oid) {
-      const d = await cachedDiff(repo, n, it.head_oid, x.deps.fetchDiff);
+      // A diff GitHub does not serve (over its size limit, or at its 300-file bound) is read from git (cachedOrGit, orGit).
+      let d = it.base_ref ? await cachedOrGit(repo, n, it.head_oid, it.base_ref, x.deps.fetchDiff) : await orGit(x.deps.fetchDiff)(repo, n, it.head_oid);
+      // GitHub shows the PR on another base branch than the mirror holds (a retarget the sync has not read yet): its changes are
+      // against that one, not unavailable. The mirror is not written here.
+      if (!d.ok && d.retargeted) d = await cachedOrGit(repo, n, it.head_oid, d.retargeted.to, x.deps.fetchDiff);
       if (d.ok) {
         let cd = codeDiff(d.text);
         if (!cd.files.length && cd.testsOmitted.length) cd = codeDiff(d.text, true);

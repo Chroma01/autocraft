@@ -6,10 +6,11 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { join } from "node:path";
 import { after, test } from "node:test";
 import type { KubeApi } from "../src/build/kube-api.ts";
-import { setSourceMaxMib, SourceTooLargeError, sourceTooLargeText } from "../src/build/source-limit.ts";
+import { parseSourceTooLargeText, setSourceMaxMib, SourceTooLargeError, sourceTooLargeText } from "../src/build/source-limit.ts";
 import { sourceRefusalOf } from "../src/build/tasks.ts";
 import { createWorkspace, getWorkspace } from "../src/build/workspaces.ts";
 import { insertSession } from "../src/data/task/index.ts";
+import { infraLayerOf } from "../src/effects/infra.ts";
 import { loadOwners, resetOwners } from "../src/owners.ts";
 import { gateInfraEnd } from "../src/task/session.ts";
 import { workspaceFor, type Seed } from "../src/task/workspace.ts";
@@ -276,4 +277,83 @@ test("a source a few KiB over its limit never reads as equal to it", () => {
   const text = sourceTooLargeText("r", "a".repeat(40), limit + 4096, limit, "source_max_mib");
   const [, size, max] = /is ([\d.]+) MiB, over the ([\d.]+) MiB/.exec(text) ?? [];
   assert.ok(Number(size) > Number(max), text);
+  // Read back out of a failed workspace's error, the size is still over the limit.
+  const parsed = parseSourceTooLargeText(`workspace 3 is failed: Seeding failed: ${text}`);
+  assert.ok(parsed !== null && parsed.bytes > limit, JSON.stringify(parsed));
+  assert.equal(parseSourceTooLargeText("workspace 3 is failed: The workspace pod stopped (OOMKilled)"), null);
+});
+
+test("a seed's size refusal ends the run on the size when the task's process cannot measure the source, with one workspace made", async () => {
+  const s = await setup();
+  try {
+    const { insertRun, insertTask, loadTask } = await import("../src/data/task/index.ts");
+    const { runTask } = await import("../src/task/session.ts");
+    const { fixKind } = await import("../src/task/kinds/fix.ts");
+    await setSourceMaxMib(s.db, REPO, 1, "test");
+    const setting = `source_max_mib:${REPO}`;
+    // The launcher's seed refuses the source and fails the workspace with its text; this process cannot measure the source.
+    const refusal = sourceTooLargeText(REPO, SHA, 1.5 * 1024 ** 2, 1024 ** 2, setting);
+    const failSeed = async (id: number) => {
+      await s.db.run(s.db.k.updateTable("workspaces").set({ state: "failed", error: `Seeding failed: ${refusal}`.slice(0, 300) }).where("id", "=", id));
+      return { row: (await getWorkspace(s.db, id)) ?? null, seedFetch: null };
+    };
+    const unmeasured = async (): Promise<number> => { throw new Error("the clone cannot be read"); };
+    const env = { db: s.db, api: s.api, log: (l: string) => void s.log.push(l), pollMs: 1, sourceBytes: unmeasured };
+
+    const fresh = await insertSession(s.db, { item, form: "push", workspaceId: null, head: null, lastCallId: null, startedAt: NOW });
+    const refused = await workspaceFor(s.db, fresh, seed, env, { look: failSeed }).then(() => null, (e: unknown) => e);
+    assert.ok(refused instanceof SourceTooLargeError, String(refused));
+    assert.ok(refused.bytes > refused.limitBytes && refused.setting === setting, refused.message);
+    assert.equal((await s.workspaces()).length, 1, "exactly one workspace was made");
+
+    // A run that parked or restarted while that workspace started finds it failed, or sees it fail while it waits: the refusal
+    // still decides, also for a run that names no workspace of its own (one that had a model call).
+    const resumed = async (own: string | null, state: "failed" | "starting") => {
+      if (state === "starting") await s.db.run(s.db.k.updateTable("workspaces").set({ state, error: null }).where("id", "=", Number(fresh.workspaceId)));
+      const again = await workspaceFor(s.db, fresh, seed, env, { own, look: failSeed }).then(() => null, (e: unknown) => e);
+      assert.ok(again instanceof SourceTooLargeError, `${state}, own ${own}: ${String(again)}`);
+      assert.equal((await s.workspaces()).length, 1, `${state}, own ${own}: no second workspace was made`);
+    };
+    for (const own of [fresh.workspaceId, null]) {
+      await resumed(own, "failed");
+      await resumed(own, "starting");
+    }
+
+    // The same refusal through a task's run: it ends on the size, and no other workspace is made.
+    const on = { repo: REPO, number: 9 };
+    const fix = await insertTask(s.db, { item: on, kind: "fix", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: SHA }, NOW);
+    const task = { ...(await loadTask(s.db, fix.id))!, state: "running" as const };
+    const run = await insertRun(s.db, { taskId: task.id, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: NOW });
+    const before = (await s.workspaces()).length;
+    const end = await runTask(s.db, task, run, fixKind, {
+      turn: async () => { throw new Error("the session is not asked"); },
+      workspace: {
+        async workspaceFor(d, session, sd, stop, r) {
+          return await workspaceFor(d, session, sd, { ...env, ...(stop && { stop }) }, { ...r, look: failSeed });
+        },
+        async placeInputs() {}, async readChange() { return null; }, async releaseWorkspace() {},
+      },
+      taskState: async () => "running",
+      inputs: {
+        item: async () => ({ title: "Crash", body: "", comments: [] }), parts: async () => [], question: async () => null, isPr: async () => true,
+        prDiff: async () => null, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false,
+      },
+    });
+    assert.ok(end.end === "source-size", JSON.stringify(end));
+    assert.ok(end.bytes > end.limitBytes && end.setting === setting, JSON.stringify(end));
+    assert.equal((await s.workspaces()).length, before + 1, "the run made exactly one workspace");
+
+    // Raised above the refused size, the same refusal is the workspace layer's failure.
+    await setSourceMaxMib(s.db, REPO, 8, "test");
+    const again = await insertSession(s.db, { item: { repo: REPO, number: 10 }, form: "push", workspaceId: null, head: null, lastCallId: null, startedAt: NOW });
+    const infra = await workspaceFor(s.db, again, seed, env, { look: failSeed }).then(() => null, (e: unknown) => e);
+    assert.ok(!(infra instanceof SourceTooLargeError) && infraLayerOf(infra) === "workspace", String(infra));
+    // A resumed run whose failed workspace was refused under the old limit requests another.
+    const had = (await s.workspaces()).length;
+    await workspaceFor(s.db, fresh, seed, env, { own: fresh.workspaceId, look: failSeed }).catch(() => {});
+    assert.equal((await s.workspaces()).length, had + 1, "the raised limit gets a new workspace");
+  } finally {
+    resetOwners();
+    await s.t.close();
+  }
 });

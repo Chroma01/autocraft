@@ -12,11 +12,12 @@ import { after, beforeEach, test } from "node:test";
 import { decodeManifest, encodeManifest, makeHeader } from "../src/warm/manifest.ts";
 import { authenticate, createEnv, kubeReport, updateEnv } from "../src/build/envs.ts";
 import { deleteSetting, writeSetting } from "../src/data/control/index.ts";
+import { loadPodPhases } from "../src/data/build/index.ts";
 import { KubeError, type CapacityApi, type ExecResult, type KNode, type KPod, type KPvc, type KResourceQuota, type KubeApi } from "../src/build/kube-api.ts";
 import { podLimits, podRequest } from "../src/build/capacity.ts";
 import { launcherPass, LauncherState, MAX_RESTARTS } from "../src/build/launcher.ts";
 import { computeChecks } from "../src/health-checks.ts";
-import { BUILD_CLASSES, DEFAULT_SETTINGS, groupsOf, PENDING_LIMIT_MS, PREFER_WORKERS, preferWorkers, kubeCapabilities, parseSettings, quantity, stepPod, taskLimits, taskRequest, type Prepared, missingNamesOf, PACKAGES_CHECK, parsePackagesMissing } from "../src/build/pods.ts";
+import { BUILD_CLASSES, DEFAULT_SETTINGS, groupsOf, LIST_GRACE_MS, PENDING_LIMIT_MS, PREFER_WORKERS, preferWorkers, kubeCapabilities, parseSettings, quantity, stepPod, taskLimits, taskRequest, type Prepared, missingNamesOf, PACKAGES_CHECK, parsePackagesMissing } from "../src/build/pods.ts";
 import { claim, createTask, getTask, sourceRefusalOf, warmKeyOf } from "../src/build/tasks.ts";
 import { podPhase } from "../src/worker/pod.ts";
 import { clearBuildSize, setBuildSize, setWarmTarget } from "../src/build/sizing.ts";
@@ -98,7 +99,7 @@ class FakeKube implements KubeApi, CapacityApi {
   async listPvcs(_ns: string, sel: string) { return [...this.pvcs.values()].filter((v) => matches(v.metadata.labels, sel)); }
   async createPvc(_ns: string, pvc: object) { this.#refused("pvc", pvc); const v = structuredClone(pvc) as KPvc; this.pvcs.set(v.metadata.name, v); }
   async deletePvc(_ns: string, name: string) { this.pvcs.delete(name); }
-  async getNode() { return null; }
+  async getNode(name: string) { return (this.nodes as KNode[]).find((n) => n.metadata.name === name) ?? null; }
   /** What the capacity reads return; `forbidden` makes them throw as a 403 would. */
   nodes: object[] = [];
   quotas: object[] = [];
@@ -972,6 +973,8 @@ test("a task pod recreated after a disruption stays on its volume's node; an evi
   const id = await simple();
   await pass();
   const first = kube.only(id);
+  // The first pod was scheduled, so its volume bound on that node, as a real cluster does.
+  [...kube.pvcs.values()].find((v) => v.metadata.labels?.["craft.build/task"] === String(id))!.status = { phase: "Bound" };
   first.status = { phase: "Failed", conditions: [{ type: "DisruptionTarget", status: "True", reason: "TerminationByKubelet" }] };
   await pass();
   const again = kube.only(id);
@@ -995,6 +998,51 @@ test("a task pod recreated after a disruption stays on its volume's node; an evi
   assert.equal(t.state, "failed");
   assert.equal((await queued(id)).attempts, 1);
   assert.match(t.summary ?? "", /exceeds the limit/);
+});
+
+test("a task pod recreated before any pod was scheduled is placed again when short of room, and claims go on", async () => {
+  kube.nodes = [node("node-a", "64")];
+  const id = await simple();
+  await capacityPass();
+  const first = kube.only(id);
+  const volumeOf = (p: Pod) => p.spec.volumes[0].persistentVolumeClaim.claimName as string;
+  const claimName = volumeOf(first);
+  // The first pod vanishes on a Ready node before it was ever scheduled: a disruption with no pod object.
+  kube.pods.delete(first.metadata.name);
+  clock += LIST_GRACE_MS + 1_000;
+  await capacityPass();
+  const again = kube.only(id);
+  assert.notEqual(again.metadata.name, first.metadata.name);
+  assert.equal(again.metadata.labels!["craft.build/stage"], "0");
+  assert.equal(volumeOf(again), claimName, "the same volume");
+  const run = async () => (await db.get(db.k.selectFrom("build_pod_runs").select(["disruptions"]).where("task_id", "=", id)))!;
+  assert.ok(Number((await run()).disruptions) > 0);
+  assert.notEqual(kube.pvcs.get(claimName)?.status?.phase, "Bound", "no pod was scheduled, so the volume is unbound");
+  const phases = await loadPodPhases(db, "build", [id]);
+  assert.ok(phases.some((p) => p.pod === first.metadata.name && p.phase === "created"), "the vanished pod is recorded");
+
+  kube.pvcs.get(claimName)!.status = { phase: "Pending" };
+  again.status = structuredClone(UNSCHEDULABLE);
+  const other = await simple();
+  await capacityPass();
+  assert.equal((await queued(other)).state, "queued", "nothing new is claimed while our pod is unschedulable");
+  const attempts = (await queued(id)).attempts;
+  clock += PENDING_LIMIT_MS + 60_000;
+  await capacityPass();
+  const placed = kube.only(id);
+  assert.notEqual(placed.metadata.name, again.metadata.name, "its volume is unbound: it is placed again instead of waiting for room");
+  assert.equal(placed.metadata.labels!["craft.build/stage"], "0");
+  assert.equal(volumeOf(placed), claimName);
+  assert.deepEqual({ ...await queued(id) }, { state: "running", attempts });
+
+  placed.status = { phase: "Running" };
+  await capacityPass();
+  assert.equal((await queued(other)).state, "running", "once the pod is placed, the environment claims again");
+
+  await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "in", [id, other]));
+  await capacityPass();
+  assert.equal(kube.pods.size, 0);
+  kube.nodes = [];
 });
 
 test("a step pod its volume's node has no room for starts the task again from its first pod on a new volume; a first pod waits", async () => {

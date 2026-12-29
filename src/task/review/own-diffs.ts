@@ -5,7 +5,7 @@ import { BASE_NAME } from "../../core/rules.ts";
 import { exec, fixupDir, Git } from "../../github/git.ts";
 import { ghRepo, slugOf } from "../../owners.ts";
 import { sharedName } from "../../sandbox/command.ts";
-import { cachedDiff, gh, ghDiff, type DiffFetcher, type DiffResult } from "./diff.ts";
+import { cachedDiff, dropGithubDiff, gh, ghDiff, type DiffAt, type DiffFetcher, type DiffResult } from "./diff.ts";
 
 /** `before`: the PR's own diff at the earlier head; `after`: at the later one. */
 export type OwnDiffs = { ok: true; before: string; after: string } | { ok: false; error: string };
@@ -67,17 +67,31 @@ export const roundOwnDiffs: OwnDiffReader = async (repo, number, baseRef, from, 
 };
 
 /**
- * The PR's diff from git when GitHub does not serve it: `head` against its merge base with `base`, as GitHub's compare of the
- * two would show it, from AutoCraft's clone of the repo. No size limit: the diff is computed locally.
+ * Whether `name` is a branch name git takes in a ref (git check-ref-format), such as `release+ci`: no control or space character, none
+ * of `~ ^ : ? * [ \\`, no `..`, `@{` or `//`, no component that starts with `.` or ends with `.lock`, and no leading or trailing `/` or
+ * trailing `.`. Not BASE_NAME's allowlist, which a PR's base branch may be outside of. Never `:`, so it cannot shape a refspec.
  */
-export async function gitPrDiff(repo: string, number: number, at: { head: string; base: string }, git = new Git(exec, fixupDir(), repo)): Promise<DiffResult> {
-  if (!sharedName(repo) || !SHA.test(at.head) || !SHA.test(at.base)) return { ok: false, tooLarge: false, error: "unusable repository or commit name" };
+export function isRefBranch(name: string): boolean {
+  if (!name || name.length > 255 || name === "@" || name.includes("..") || name.includes("@{") || name.includes("//") || name.startsWith("/") || name.endsWith("/") || name.endsWith(".")) return false;
+  for (const ch of name) { const c = ch.codePointAt(0)!; if (c <= 0x20 || c === 0x7f || "~^:?*[\\".includes(ch)) return false; }
+  return name.split("/").every((part) => !part.startsWith(".") && !part.endsWith(".lock"));
+}
+
+/**
+ * The PR's diff from git when GitHub does not serve it: `head` against its merge base with the base branch as it is now (`branch`,
+ * fetched now) or with the commit `base`, as GitHub's compare of the two would show it, from AutoCraft's clone of the repo. No size
+ * limit: the diff is computed locally.
+ */
+export async function gitPrDiff(repo: string, number: number, at: DiffAt, git = new Git(exec, fixupDir(), repo)): Promise<DiffResult> {
+  const usable = "branch" in at ? isRefBranch(at.branch) : SHA.test(at.base);
+  if (!sharedName(repo) || !SHA.test(at.head) || !usable) return { ok: false, tooLarge: false, error: "unusable repository, branch or commit name" };
   try {
     const { owner: org, name: ghName } = ghRepo(repo);
+    const base = "branch" in at ? await git.fetchBase(org, ghName, at.branch) : at.base;
     await git.fetchPr(org, ghName, number).catch(() => null);
-    for (const sha of [at.base, at.head]) if (!(await git.fetchCommit(org, ghName, sha))) return { ok: false, tooLarge: false, error: `commit ${sha.slice(0, 7)} could not be fetched` };
-    const mergeBase = (await git.must(["merge-base", at.base, at.head])).trim();
-    return { ok: true, text: await git.diffText(mergeBase, at.head) };
+    for (const sha of "branch" in at ? [at.head] : [base, at.head]) if (!(await git.fetchCommit(org, ghName, sha))) return { ok: false, tooLarge: false, error: `commit ${sha.slice(0, 7)} could not be fetched` };
+    const mergeBase = (await git.must(["merge-base", base, at.head])).trim();
+    return { ok: true, text: await git.diffText(mergeBase, at.head), mergeBase };
   } catch (e) { return { ok: false, tooLarge: false, error: errorOf(e) }; }
 }
 
@@ -85,28 +99,32 @@ export async function gitPrDiff(repo: string, number: number, at: { head: string
  * `fetch` with git in its place when GitHub read the pull request at the wanted head but did not serve its diff (`at`: over its size
  * limit or a failed compare). A diff neither gives is a read failure (`tooLarge` false), since no size makes a diff unreadable, and
  * keeps `at`, which tells it from a pull request GitHub did not give at that head.
- * A head that moved stays marked (`moved`), so the caller does not take it for an unreadable diff.
+ * A head that moved stays marked (`moved`), and so does another base branch (`retargeted`), so the caller does not take it for an unreadable diff.
  */
-export const orGit = (fetch: DiffFetcher, fromGit: typeof gitPrDiff = gitPrDiff): DiffFetcher => async (repo, number, head) => {
-  const r = await fetch(repo, number, head);
+export const orGit = (fetch: DiffFetcher, fromGit: typeof gitPrDiff = gitPrDiff): DiffFetcher => async (repo, number, head, base) => {
+  const r = await fetch(repo, number, head, base);
   if (r.ok) return r;
-  if (!r.at) return { ok: false, tooLarge: false, error: r.error, ...(r.moved !== undefined && { moved: r.moved }) };
+  if (!r.at) return { ok: false, tooLarge: false, error: r.error, ...(r.moved !== undefined && { moved: r.moved }), ...(r.retargeted && { retargeted: r.retargeted }) };
   const g = await fromGit(repo, number, r.at);
   return g.ok ? g : { ok: false, tooLarge: false, error: `GitHub does not serve the diff (${r.error}); git: ${g.error}`, at: r.at };
 };
 
 /**
- * The PR's diff at `head`, GitHub's or git's (orGit) when GitHub read the pull request but did not serve its diff, each cached by
- * head in its own file.
+ * The PR's diff at `head` against the branch `base`, GitHub's or git's (orGit) when GitHub read the pull request but did not serve its
+ * diff, each cached by both in its own file. A diff of GitHub's still cached when git's is read is one GitHub no longer gives (its merge
+ * base moved), so it goes: the cache holds one valid diff, whose merge base is the recorded one (diff.ts recordedMergeBase).
  */
-export async function cachedOrGit(repo: string, number: number, head: string, fetch: DiffFetcher = ghDiff, fromGit: typeof gitPrDiff = gitPrDiff): Promise<DiffResult> {
-  const r = await cachedDiff(repo, number, head, fetch);
+export async function cachedOrGit(repo: string, number: number, head: string, base: string, fetch: DiffFetcher = ghDiff, fromGit: typeof gitPrDiff = gitPrDiff): Promise<DiffResult> {
+  const r = await cachedDiff(repo, number, head, base, fetch);
   if (r.ok || (!r.tooLarge && !r.at)) return r;
-  return await cachedDiff(repo, number, head, orGit(async () => r, fromGit), "git");
+  const g = await cachedDiff(repo, number, head, base, orGit(async () => r, fromGit), "git");
+  if (g.ok) dropGithubDiff(repo, number, head, base);
+  return g;
 }
 
-/** The PR's diff at `head` (the live head when none), GitHub's or git's (orGit), cached by head. */
-export const prDiffOrGit: DiffFetcher = async (repo, number, head) => (head ? await cachedOrGit(repo, number, head) : await orGit(ghDiff)(repo, number));
+/** The PR's diff at `head` (the live head when none) against `base` (the live one when none), GitHub's or git's (orGit), cached when both are given. */
+export const prDiffOrGit: DiffFetcher = async (repo, number, head, base) =>
+  head && base ? await cachedOrGit(repo, number, head, base) : await orGit(ghDiff)(repo, number, head, base);
 
 /**
  * The diff of AutoCraft's CI fix of a merge train car: `commit` against the car tip it was made on, from git (each commit fetched by

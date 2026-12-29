@@ -23,13 +23,13 @@ const callIdsWhere = (db: Db, ids: CallIds) => (typeof ids === "function" ? ids 
 
 /** The query of loadCalls, for a statement that reads it beside its own; callsOf maps its rows. */
 export const callsQuery = (db: Db, ids: CallIds) => queryDb(db).k.selectFrom("main.remote_calls")
-  .select(["id", "state", "error", "prompt_id", "items", "user_login", "own_lane", "run_id", "since", "queued_since", "consumed_at", "job_id", "leased_at"]).where(callIdsWhere(db, ids) as never);
+  .select(["id", "state", "error", "prompt_id", "items", "user_login", "own_lane", "run_id", "since", "queued_since", "consumed_at", "job_id", "leased_at", "parent_id"]).where(callIdsWhere(db, ids) as never);
 
 /** Call summaries by id, as loadCalls gives them. Pure. */
 export function callsOf(rows: readonly Record<string, any>[]): Map<number, CallSummary> {
   return new Map(rows.map((r) => [Number(r.id), { id: Number(r.id), state: r.state as CallState, error: r.error, promptId: r.prompt_id, items: items(r.items), userLogin: r.user_login, ownLane: Number(r.own_lane) === 1,
     runId: r.run_id === null ? null : Number(r.run_id), since: Number(r.since), queuedSince: r.queued_since === null ? null : Number(r.queued_since), consumedAt: r.consumed_at === null ? null : Number(r.consumed_at), jobId: r.job_id === null ? null : Number(r.job_id),
-    leasedAt: r.leased_at === null ? null : Number(r.leased_at) }]));
+    leasedAt: r.leased_at === null ? null : Number(r.leased_at), parentId: r.parent_id === null ? null : Number(r.parent_id) }]));
 }
 
 /** The parents of follow-up turns by id (SessionParent), with whether the credential that ran each still lives at `nowMs`. 1 statement. */

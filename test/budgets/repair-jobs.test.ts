@@ -29,7 +29,7 @@ afterEach(() => installFactsDeps({}));
 
 test("each job of a full repair batch stays within the limit of round trips", async () => {
   const w = await (await world()).repo();
-  installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
+  installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }), readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
   await writeSetting(w.db, "core_v2", "1");
   const numbers = Array.from({ length: REPAIR_MAX }, (_, i) => i + 1), last = numbers.at(-1)!;
   const x = await repairBatchOf(w, numbers, last);

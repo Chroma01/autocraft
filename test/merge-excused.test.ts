@@ -23,7 +23,7 @@ const keys = (test: string) => JSON.stringify({ [CHECK]: { steps: [{ step: "test
  */
 async function setup(n: number, fresh: boolean, red = true): Promise<World> {
   const w = (current = await (await world()).repo());
-  installFactsDeps({ sensitive: async () => [] });
+  installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }) });
   await w.pr(n);
   await w.db.prepare("UPDATE items SET base_ref = 'main' WHERE repo = 'app' AND number = ?").run(n);
   await w.db.prepare(`INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, accepted_head, wait_kind, wait_ref, wait_since, merge_head, merge_mode, merge_queued_at, updated_at)

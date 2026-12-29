@@ -10,7 +10,7 @@ export const headOf = (n: number): string => `${n}`.padEnd(40, "a");
 /** With the facts loaded in one query, as production has them: PRs 1..k spread over REPOS, each approved and waiting for the CI at its head, last read long ago while it was pending. */
 export async function waiting(k: number) {
   const w = await (await world()).repo();
-  installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }), oneQuery: true });
+  installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }), readHead: async () => ({ kind: "skip", why: "not read in this test" }), oneQuery: true });
   await putRepos(w.db, REPOS.map((name) => ({ name, visibility: "public", default_branch: "main" })));
   await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1')").run();
   for (const r of REPOS.slice(1)) await w.db.prepare("INSERT INTO tracked_repos (name, added_by, added_at, pipeline) VALUES (?, 'op', ?, 1)").run(r, T0);

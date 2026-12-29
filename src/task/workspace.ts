@@ -18,7 +18,7 @@ import { isNodeToolchain } from "../build/toolchain-choice.ts";
 import { READY_FALLBACK_MS, READY_LIMIT_MS, SEED_LIMIT_MS, sourceBytes, withArchive } from "../build/workspace-launch.ts";
 import { WakeWatch, wakeListening } from "../data/jobs/index.ts";
 import { CloneIncompleteError, isCloneIncompleteText, missingObjects, type RepairFetch } from "../build/clone-repair.ts";
-import { isSourceTooLargeText, sourceLimit, SourceTooLargeError } from "../build/source-limit.ts";
+import { isSourceTooLargeText, parseSourceTooLargeText, sourceLimit, SourceTooLargeError } from "../build/source-limit.ts";
 import {
   describeHeader, endWorkspace, execWs, getWorkspace, ITEM_SESSION_WORKSPACE_OWNER, LIVE_STATES, newWorkspace, putFiles, reseedWorkspace, RESUME_TRIES, resumeWorkspace, workspacePod, workspaceToolchain,
   type KeptWorkspace, type WorkspaceStateName,
@@ -120,9 +120,11 @@ function sessionEnvOf(envs: readonly BuildEnv[]): string {
  * the session's live one at this seed, is taken as made: never reseeded, since nothing ran in its tree yet; a run woken before its
  * first call keeps the seed that workspace was requested at (requestedBase), which is what makes it this seed. A source over the repo's
  * size limit (src/build/source-limit.ts) throws SourceTooLargeError before a workspace is made or reseeded, and when the seed
- * refused it: no other workspace is made for it. So is a commit AutoCraft's clone lacks objects of that a repair of the clone did
- * not bring (CloneIncompleteError, src/build/clone-repair.ts): thrown by the size measure before a workspace is made, by the
- * reseed, and when the seed of a workspace made here failed on it and the clone still lacks them.
+ * of a workspace made here, or of the session's one at this commit, refused it: no other workspace is made for it. So is a commit
+ * AutoCraft's clone lacks objects of that a repair of the clone did not bring (CloneIncompleteError, src/build/clone-repair.ts):
+ * thrown by the size measure before a workspace is made, by the reseed, and when the seed of a workspace made here failed on it
+ * and the clone still lacks them. When this process cannot measure the source, the size the seed's refusal gives decides. A
+ * refused size that fits the current limit is an infra failure for a workspace made here; one the session had is made again.
  */
 export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env?: WorkspaceEnv, run: RunWorkspace = {}): Promise<WorkspaceRef> {
   const at = seed.ref;
@@ -136,17 +138,28 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
   // A source over the repo's limit gets no workspace: SourceTooLargeError, which the run ends on (src/task/session.ts runTask).
   // A measure that fails leaves the check to the seed, which refuses the same source (src/build/workspace-launch.ts seed). A clone
   // that lacks objects of the commit after the measure's repair gets no workspace either: CloneIncompleteError, the run's end too.
-  const sizeCheck = async (o: { failed?: true } = {}): Promise<void> => {
+  // True when the source was measured and fits, false when it could not be measured.
+  const sizeCheck = async (o: { failed?: true } = {}): Promise<boolean> => {
     let bytes: number;
     try {
       bytes = await measure(repo, at);
     } catch (err) {
       if (err instanceof CloneIncompleteError) throw err;
       e.log(`item session ${session.id}: the source at ${short(at)} could not be measured${o.failed ? "" : "; the seed checks it"}: ${(err as Error).message}`);
-      return;
+      return false;
     }
     const limit = await sourceLimit(db, repo);
     if (bytes > limit.bytes) throw new SourceTooLargeError(repo, at, bytes, limit);
+    return true;
+  };
+  // A seed's refusal of the source at `at` for its size, when `text` (a workspace's error) holds one: measured again, it is the
+  // size's end while the source is still over the limit. When this process cannot measure it, the seed's refusal decides: the
+  // size it gives ends the run while it is over the current limit. Returns when the source may fit the limit now (raised meanwhile).
+  const seedRefusal = async (text: string | null): Promise<void> => {
+    if (!text || !isSourceTooLargeText(text) || await sizeCheck({ failed: true })) return;
+    const refused = parseSourceTooLargeText(text);
+    const limit = await sourceLimit(db, repo);
+    if (refused && refused.bytes > limit.bytes) throw new SourceTooLargeError(repo, at, refused.bytes, limit);
   };
   let made = false;
   // The kept rows answer for the first request only: a later one follows a wait.
@@ -170,6 +183,9 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
 
   const cur = session.workspaceId !== null ? await keptRow(db, Number(session.workspaceId), run.kept) : undefined;
   const { usable, toolchain } = await takenAgain(db, repo, cur, basis);
+  // A workspace of this commit that is not taken again may have failed while its run's job was parked or restarting: its seed's
+  // size refusal still decides before another is made. Not only the run's `own`, which a run that had a model call does not name.
+  if (cur && !usable && cur.repo === repo && cur.base_sha === at) await seedRefusal(cur.error);
   let id = usable ? cur!.id : await make(!cur ? null : cur.toolchain !== toolchain && cur.repo === repo ? `workspace ${cur.id} was made in ${cur.toolchain}, the repo builds in ${toolchain}` : `workspace ${cur.id} was ${cur.state}`);
   // The run's own workspace: lost, a new one is made as for any session; ready, its tree is the seed's. A run woken before its
   // first call asks for it at the commit it was requested at (src/task/session.ts pinnedSeed), so a default branch that moved
@@ -192,9 +208,10 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
     if ("lost" in ready) {
       // A workspace a stop ended reads as lost: the stop, never a new workspace. A ready one comes from a pass that checked it.
       await stop();
-      // A seed refused for the source's size (the limit was lowered since the check, or the check could not measure): measured
-      // again, it is the size's end while the source is still over the limit.
-      if (made && isSourceTooLargeText(ready.lost)) await sizeCheck({ failed: true });
+      // A seed refused for the source's size (the limit was lowered since the check, or the check could not measure), of a
+      // workspace made here or one the session already had at this commit. A size that may fit the limit now is, for one made
+      // here, a failure of the workspace layer; one the session had is made again.
+      if (made || cur!.base_sha === at) await seedRefusal(ready.lost);
       // A seed that failed on objects AutoCraft's clone lacks after its repair: while the clone still lacks them, the run ends on
       // that, not on the workspace layer, and no other workspace is made for the same commit.
       if (made && isCloneIncompleteText(ready.lost)) await stillIncomplete(repo, at);

@@ -591,7 +591,7 @@ function askedFor(row: ItemRow, f: Facts = factsOf(row, null)): Question {
   assert.ok(n.type === "ask");
   return { id: 12, item: row.item, kind: n.ask.kind, text: n.ask.text, recommendation: n.ask.recommendation, options: n.ask.options ?? [], cause: n.ask.cause, taskId: null, askedAt: T0, inbox: [], state: "open" };
 }
-const reply12 = (row: ItemRow, q: Question, o: { by?: typeof mira | { login: string; at: string; via: "auto" }; commands?: Command[]; f?: Facts } = {}) =>
+const reply12 = (row: ItemRow, q: Question, o: { by?: typeof mira | { login: string; at: string; via: "auto"; head?: string }; commands?: Command[]; f?: Facts } = {}) =>
   applyIntent(row, { item: key(7), at: T0, key: "agent:yes", kind: "answer", by: o.by ?? mira, questionId: q.id, text: "yes", commands: o.commands ?? [{ word: "yes" }] } as ItemEvent, { facts: { ...(o.f ?? factsOf(row, null)), question: q } as Facts });
 
 test("a yes to work dropped by a push the fork refuses for good carries the PR with that work, instead of sending it into the same refusal", () => {
@@ -657,8 +657,9 @@ test("an offered carry that cannot go on at the refused head sends nothing there
   const undone = { ...row, acceptedHead: BEFORE };
   // The automatic rule accepts no head, also where a person started at it and a full review read it.
   const read = factsOf({ ...row, started: miraAt }, null);
-  const reviewed = { ...read, review: { ...read.review, fullHeads: [HEAD] } } as Facts;
-  for (const out of [reply12(undone, q), reply12({ ...row, started: miraAt }, q, { by: { login: AUTO_RULE, at: T0, via: "auto" }, f: reviewed })]) {
+  // AutoCraft's own answer is judged at the head under a confirmed approver (src/item/standing.ts), so it reaches the carry check.
+  const reviewed = { ...read, review: { ...read.review, fullHeads: [HEAD] }, merge: { ...(read as Extract<Facts, { kind: "pr" }>).merge, approverWriteKnown: true } } as Facts;
+  for (const out of [reply12(undone, q), reply12({ ...row, started: miraAt }, q, { by: { login: AUTO_RULE, at: T0, via: "auto", head: HEAD }, f: reviewed })]) {
     assert.equal(out.row.carry, null);
     assert.deepEqual([out.tasks.length, out.row.requests.length], [0, 0], "nothing goes into the same refusal");
     assert.ok(out.row.droppedWork?.length, "the merge still waits for the work");

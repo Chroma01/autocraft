@@ -510,12 +510,15 @@ const countsText = (keys: string[]): string => {
   return [...n].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([k, c]) => `${k} ${c}`).join(", ");
 };
 
+/** Every swept item is re-run at least this often: the longest a pass over all of them may have ended ago. */
+const FULL_SWEEP_MS = 60 * 60_000;
+
 /**
  * The item core (design 2.6, 10.6): the last sweep's corrections (each a missed event, by the wait kind the item had), the broken
  * invariants known from the latest sweep of each part, the waits past their kind's bound (Delayed) by kind, and the items waiting
- * on an unhealthy layer of AutoCraft by layer. A broken invariant, or no sweep for three of its periods while the core is on,
- * fails; the others warn. Of the CI waits only those on a default branch with no red-main PR are bounded here (by the repo's CI
- * median): no event of AutoCraft's ends them.
+ * on an unhealthy layer of AutoCraft by layer. A broken invariant, no sweep for three of its periods while the core is on, or no
+ * pass over every swept item that ended within FULL_SWEEP_MS, fails; the others warn. Of the CI waits only those on a default
+ * branch with no red-main PR are bounded here (by the repo's CI median): no event of AutoCraft's ends them.
  */
 async function coreCheck({ db, nowMs, f }: CheckCtx): Promise<Check[]> {
   const { on, sweep, waits } = f.core;
@@ -527,9 +530,14 @@ async function coreCheck({ db, nowMs, f }: CheckCtx): Promise<Check[]> {
   const delayedKinds = waits.filter((w) => w.kind !== "infra" && late(w)).map((w) => w.kind);
   const infraLayers = waits.filter((w) => w.kind === "infra").map((w) => w.ref ?? "unknown");
   const corrected = sweep?.corrected ?? [], broken = sweep?.violations ?? [];
-  const stale = on && (!sweep || nowMs - Date.parse(sweep.at) > 3 * SWEEP_EVERY_MS);
+  const recent = on && !!sweep && nowMs - Date.parse(sweep.at) <= 3 * SWEEP_EVERY_MS;
+  // Sweeps go on from one another's cursor, so recent marks alone do not show every item re-run: the last pass that reached the
+  // last item must have ended within FULL_SWEEP_MS too. A mark of code before passes were recorded has no `full` and says nothing.
+  const passStale = recent && !!sweep.full && nowMs - Date.parse(sweep.full.at) > FULL_SWEEP_MS;
+  const stale = (on && !recent) || passStale;
   const parts = [
-    stale ? (sweep ? `no sweep since ${sweep.at.slice(11, 16)} UTC` : "no sweep has run") : null,
+    on && !recent ? (sweep ? `no sweep since ${sweep.at.slice(11, 16)} UTC` : "no sweep has run") : null,
+    passStale ? `no full sweep since ${sweep.full!.at.slice(11, 16)} UTC` : null,
     broken.length ? `${broken.length} broken invariant${broken.length === 1 ? "" : "s"} (${countsText(broken.map((v) => v.invariant))}; ${broken[0]!.ref}: ${clip(broken[0]!.detail, 120)})` : null,
     corrected.length ? `${corrected.length} sweep correction${corrected.length === 1 ? "" : "s"}, each a missed event (${countsText(corrected.map((c) => c.waitKind ?? "no wait"))})` : null,
     delayedKinds.length ? `${delayedKinds.length} delayed wait${delayedKinds.length === 1 ? "" : "s"} (${countsText(delayedKinds)})` : null,

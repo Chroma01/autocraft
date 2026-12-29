@@ -5,6 +5,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { DEFAULT_REVIEW_BOTS, withoutBotBlocks } from "./bot-text.ts";
+import { diffName } from "./diff-name.ts";
 import { oneLine, quoted } from "./quote.ts";
 
 /** `hidden`: an issue no tool shows, because the caller works from its text at an earlier time. */
@@ -223,13 +224,15 @@ function similar(db: DatabaseSync, a: Record<string, string | number>, hidden: C
   return { text: lines.length ? frame(`items similar to ${it.repo}#${it.number}`, lines.join("\n")) : "No other embedded items." };
 }
 
-function diffFile(dir: string, repo: string, number: number, head: string | null): { file: string; exact: boolean } | null {
+function diffFile(dir: string, repo: string, number: number, head: string | null, baseRef: string | null): { file: string; exact: boolean } | null {
   const base = join(dir, repo);
   if (!existsSync(base)) return null;
-  if (head && /^[0-9a-f]{7,64}$/.test(head) && existsSync(join(base, `${number}-${head}.diff`))) return { file: join(base, `${number}-${head}.diff`), exact: true };
-  // An older head's diff is better than none; the newest cached one is offered with a note.
+  const exact = head && baseRef && /^[0-9a-f]{7,64}$/.test(head) ? join(base, `${diffName(number, head, baseRef)}.diff`) : null;
+  if (exact && existsSync(exact)) return { file: exact, exact: true };
+  // A diff of an older head or against another base branch is better than none; the newest cached one is offered with a note. One whose
+  // name has no base branch may be against any.
   const prefix = `${number}-`;
-  const files = readdirSync(base).filter((f) => f.startsWith(prefix) && /^\d+-[0-9a-f]{7,64}\.diff$/.test(f))
+  const files = readdirSync(base).filter((f) => f.startsWith(prefix) && /^\d+-[0-9a-f]{7,64}(-[0-9a-f]{64})?\.diff$/.test(f))
     .map((f) => ({ f, t: statSync(join(base, f)).mtimeMs })).sort((x, y) => y.t - x.t);
   return files.length ? { file: join(base, files[0]!.f), exact: false } : null;
 }
@@ -237,11 +240,11 @@ function diffFile(dir: string, repo: string, number: number, head: string | null
 function prDiff(db: DatabaseSync, cfg: Config, a: Record<string, string | number>): ToolResult {
   const it = loadItem(db, String(a.repo), Number(a.number));
   if (it.kind !== "pr") throw new BadArgs(`${it.repo}#${it.number} is an issue, not a pull request`);
-  const found = cfg.diffs ? diffFile(cfg.diffs, it.repo, it.number, it.head_oid) : null;
+  const found = cfg.diffs ? diffFile(cfg.diffs, it.repo, it.number, it.head_oid, it.base_ref) : null;
   if (!found) return { text: `No diff of ${it.repo}#${it.number} is cached. Use the item's text and comments instead.` };
   let text = readFileSync(found.file, "utf8");
   const notes: string[] = [];
-  if (!found.exact) notes.push("The cached diff is from an earlier head commit than the PR's current head.");
+  if (!found.exact) notes.push("The cached diff may be from an earlier head commit than the PR's current head, or against another base branch.");
   if (a.file !== undefined) {
     const path = String(a.file);
     const part = text.split(/^(?=diff --git )/m).find((p) => { const m = /^diff --git a\/(.+?) b\/(.+)$/m.exec(p); return m && (m[2] === path || m[1] === path); });

@@ -397,6 +397,49 @@ test("scripts/test-report.ts leaves a file whose only failure is a failing TODO 
   assert.ok(!keys.some((k) => k.startsWith("test/zz-b.test.ts") || k.startsWith("test/zz-c.test.ts")), "no bare-path key for a TODO-only file");
 });
 
+test("scripts/test-report.ts shows how a file that ended outside a test ended and its last lines, which no list takes for a failure", async () => {
+  const { report } = await import("../scripts/test-report.ts");
+  const { missedTests, summaryTests } = await import("../src/core/failure-locations.ts");
+  const at = (file: string) => join(process.cwd(), file);
+  const [a, b, c] = ["test/zz-a.test.ts", "test/zz-b.test.ts", "test/zz-c.test.ts"];
+  // node:test names the failure of a file as a whole after the file, and gives it the exit code and signal of the file's process.
+  const ended = (file: string, exitCode: number | null, signal: string | null) => ({ type: "test:fail", data: { name: file, file: at(file), nesting: 0, details: { type: "test", duration_ms: 1, error: { failureType: "testCodeFailure", message: "test failed", cause: "test failed", exitCode, signal } } } });
+  // Lines that read as the reporter's lists and the spec output's section where they start a line.
+  const lookalikes = ["failures by file (1 files):", "    3  test/zz-x.test.ts  -- boom", "", "failing tests (1):", "  test/zz-x.test.ts: x", "", "✖ failing tests:", "test at test/zz-y.test.ts:1:1", "✖ y (1ms)"];
+  async function* events() {
+    for (let i = 1; i <= 30; i++) yield { type: "test:stdout", data: { file: at(a), message: `line ${i} of a\n` } };
+    yield { type: "test:stdout", data: { file: at(a), message: `${lookalikes.join("\n")}\n` } };
+    yield { type: "test:stderr", data: { file: at(a), message: "test/pg-suite.ts: dropping the databases of run x1 failed (spawnSync node ETIMEDOUT, after 60.0 s, at most 60 s)\n" } };
+    yield ended(a, 1, null);
+    yield { type: "test:stdout", data: { file: at(b), message: "\u001b[31mbefore the kill\u001b[0m\n" } };
+    yield ended(b, null, "SIGKILL");
+    yield { type: "test:stderr", data: { file: at(c), message: "c's own output\n" } };
+    yield { type: "test:fail", data: { name: "real failure", file: at(c), nesting: 0, details: { type: "test", duration_ms: 1, error: { failureType: "testCodeFailure", message: "boom", cause: { message: "boom", code: "ERR_ASSERTION" } } } } };
+    yield { type: "test:summary", data: { duration_ms: 5, counts: { tests: 3, passed: 0, failed: 3, skipped: 0, todo: 0, cancelled: 0 } } };
+  }
+  const json = process.env.TEST_REPORT_JSON;
+  delete process.env.TEST_REPORT_JSON;
+  let out = "";
+  try {
+    for await (const s of report(0)(events())) out += s;
+  } finally {
+    if (json !== undefined) process.env.TEST_REPORT_JSON = json;
+  }
+  const head = "test files that ended outside a test (";
+  assert.ok(out.includes(head), out);
+  const lists = out.slice(0, out.indexOf(head)), section = out.slice(out.indexOf(head));
+  assert.ok(lists.split("\n").some((l) => l.includes(a) && l.includes("exit code 1")), `the list gives A's exit code:\n${lists}`);
+  assert.ok(lists.split("\n").some((l) => l.includes(b) && l.includes("SIGKILL")), `the list gives B's signal:\n${lists}`);
+  assert.ok(section.split("\n").some((l) => l.includes(a) && l.includes("exit code 1")) && section.split("\n").some((l) => l.includes(b) && l.includes("SIGKILL")), section);
+  assert.ok(section.includes("dropping the databases of run x1 failed"), `A's stderr is shown:\n${section}`);
+  assert.ok(section.includes("test at test/zz-y.test.ts:1:1"), "A's latest output is shown");
+  assert.ok(!section.includes("line 1 of a\n") && !section.includes("line 10 of a\n"), "A's earliest output is not");
+  assert.ok(section.includes("before the kill") && !section.includes("\u001b"), "B's output, without its colour codes");
+  assert.ok(!section.includes(c) && !section.includes("c's own output"), "C, which failed in a test, is not in the section");
+  assert.deepEqual(new Set(summaryTests(out)), new Set([a, b, `${c}: real failure`]), "the output lines read as no failures");
+  assert.equal(missedTests(out), null);
+});
+
 test("node:test failures are neither learned as flakes nor taken for known ones", async () => {
   const { onlyKnown, passedSince } = await import("../src/merge/flakes.ts");
   const node = ["test/a.test.ts: a fails", "test/runner.test.ts"].map((id) => ({ id, check: "unit" }));
@@ -534,7 +577,7 @@ test("a failure that names nothing waits while the default branch is red at its 
   await failsIn(6, "unit");
   const readHead = async (_db: unknown, _repo: string, h: string) => ({ kind: "failure" as const, failure: { head: h, checks: [{ name: h === "sha5" ? CHECK : "unit", conclusion: "failure", runId: 25, run: { attempt: 1, createdAt: "2026-11-29T01:30:00.000Z" }, steps: [{ job: "j", step: "Run ./check.sh", tail: "Error: Process completed with exit code 1.\n" }] }] } });
   // The PRs' CI merged them with the red head, before the fix landed.
-  const deps = { readHead, tested: async (_r: string, _n: number, _h: string, shas: readonly string[]) => new Set(shas.filter((s) => s !== fix)), freshness: async () => ({ fresh: true as const }), sensitive: async () => [] };
+  const deps = { readHead, tested: async (_r: string, _n: number, _h: string, shas: readonly string[]) => new Set(shas.filter((s) => s !== fix)), freshness: async () => ({ fresh: true as const }), sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }) };
   const plan = async (n: number, now: string) => next((await loadFacts(w.db, { repo: "app", number: n }, now, deps))!);
 
   const waits = await plan(5, t2);
@@ -578,7 +621,7 @@ test("failures the default branch fixed since go to a car while its newest head 
     VALUES ('app', 8, 'review', 'final', 0, '{}', 'sha8', 'done', 'replied', ?, ?)`).run(t1, t1);
   // The PR's push run fails the test the default branch broke at `broke`; its CI tested nothing newer.
   const readHead = async (_db: unknown, _repo: string, h: string) => ({ kind: "failure" as const, failure: { head: h, checks: [{ name: CHECK, conclusion: "failure", runId: 28, run: null, steps: [{ job: "j", step: "test", tail: panics("a::t1") }] }] } });
-  const deps = { readHead, tested: async (_r: string, _n: number, _h: string, shas: readonly string[]) => new Set(shas.filter((s) => s === broke)), freshness: async () => ({ fresh: true as const }), sensitive: async () => [] };
+  const deps = { readHead, tested: async (_r: string, _n: number, _h: string, shas: readonly string[]) => new Set(shas.filter((s) => s === broke)), freshness: async () => ({ fresh: true as const }), sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }) };
   const plan = async (now: string) => next((await loadFacts(w.db, { repo: "app", number: 8 }, now, deps))!);
 
   const waits = await plan(t2);

@@ -381,7 +381,7 @@ export const WORLDS: Readonly<Record<string, (k: number) => Promise<JobWorld>>> 
   // k waits whose time came due.
   item: async (k) => {
     const w = await (await world()).repo();
-    installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
+    installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }), readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
     const at = (ms: number): string => new Date(Date.parse(T0) + ms).toISOString();
     const health = { releasedFor: [codeVersion()], layers: {}, releases: [] };
     await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1'), ('core_health', ?), ('core_due_at', ?)").run(JSON.stringify(health), at(INFRA_RECHECK_MS / 2));
@@ -397,7 +397,7 @@ export const WORLDS: Readonly<Record<string, (k: number) => Promise<JobWorld>>> 
   // k tool calls, served outside the job as the pool's tool host serves them. The workspace is ready at once.
   task: async (k) => {
     const w = await (await world()).repo(), head = headOf(1), now = new Date().toISOString(), db = withLocalNotify(w.db);
-    installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
+    installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }), readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
     await saveSettings(db, [{ key: "core_v2", value: "1" }, { key: "workspace_tool_host", value: "pool" }], "test");
     await w.pr(1, { head, author: "dev1" });
     await db.prepare(`INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, approved_via, accepted_head, updated_at)
@@ -545,7 +545,7 @@ export const WORLDS: Readonly<Record<string, (k: number) => Promise<JobWorld>>> 
   // k PRs approved for merge whose rows missed the event that starts their work: the sweep moves each.
   sweep: async (k) => {
     const w = await (await world()).repo();
-    installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
+    installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }), readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
     await writeSetting(w.db, "core_v2", "1");
     for (const i of ns(k)) {
       await w.pr(i, { head: headOf(i), author: `dev${i}`, ci: "pending" });
@@ -559,7 +559,7 @@ export const WORLDS: Readonly<Record<string, (k: number) => Promise<JobWorld>>> 
   // k PRs sent with `batch and fix` a minute ago: the job forms their batches. The jobs that move a batch on: test/budgets/repair-jobs.test.ts.
   repair: async (k) => {
     const w = await (await world()).repo();
-    installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
+    installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }), readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
     await writeSetting(w.db, "core_v2", "1");
     for (const i of ns(k)) await repairMemberPr(w, i, headOf(i), null);
     const did = async (): Promise<void> => {

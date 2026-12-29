@@ -9,11 +9,12 @@ import { HeadMovedError, isIssueReview, type KindContext, type RunEnd, type Task
 import { issueOfPr } from "../../data/item/index.ts";
 import { loadTask, tasksOf } from "../../data/task/index.ts";
 import { investigationLines, latestInvestigation } from "../investigate.ts";
-import { loadItems, refKey } from "../../data/mirror/index.ts";
 import { InfraError } from "../../effects/infra.ts";
 import { rateLimited } from "../../github/unsent.ts";
-import { mergedVia, splitDiff, type DiffResult, type MergedFetcher } from "./diff.ts";
+import { mergedVia, splitDiff, type DiffFetcher, type DiffResult, type MergedFetcher } from "./diff.ts";
 import { changedHunks } from "./own-diff.ts";
+import { baseRefOf } from "./base-ref.ts";
+import { recordLiveBase } from "../../merge/base.ts";
 import { carFixDiff, landedVersionDiff, prDiffOrGit, roundOwnDiffs, type OwnDiffReader } from "./own-diffs.ts";
 import { CAR_FIX_PATH, DELTA_PATH, INDEX_FILES_MAX } from "./prompts.ts";
 import { PR_DIFF_PATH } from "../workspace.ts";
@@ -33,7 +34,10 @@ export type ReviewContextDeps = {
   landedVersion?: (repo: string, sha: string, head: string, base?: string) => Promise<DiffResult>;
   /** The PR's base branch, as the mirror has it. */
   baseRef(db: Db, task: Task): Promise<string | null>;
-  /** The PR's diff at the task's head, from GitHub or git: the session's own read (InputDeps.prDiff), null when the task names no head. */
+  /**
+   * The PR's diff at the task's head, from GitHub or git: the session's own read (InputDeps.prDiff), null when the task names no head.
+   * A diff read against a known base branch names it (DiffResult.base).
+   */
   prDiff(db: Db, task: Task): Promise<DiffResult | null>;
   /** The tracked repos `repo`'s default branch depends on, when the repo has guidance (which says what belongs upstream); else none. */
   upstreams(db: Db, repo: string): Promise<string[]>;
@@ -42,7 +46,7 @@ export type ReviewContextDeps = {
   /** The confirmed investigation of the bug the PR implements, as text (bugInvestigation when absent); null when there is none. */
   investigation?: (db: Db, task: Task) => Promise<string | null>;
   /** The PR's diff at `head` from GitHub or git (prDiffOrGit when absent): a post-merge review's reviewed head (TaskTrigger.reviewed). */
-  prDiffAt?: (repo: string, number: number, head: string) => Promise<DiffResult>;
+  prDiffAt?: DiffFetcher;
   /** A task by id (loadTask when absent): the fix a fix-check reads (TaskTrigger.fixTask). */
   loadTask?: (db: Db, id: number) => Promise<Task | null>;
 };
@@ -75,11 +79,13 @@ export async function guidedUpstreams(db: Db, repo: string): Promise<string[]> {
 export const reviewContextDeps: ReviewContextDeps = {
   ownDiffs: roundOwnDiffs,
   merged: mergedVia(prDiffOrGit),
-  async baseRef(db, task) {
-    const row = (await loadItems(db, [task.item], "pr")).get(refKey(task.item.repo, task.item.number));
-    return row?.base_ref ?? null;
+  baseRef: baseRefOf,
+  prDiff: async (db, task) => {
+    if (!task.headAtStart) return null;
+    const base = await baseRefOf(db, task);
+    const r = await prDiffOrGit(task.item.repo, task.item.number, task.headAtStart, base ?? undefined);
+    return r.ok && base ? { ...r, base } : r;
   },
-  prDiff: async (_db, task) => task.headAtStart ? await prDiffOrGit(task.item.repo, task.item.number, task.headAtStart) : null,
   upstreams: guidedUpstreams,
 };
 
@@ -120,35 +126,57 @@ const mergedOf = (task: Task, deps: ReviewContextDeps): Promise<{ ok: true; text
   (task.trigger.landed && task.headAtStart ? (deps.landedVersion ?? landedVersionDiff)(task.item.repo, task.headAtStart, task.trigger.landed, task.trigger.landedBase) : deps.merged(task.item.repo, task.item.number));
 
 /**
+ * The PR's diff at `head` (ReviewContextDeps.prDiff) against the base branch it merges into. GitHub showing another one than the mirror
+ * holds puts the live one into the mirror, with the time the read started, and the diff is read once more. A PR on yet another base at that read is an infra failure of
+ * layer github: the next run does the same, up to the retry rule's bound.
+ */
+async function diffAtLiveBase(db: Db, task: Task, head: string, deps: ReviewContextDeps): Promise<DiffResult | null> {
+  const startedAt = new Date();
+  const r = await deps.prDiff(db, task);
+  if (!r || r.ok || !r.retargeted) return r;
+  await recordLiveBase(db, task.item, head, r.retargeted, startedAt);
+  const again = await deps.prDiff(db, task);
+  if (again && !again.ok && again.retargeted) throw new InfraError("github", `the diff of ${task.item.repo}#${task.item.number} could not be read: ${again.error}`);
+  return again;
+}
+
+/**
  * Before a review's seed, with no pod: the diff a pull request's review judges (the PR's at the head, or what a merge landed) is read, and one that
  * neither GitHub nor git gives at the head ends the run as UnreadEnd (the item's named wait, then a `cannot` question). A head that
  * moved since the task started is no unread diff: the read throws HeadMovedError. When the head-moved event cancelled the task,
  * runTask rethrows its stop and no try is counted; otherwise it ends the run as headMovedEnd's github-layer end, on which the
  * reducer cancels a review of a head the PR has left. A read GitHub's rate limit refused is no unread diff either: it is an infra
- * failure of layer github, which counts nothing toward the unread series and asks nobody. For a delta review,
+ * failure of layer github, which counts nothing toward the unread series and asks nobody. Nor is one of a PR GitHub shows on another base
+ * branch than the mirror (diffAtLiveBase). For a delta review,
  * commits that leave the PR's own diff as it was (a merge of the base branch, a rebase) are accepted with no model call (owner,
- * 11-26). Every other review runs, whatever the size of its change.
+ * 11-26). Every other review runs, whatever the size of its change. The task it runs with carries the base branch its diff was read
+ * against (TaskTrigger.diffBase).
  */
 export async function reviewBeforeRun(db: Db, task: Task, deps: ReviewContextDeps = reviewContextDeps): Promise<{ task: Task } | { end: RunEnd }> {
   const head = task.headAtStart;
+  let read = task;
   // An issue review judges the issue against the default branch at `head`: there is no pull request diff to read.
   if (head && !isIssueReview(task)) {
-    const r = task.scope === "post-merge" ? await mergedOf(task, deps) : await deps.prDiff(db, task);
+    const r = task.scope === "post-merge" ? await mergedOf(task, deps) : await diffAtLiveBase(db, task, head, deps);
     if (r && !r.ok && "moved" in r && typeof r.moved === "string") throw new HeadMovedError(head, r.moved);
     if (r && !r.ok && rateLimited(r.error)) throw new InfraError("github", `the diff of ${task.item.repo}#${task.item.number} could not be read: ${r.error}`);
     if (r && !r.ok) return { end: { end: "unread", head, error: r.error } };
+    // The base branch that diff was read against, which the review's result keeps (TaskResult.base) for later reads of this head's diff.
+    // The read says which (DiffResult.base), so the mirror is not looked at again; one that does not says none.
+    const base = task.scope !== "post-merge" && r?.ok && "base" in r && typeof r.base === "string" ? r.base : null;
+    if (base) read = { ...task, trigger: { ...task.trigger, diffBase: base } };
   }
   // A post-merge review of a head a pre-merge review covered, whose merge landed nothing beyond it and no car fix, has nothing to read.
   if (task.scope === "post-merge" && task.trigger.reviewed && !task.trigger.carFixes?.length) {
     const m = await deps.merged(task.item.repo, task.item.number);
-    if (m.ok && (await landedBeyond(task, deps, m.text)) === "") {
+    if (m.ok && (await landedBeyond(db, task, deps, m.text)) === "") {
       const summary = `The merge landed the pull request's diff as the review before the merge read it at ${short(task.trigger.reviewed)}; nothing beyond it to review.`;
       return { end: { end: "outcome", outcome: "nothing-to-do", result: { summary } } };
     }
   }
-  if (task.scope !== "delta") return { task };
+  if (task.scope !== "delta") return { task: read };
   const d = await deltaOf(db, task, deps);
-  if (!d || "unseparated" in d || d.delta) return { task };
+  if (!d || "unseparated" in d || d.delta) return { task: read };
   const summary = `The commits after ${short(d.from)} leave the pull request's own diff as it was (a merge of ${d.base} or a rebase); accepted without a review.`;
   return { end: { end: "outcome", outcome: "replied", result: { summary, accepted: true } } };
 }
@@ -158,10 +186,12 @@ export async function reviewBeforeRun(db: Db, task: Task, deps: ReviewContextDep
  * reviewed diff does not have, and those it had that did not land. Empty when the merge landed that diff as it was; null when the
  * reviewed head's diff cannot be read, so the whole merged change is reviewed.
  */
-export async function landedBeyond(task: Task, deps: ReviewContextDeps, merged: string): Promise<string | null> {
+export async function landedBeyond(db: Db, task: Task, deps: ReviewContextDeps, merged: string): Promise<string | null> {
   const reviewed = task.trigger.reviewed;
   if (!reviewed) return null;
-  const at = await (deps.prDiffAt ?? prDiffOrGit)(task.item.repo, task.item.number, reviewed);
+  // Against the base branch that review read (TaskTrigger.reviewedBase), not the one the mirror holds now: a PR moved since has no
+  // such diff, and the whole merged change is reviewed.
+  const at = await (deps.prDiffAt ?? prDiffOrGit)(task.item.repo, task.item.number, reviewed, task.trigger.reviewedBase ?? await deps.baseRef(db, task) ?? undefined);
   return at.ok ? changedHunks(at.text, merged) : null;
 }
 
@@ -197,7 +227,7 @@ export async function reviewContext(db: Db, task: Task, deps: ReviewContextDeps 
     if (!m.ok) throw new InfraError("github", `what ${ref} landed could not be read: ${m.error}`);
     const fixes = await carFixesLanded(task, deps);
     const reviewed = task.trigger.reviewed;
-    const beyond = reviewed ? await landedBeyond(task, deps, m.text) : null;
+    const beyond = reviewed ? await landedBeyond(db, task, deps, m.text) : null;
     if (!reviewed || beyond === null) {
       const unread = reviewed ? `The pull request's diff at ${short(reviewed)}, which the review before the merge read, could not be read, so check all of what the merge landed.` : null;
       return { ...fixes, text: [unread, fixes.text].filter(Boolean).join(" ") || null, diff: m.text, ...(reviewed && { whole: true as const }) };

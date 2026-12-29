@@ -1,6 +1,6 @@
 // Core v2 contract: tasks (design 3). Every model step is a task on one primitive, the item session; eight kinds; five
 // outcomes; one gate for every push; one retry rule. Types only, plus the constant tables the design fixes.
-import type { By, CannotRule, ItemKey, ItemRow, Part, Question, StandingReview } from "../item/contract.ts";
+import type { By, CannotRule, DroppedWork, ItemKey, ItemRow, Part, Question, StandingReview } from "../item/contract.ts";
 import type { Command } from "../commands/contract.ts";
 import type { Db } from "../db/index.ts";
 import type { GateDeps } from "./gate.ts";
@@ -176,6 +176,17 @@ export type TaskTrigger = {
    */
   reviewed?: string;
   /**
+   * With `reviewed`: the base branch that pre-merge review read its diff against (TaskResult.base), which the post-merge review reads
+   * the reviewed head's diff against too, so a PR moved to another base branch since reads no other change for the one the review
+   * saw. Absent for a review that recorded none: the PR's base branch now.
+   */
+  reviewedBase?: string;
+  /**
+   * `review` of a pull request: the base branch the diff it judges was read against. Set for the run by the review's beforeRun
+   * (reviewBeforeRun) and kept in its result (TaskResult.base); not stored with the task.
+   */
+  diffBase?: string;
+  /**
    * `review` post-merge of a PR that closed after a merge train car had landed an approved version of it: that version's head. The
    * review reads what its merge landed (own-diffs.ts landedVersionDiff); the PR's newer commits did not land.
    * `landedBase`: the default branch's commit that landing was built on, for a version it fast-forwarded to with no merge commit.
@@ -206,6 +217,11 @@ export type TaskTrigger = {
    */
   chose?: string;
   /**
+   * The person's work this task of AutoCraft's own runs again under a standing yes (src/item/standing.ts): when it ends without
+   * running, that work holds the merge again (ItemRow.droppedWork), in the person's name.
+   */
+  owed?: DroppedWork;
+  /**
    * The answers people gave in their own words on the item before this task was made and since the last push by anyone but
    * AutoCraft (ItemRow.answers), without the one the instruction already holds. The session sees them beside the instruction,
    * and the gate reads them as a person's words (src/task/gate.ts mechanical).
@@ -227,7 +243,8 @@ export type TaskTrigger = {
   via?: string;
   /**
    * A task next() started that runs on the runners opted in to this kind's tasks (My tasks), as if it were one: the automatic
-   * autorepin, a `do`, runs as a fix-up (src/runner/core-route.ts). Without it a `do` runs only on its requester's runner.
+   * autorepin, a `do`, runs as a fix-up (src/runner/core-route.ts); so does a `do` AutoCraft's own answer under a person's merge
+   * approval makes (src/item/standing.ts). Without it a `do` runs only on its requester's runner.
    */
   routeAs?: Exclude<TaskKind, "do">;
   /**
@@ -610,6 +627,12 @@ export type TaskResult = {
    * review covers that head in place of its start head and no delta review of the commits between them follows.
    */
   steeredTo?: string;
+  /**
+   * Review of a pull request: the base branch its diff was read against (TaskTrigger.diffBase), the comparison a later read of the
+   * reviewed head's diff must be of (the post-merge review's TaskTrigger.reviewedBase, a fix's check of what the review reported).
+   * Absent on a review from before it was recorded.
+   */
+  base?: string;
   /** `fix` (pushed, nothing-to-do): the change to the pull request's title or description its description-only parts ask for. */
   description?: DescriptionChange;
   /**

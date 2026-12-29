@@ -40,6 +40,7 @@ import { NewerStateError } from "./saved-state.ts";
 import { codeVersion, coreHealthOf, loadCoreHealth, released, releasedIn, releaseFaults, storeLayerHealth, type CoreHealth } from "./core-health.ts";
 import { emitAutoEligible, type IdleCache } from "../item/auto-rule.ts";
 import { emitAutoReview } from "../item/auto-review.ts";
+import { emitStandingAnswers } from "../item/standing.ts";
 import { probedLayers, probeLayers } from "../effects/infra.ts";
 import { anyItemChangedSince, infraWaitLayers, itemsInStates, loadItemRow, loadItemRows, waitsDue } from "../data/item/index.ts";
 import { overdueNotices } from "../item/notices.ts";
@@ -1195,12 +1196,20 @@ async function sweepRound(db: Db, now: string, o: StepOptions): Promise<StepRepo
   });
   noteUnits(r.checked);
   const log = o.log ?? (() => {});
+  // The sweeps go on from one another's `resumeAfter`: the pass that began at the first item (this sweep's `start` is none, or the
+  // previous mark says when it did) ends with the sweep that reached the last item, and the last whole pass stays in the mark until
+  // another ends (the `core` health check, src/health-checks.ts).
+  const since = r.start === null ? now : prev?.passSince;
+  const pass: Pick<SweepMark, "full" | "passSince"> = r.resumeAfter === null
+    ? (since ? { full: { since, at: now } } : prev?.full ? { full: prev.full } : {})
+    : { ...(since ? { passSince: since } : {}), ...(prev?.full ? { full: prev.full } : {}) };
   const kept = await earlierFaults(db, prev?.violations ?? [], r).catch((e): StoredFault[] => (log(`earlier sweep faults: ${e instanceof Error ? e.message : String(e)}`), []));
   await saveSweepMark(db, {
     at: now, checked: r.checked,
     corrected: r.corrected.map((c) => ({ ref: itemId(c.item), waitKind: c.waitKind })),
     violations: [...r.violations.map((v) => ({ ref: itemId(v.item), invariant: v.invariant, detail: v.detail })), ...kept],
     resumeAfter: r.resumeAfter,
+    ...pass,
   });
   const left = r.resumeAfter ? `stopped after ${itemId(r.resumeAfter)} at its time slice; the rest go in the next sweep` : null;
   if (left) log(`sweep: ${left}`);
@@ -1210,6 +1219,8 @@ async function sweepRound(db: Db, now: string, o: StepOptions): Promise<StepRepo
   const idle: IdleCache = new Map();
   const eligible = await emitAutoEligible(db, now, { idle }).catch((e) => (log(`automatic rule: ${e instanceof Error ? e.message : String(e)}`), 0));
   await emitAutoReview(db, now, { idle }).catch((e) => (log(`automatic review: ${e instanceof Error ? e.message : String(e)}`), 0));
+  // Questions a person's merge approval already answers (src/item/standing.ts).
+  const standing = await emitStandingAnswers(db, now, { asking: r.asking }).catch((e) => (log(`standing answers: ${e instanceof Error ? e.message : String(e)}`), 0));
   // Status comments whose state line changed without a row change (CI counts, a runner's state): open started items, and rows
   // changed since their comment's last write that a status pass missed.
   await queueStatusEffects(db, now, { sweep: true }).catch((e) => log(`status comments: ${e instanceof Error ? e.message : String(e)}`));
@@ -1226,7 +1237,7 @@ async function sweepRound(db: Db, now: string, o: StepOptions): Promise<StepRepo
   await pruneStages(db, now).catch((e) => log(`task run stages: ${e instanceof Error ? e.message : String(e)}`));
   for (const c of r.corrected) log(`sweep: ${itemId(c.item)} changed (a missed event${c.waitKind ? `, wait ${c.waitKind}` : ""})`);
   for (const v of r.violations) log(`sweep: ${itemId(v.item)} ${v.invariant}: ${v.detail}`);
-  return { did: r.corrected.length + eligible, note: `${r.checked} items checked${left ? ` (${left})` : ""}, ${r.corrected.length} corrected, ${r.violations.length} invariant faults${kept.length ? ` (${kept.length} more kept from earlier parts)` : ""}, ${eligible} taken up by the automatic rule, ${notices} overdue notices, ${sessions} item sessions ended, ${orphans} orphan build tasks cancelled, ${lost} lost readings answered` };
+  return { did: r.corrected.length + eligible + standing, note: `${r.checked} items checked${left ? ` (${left})` : ""}, ${r.corrected.length} corrected, ${r.violations.length} invariant faults${kept.length ? ` (${kept.length} more kept from earlier parts)` : ""}, ${eligible} taken up by the automatic rule, ${standing} questions answered under a merge approval, ${notices} overdue notices, ${sessions} item sessions ended, ${orphans} orphan build tasks cancelled, ${lost} lost readings answered` };
 }
 
 type StoredFault = SweepMark["violations"][number];

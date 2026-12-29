@@ -1026,6 +1026,13 @@ export async function questionsOf(db: Db, item: ItemKey): Promise<Question[]> {
   return rows.map((r) => questionOf(r as QuestionDbRow));
 }
 
+/** Every question of each of `items`, oldest first, by `repo#number`. */
+export async function questionsOfMany(db: Db, items: readonly ItemKey[]): Promise<Map<string, Question[]>> {
+  const out = new Map<string, Question[]>();
+  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) questionsFrom(await queryDb(db).all(questionsQuery(db, part)), out);
+  return out;
+}
+
 /** Every question of `pairs`, oldest first (questionsOf's statement over a set). */
 export const questionsQuery = (db: Db, pairs: readonly (readonly [string, number])[]) =>
   queryDb(db).k.selectFrom("questions").select(QUESTION_COLS).where(kx.refIn(db, "questions", pairs)).orderBy("id");

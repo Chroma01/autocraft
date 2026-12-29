@@ -361,6 +361,19 @@ test("a task's start gap leaves out the queue wait for a busy Task Runner", () =
   assert.match(groups[0]!.evidence[0]!.note, /queued → taken by the Task Runner/);
 });
 
+test("a build whose first pod vanished is judged by the pod that came up, and says so", () => {
+  const M = 60_000;
+  const claimed = NOW - 2 * H;
+  const build: EvalFacts["builds"][number] = { id: 7, step: "ci", repo: "app", number: null, state: "done", queuedAt: iso(claimed - M), claimedAt: iso(claimed), endedAt: iso(NOW - H), plan: [], steps: [] };
+  const row = (pod: string, createdMin: number, phase: string, atMin: number): EvalFacts["podPhases"][number] =>
+    ({ kind: "build", refId: 7, pod, podCreatedAt: iso(claimed + createdMin * M), stage: 0, phase, startedAt: iso(claimed + atMin * M), endedAt: null });
+  const podPhases = [row("p1", 0, "created", 0), row("p2", 1, "created", 1), row("p2", 1, "scheduled", 6), row("p2", 1, "ready", 8)];
+  const facts: EvalFacts = { queuedCalls: [], runners: [], liveJobs: [], endedJobs: [], audit: [], merged: [], builds: [build], taskRuns: [], firstCalls: [], podPhases };
+  const groups = detect({ facts, checks: [], nowMs: NOW, runnerFreshMs: 0 }).filter((g) => g.detector === "pod-start-slow");
+  assert.deepEqual(groups.map((g) => g.evidence.map((e) => e.id)), [["build:7"]]);
+  assert.match(groups[0]!.evidence[0]!.note, /first pod up 8 min after the claim \(1 earlier pod vanished first\)/);
+});
+
 const D = 24 * H;
 const BOT = "craft-bot";
 

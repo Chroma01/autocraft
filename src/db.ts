@@ -908,6 +908,9 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["tracked_repos", "enabled", "INTEGER NOT NULL DEFAULT 1"],
   ["tracked_repos", "enabled_by", "TEXT"],
   ["tracked_repos", "enabled_at", "TEXT"],
+  // The merge base of the diff a sensitive-content answer was read from (src/data/item/sensitive.ts SensitiveAnswer.mergeBase); NULL: an
+  // answer from before the column, which counts as none.
+  ["sensitive_answers", "merge_base", "TEXT"],
 ];
 
 const STATE_INDEXES = [

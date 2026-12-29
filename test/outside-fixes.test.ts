@@ -32,7 +32,7 @@ afterEach(() => { for (const w of current) w.close(); current = []; installFacts
 async function setup(o: { canModify?: boolean; parts?: object[] } = {}): Promise<World> {
   const w = await (await world()).repo();
   current.push(w);
-  installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
+  installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }), readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
   await w.pr(1, { head: HEAD, author: "lee", canModify: o.canModify ?? true });
   const run = (sql: string, ...args: (string | number | null)[]) => w.db.prepare(sql).run(...args);
   await run("UPDATE items SET base_ref = 'main', head_repo = 'lee/app', maintainer_can_modify = ? WHERE repo = 'app' AND number = 1", o.canModify === false ? 0 : 1);
