@@ -305,7 +305,8 @@ test("only audited Codex versions run, and a tool outside the call's MCP servers
   // A call Codex answered itself, such as one with broken arguments, is a tool_call.
   assert.equal(helper.codexStreamProblem(line({ type: "tool_call", tool: "mcp__itemsitem" }), servers), null);
   assert.equal(helper.codexStreamProblem(line({ type: "tool_call", tool: "view_image" }), servers), "unexpected tool: view_image");
-  const rollout = (calls: object[]) => calls.map((payload) => JSON.stringify({ timestamp: "2026-11-19T10:00:00.000Z", type: "response_item", payload })).join("\n");
+  const at = "2026-11-19T10:00:00.000Z", end = { timestamp: at, type: "event_msg", payload: { type: "task_complete" } };
+  const rollout = (calls: object[]) => [...calls.map((payload) => ({ timestamp: at, type: "response_item", payload })), end].map((l) => JSON.stringify(l)).join("\n");
   const fine = [
     { type: "message", role: "user", content: [] },
     { type: "function_call", name: "read_file", namespace: "mcp__files__", arguments: "{}", call_id: "c1" },
