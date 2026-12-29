@@ -137,7 +137,8 @@ export function OptionalChecks({ r, write }: { r: TrackedRepo; write: Write }) {
   const operator = r.canManage;
   const [pick, setPick] = useState("");
   // A check a listed prefix (`sonarcloud / *`) already covers is optional already; offering it would only add a redundant entry.
-  const offered = r.seenChecks.filter((c) => !optionalMatcher(r.optionalChecks)(c));
+  const covered = optionalMatcher(r.optionalChecks);
+  const offered = r.seenChecks.filter((c) => !covered(c));
   const choice = offered.includes(pick) ? pick : offered[0] ?? "";
   const key = `optional:${r.name}`;
   return (

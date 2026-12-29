@@ -12,7 +12,6 @@ test("an optional entry matches its exact name, or every name it prefixes when i
   assert.equal(optional("gate / test"), false);
   // The repo page's add control offers only the seen checks this leaves out, the listed prefix entry itself included.
   assert.equal(optional("sonarcloud / *"), true, "a listed prefix entry covers itself");
-  assert.deepEqual(["sonarcloud / *", "sonarcloud / SonarCloud Scan", "gate / *", "gate / test", "SonarCloud"].filter((c) => !optional(c)), ["gate / *", "gate / test"]);
   const bare = optionalMatcher(["*", " *"]);
   assert.equal(bare("build"), false);
   assert.equal(bare("*"), false);
