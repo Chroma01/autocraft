@@ -1483,7 +1483,7 @@ function joinsTo(names: readonly string[], joined: string): boolean {
  * How a question or wait on `f` names another item: by name, unless its repo is hidden from `f`'s viewers (LinkFacts.hidden).
  * `what`: what a hidden one is called (a PR, unless it may be an issue).
  */
-function otherName(f: Facts, k: ItemKey, what = "PR"): string {
+export function otherName(f: Facts, k: ItemKey, what = "PR"): string {
   return f.links?.hidden?.includes(k.repo) ? `a private repository's ${what}` : itemId(k);
 }
 

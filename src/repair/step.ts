@@ -27,6 +27,7 @@ import {
   addBatches, batchRowOf, failedSets, liveBatches, repairRows, saveBatch, setKey, type BatchMember, type BatchPatch, type BatchPlan, type NewBatch, type RepairBatch,
 } from "../data/repair/index.ts";
 import { CARRY_REFUSED_PATHS } from "../item/carry.ts";
+import { otherName } from "../item/next.ts";
 import { holdsMerge, itemId, repairBranch, repairMember, type Facts, type ItemEvent, type ItemKey, type ItemRow, type Part, type RepairMember } from "../item/contract.ts";
 import type { RepairGithub } from "./github.ts";
 
@@ -193,12 +194,14 @@ function offDefault(f: Facts | undefined): string | null {
 /**
  * Why a pull request that waits for another that has not landed stays out of a batch, or null: its merge would come first. Every link
  * counts that holds the ordinary merge back (holdNext, linkNext): `Depends on #9` lines, `after #9`, a sentence that says it needs
- * another tracked repo's pull request, and a pin its head has on one.
+ * another tracked repo's pull request, and a pin its head has on one. One in another repo is named as the ordinary path names it
+ * (otherName): a repo hidden from the member's viewers goes unnamed, in the plan's reason and in the member's question alike.
  */
 export function waitsFor(f: Facts | undefined): string | null {
   if (f?.kind !== "pr") return null;
   const repo = f.item.repo, open = (f.links?.waitsOn ?? []).filter((l) => l.state === "open" || l.state === "closed");
-  return open.length ? `it waits for ${open.map((l) => (l.item.repo === repo ? `#${l.item.number}` : itemId(l.item))).join(", ")}` : null;
+  const names = [...new Set(open.map((l) => (l.item.repo === repo ? `#${l.item.number}` : otherName(f, l.item, "item"))))];
+  return names.length ? `it waits for ${names.join(", ")}` : null;
 }
 
 /** Stores what changed of the batch, with the events that tell it and what `also` writes, in one write. */

@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { InfraError } from "../src/effects/infra.ts";
 import { loadItemRow, writeItemRow } from "../src/data/item/index.ts";
-import { at, DIED, live, repairWorld, sound, stateOf, told, WHO } from "./helpers/repair-world.ts";
+import type { LinkFacts } from "../src/item/contract.ts";
+import { at, DIED, live, repairWorld, sound, stateOf, stuck, told, WHO } from "./helpers/repair-world.ts";
 import { SIM_MENTION } from "./sim/world.ts";
 
 test("a member its author pushes to, or a person holds, leaves the open batch, which merges nothing; the rest land in a new one", async () => {
@@ -43,6 +44,27 @@ test("a pull request a writer requested changes on is no part of a batch, also w
       for (const n of [1, 3]) assert.equal(stateOf(r, n), "merged", told(r));
     });
   }
+});
+
+test("a member that comes to wait for a pull request of a repository its viewers may not see leaves without that pull request named", async () => {
+  const links = new Map<number, Partial<LinkFacts>>();
+  const secret = { repo: "hidden-org/secret", number: 7 };
+  await repairWorld({
+    prs: 2, links,
+    before: async (w, prs) => stuck(w, prs[0]!),
+    then: [{ at: 5, act: async () => {
+      links.set(1, { hidden: [secret.repo], waitsOn: [{ item: secret, source: "body", state: "open", pin: null, head: null, atHead: false, repinRan: false }] });
+    } }],
+  }, async (w, r) => {
+    sound(r);
+    assert.deepEqual(w.opened.map((o) => o.members), [[1, 2], [2]], told(r));
+    const q = w.world.state.q;
+    const plan = (await q.get(q.k.selectFrom("main.repair_batches").select("plan").where("pr", "=", w.opened[0]!.number)))?.plan ?? "";
+    const why = (JSON.parse(plan) as { why: string }).why, asked = (await w.question(1)) ?? "";
+    assert.match(why, /^#1 left: it waits for a private repository's item/, "the plan's reason");
+    assert.match(asked, /^A repair batch gave this pull request back: it waits for a private repository's item/, "the member's question");
+    for (const text of [why, asked]) assert.ok(!text.includes(secret.repo), `the hidden repository is not named: ${text}`);
+  });
 });
 
 test("closing the batch's pull request gives every member back", async () => {

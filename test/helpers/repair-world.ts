@@ -6,7 +6,7 @@ import { liveBatches } from "../../src/data/repair/index.ts";
 import { loadItemRow } from "../../src/data/item/index.ts";
 import { emitLater } from "../../src/item/events.ts";
 import { loadFactsMany } from "../../src/item/facts.ts";
-import { itemId, type FailingTest, type ItemKey, type ItemRow } from "../../src/item/contract.ts";
+import { itemId, type FailingTest, type ItemKey, type ItemRow, type LinkFacts } from "../../src/item/contract.ts";
 import type { RepairGithub } from "../../src/repair/github.ts";
 import { repairStep } from "../../src/repair/run.ts";
 import type { Db } from "../../src/db/index.ts";
@@ -56,6 +56,8 @@ export type Plan = {
   changes?: (n: number) => string[];
   /** The members a writer's changes-requested review stands on, as the facts say it. */
   reviewed?: Set<number>;
+  /** The links of members, as the facts say them, by number; read at each load, so a test may add one later. */
+  links?: Map<number, Partial<LinkFacts>>;
   /** What people do after the command, at minutes from it. */
   then?: { at: number; act: (w: RepairWorld) => Promise<void> }[];
   /** The members that conflict with the default branch itself: their conflict is resolved for the batch even when no other member is merged. */
@@ -137,6 +139,8 @@ export async function repairWorld(plan: Plan, check: (w: RepairWorld, r: SimRepo
       const all = await loadFactsMany(on, items, now);
       for (const f of all.values()) {
         if (f.kind === "pr" && plan.reviewed?.has(f.item.number)) f.merge.changesRequested = { by: ["rev"] };
+        const links = plan.links?.get(f.item.number);
+        if (f.kind === "pr" && links) f.links = { ...f.links, ...links } as LinkFacts;
         if (f.kind === "pr" && f.ci.state === "red") f.ci.tests = [FAILS_AT];
       }
       return all;
