@@ -77,7 +77,7 @@ function checkEfforts(v: unknown): Partial<Record<Tier, Effort>> {
 }
 
 /**
- * Whether `declared` meets `floor` on the ladder. Codex stops at xhigh, so there xhigh meets a max floor. No floor is always met;
+ * Whether `declared` meets `floor` on the ladder. A Codex Task Runner before 1.17.0 stops at xhigh, so for Codex xhigh meets a max floor. No floor is always met;
  * a floor with no declared effort (an older helper) is not.
  */
 export function meetsEffort(declared: Effort | undefined, floor: Effort | undefined, harness: HarnessId): boolean {
