@@ -95,7 +95,7 @@ test("a comment costs a fixed number of statements, however many one run sends",
     const w = await setup(size);
     installEffectWriters(coreWriters({ exec: fakeGitHub().exec }));
     await enqueue(w.db, comments(size), AT);
-    return { db: w.db, run: async () => assert.equal((await runOutbox(w.db, AT)).sent, size) };
+    return { db: w.db, run: async () => assert.equal((await runOutbox(w.db, AT, { pauseCheckMs: Infinity })).sent, size) };
   }, 3, 8, { perEffect: PER_WRITE });
 });
 
@@ -104,7 +104,7 @@ test("a status comment costs a fixed number of statements, however many one run 
     const w = await setup(size);
     install(fakeGitHub().exec);
     assert.equal(await queueStatusEffects(w.db, AT), size);
-    return { db: w.db, run: async () => assert.equal((await runOutbox(w.db, AT)).sent, size) };
+    return { db: w.db, run: async () => assert.equal((await runOutbox(w.db, AT, { pauseCheckMs: Infinity })).sent, size) };
   }, 3, 8, { perEffect: PER_STATUS });
 });
 
@@ -113,7 +113,7 @@ test("a merge check costs a fixed number of statements, however many one run sen
     const w = await setup(size);
     install(fakeGitHub().exec);
     assert.equal(await queueMergeCheckEffects(w.db, AT), size);
-    return { db: w.db, run: async () => assert.equal((await runOutbox(w.db, AT)).sent, size) };
+    return { db: w.db, run: async () => assert.equal((await runOutbox(w.db, AT, { pauseCheckMs: Infinity })).sent, size) };
   }, 3, 8, { perEffect: PER_CHECK });
 });
 

@@ -252,8 +252,9 @@ test("read_item stops waiting for its refresh when the client goes away, and say
   const ac = new AbortController();
   setTimeout(() => ac.abort(), 300);
   const started = Date.now();
-  const r = await call("read_item", { item: "photocraft#1", refresh: true, wait_seconds: 10 }, { ...as("mia", "maintainer"), wait: { signal: ac.signal, tick: () => {} } });
-  assert.ok(Date.now() - started < 3_000, `waited ${Date.now() - started} ms`);
+  // The wait it would make is the longest the tool allows (30 s); the bound is a third of it, for a loaded runner (CI took 4.3 s here).
+  const r = await call("read_item", { item: "photocraft#1", refresh: true, wait_seconds: 30 }, { ...as("mia", "maintainer"), wait: { signal: ac.signal, tick: () => {} } });
+  assert.ok(Date.now() - started < 10_000, `waited ${Date.now() - started} ms`);
   assert.equal(r.isError, false, r.text);
   assert.equal(data(r.text).fresh, false);
   assert.equal(data(r.text).refreshQueued, true);

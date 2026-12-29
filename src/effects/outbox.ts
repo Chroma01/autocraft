@@ -34,7 +34,7 @@ export type EffectSender = (db: Db, row: EffectRow, batch?: OutboxBatch) => Prom
  * The batch of one read of due rows. With `db`, its guard reads and write budget: `core`, the core switch as the run read it
  * just before (else it is read once for the round).
  */
-export function outboxBatch(rows: readonly EffectRow[], db?: Db, o: { core?: boolean; now?: string } = {}): OutboxBatch {
+export function outboxBatch(rows: readonly EffectRow[], db?: Db, o: { core?: boolean; now?: string; pauseCheckMs?: number } = {}): OutboxBatch {
   const loads = new Map<string, Promise<unknown>>();
   const memo = <T>(key: string, load: () => Promise<T>): Promise<T> => {
     const known = loads.get(key);
@@ -60,7 +60,7 @@ export function outboxBatch(rows: readonly EffectRow[], db?: Db, o: { core?: boo
       ? (await memo("guard:repos", () => loadRepoGuards(db, repos))).get(repo) ?? { on: false, fix: false, merge: false, pipelineOn: false, mainFix: false }
       : await one.repoGate(repo)),
   };
-  return { rows, memo, reads, budget: writeBudget(db, () => budgetTargets(db, rows)), ...clock };
+  return { rows, memo, reads, budget: writeBudget(db, () => budgetTargets(db, rows), o.pauseCheckMs), ...clock };
 }
 
 /** Kinds whose writes may create content on GitHub, the writes the budget paces: the round books a slot for each that makes one. */
@@ -142,7 +142,7 @@ type Tally = { /** The ids of the rows sent, kept while a run goes on for the `e
  * starts no other row. The due rows it read and did not reach for either reason stay pending for the next run (`left`). `kinds`
  * narrows the run to some kinds of effect (dueEffects). Does nothing while core_v2 is off.
  */
-export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?: EffectSender; atOnce?: number; budgetMs?: number; timeUp?: () => Promise<boolean>; kinds?: { only?: readonly EffectKind[]; not?: readonly EffectKind[] } }): Promise<Tally> {
+export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?: EffectSender; atOnce?: number; budgetMs?: number; /** How long a read of a key's secondary-limit pause holds (writeBudget); a test that counts statements passes Infinity. */ pauseCheckMs?: number; timeUp?: () => Promise<boolean>; kinds?: { only?: readonly EffectKind[]; not?: readonly EffectKind[] } }): Promise<Tally> {
   const out: Tally = { sent: 0, failed: 0, retried: 0, paced: 0, left: 0 };
   if (!SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name))) return out;
   const send = o?.send ?? sendEffect;
@@ -179,7 +179,7 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
       if (!due.length) break;
       const t = Date.parse(clock());
       for (const r of due) waited.set(r.id, t - Date.parse(r.nextAt));
-      const batch = outboxBatch(due, db, { core, now });
+      const batch = outboxBatch(due, db, { core, now, ...(o?.pauseCheckMs !== undefined && { pauseCheckMs: o.pauseCheckMs }) });
       core = undefined;
       const items = new Map<string, EffectRow[]>();
       for (const r of due) {

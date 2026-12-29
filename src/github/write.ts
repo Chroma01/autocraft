@@ -232,8 +232,11 @@ const bookedAt = new Map<string, number>();
 /** A write the round expects: its audit target, and whether it is a bulk write (BULK_ACTIONS). */
 export type BudgetTarget = { target: string; bulk?: boolean };
 
-/** `targets`: read once, at the first paced write of the round. */
-export function writeBudget(db: Db, targets: () => Promise<readonly BudgetTarget[]>): WriteBudget {
+/**
+ * `targets`: read once, at the first paced write of the round. `pauseCheckMs`: how long a read of a key's secondary-limit pause holds
+ * (default PAUSE_CHECK_MS); a test that counts statements passes Infinity, so its count does not depend on how long the round takes.
+ */
+export function writeBudget(db: Db, targets: () => Promise<readonly BudgetTarget[]>, pauseCheckMs: number = PAUSE_CHECK_MS): WriteBudget {
   type Booking = { at: string; reserved: number; bulk: number; used: number; usedBulk: number };
   const keys = new Map<string, Promise<Booking | null>>();
   const spoiled = new Set<string>();
@@ -304,7 +307,7 @@ export function writeBudget(db: Db, targets: () => Promise<readonly BudgetTarget
     async pausedFor(pace, now) {
       const key = `${pace.identity}\t${pace.owner}`;
       let c = checked.get(key);
-      if (!c || now - c.at >= PAUSE_CHECK_MS || now < c.at) {
+      if (!c || now - c.at >= pauseCheckMs || now < c.at) {
         const wait = secondaryPause(db, pace, now);
         c = { at: now, wait };
         checked.set(key, c);
