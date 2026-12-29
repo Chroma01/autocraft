@@ -211,12 +211,16 @@ export async function loadInboxItems(db: Db, repos: readonly string[], login: st
   return out;
 }
 
-/** Tasks in flight: queued and running, oldest first. */
+/**
+ * Tasks in flight: up to `limit` running and up to `limit` queued, each oldest first. The two are capped apart: one cap over both
+ * would fill with an older queued backlog and drop the running tasks, which the Running lists must show.
+ */
 export async function loadLiveTasks(db: Db, repos: readonly string[], limit: number): Promise<Task[]> {
   if (!repos.length) return [];
   const q = queryDb(db);
-  const ids = await q.all(q.k.selectFrom("tasks").select("id").where(kx.inList(db, "repo", [...repos])).where("state", "in", ["queued", "running"]).orderBy("created_at").orderBy("id").limit(limit));
-  return loadTasks(db, ids.map((r) => Number(r.id)));
+  const ids = (state: "queued" | "running") => q.all(q.k.selectFrom("tasks").select("id").where(kx.inList(db, "repo", [...repos])).where("state", "=", state).orderBy("created_at").orderBy("id").limit(limit));
+  const [running, queued] = await Promise.all([ids("running"), ids("queued")]);
+  return loadTasks(db, [...running, ...queued].map((r) => Number(r.id)));
 }
 
 /** The newest ended tasks. */
