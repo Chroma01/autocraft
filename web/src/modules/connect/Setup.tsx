@@ -26,7 +26,7 @@ const steps = (origin: string): Step[] => [
       { key: "linux", label: "Claude on Linux", text: "autocraft harness claude --config-dir" },
       { key: "mac", label: "Claude on macOS", text: "autocraft harness claude --keychain" },
       { key: "token", label: "Claude token", text: "claude setup-token\nautocraft harness claude" },
-      { key: "codex", label: "Codex", text: "autocraft harness codex\n\n# on a machine without a browser\nautocraft harness codex --device-auth" },
+      { key: "codex", label: "Codex", text: "# downloads its own Codex (160 MB); yours stays as it is\nautocraft harness codex\n\n# on a machine without a browser\nautocraft harness codex --device-auth" },
     ],
   },
   { label: "Check the setup", alts: [{ key: "", label: "", text: "autocraft doctor" }] },

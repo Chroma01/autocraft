@@ -291,7 +291,7 @@ test("a run whose MCP server did not start runs once more, unless the check says
 
 test("only audited Codex versions run, and a tool outside the call's MCP servers fails the call", () => {
   assert.equal(helper.codexUnaudited("0.180.3"), null);
-  assert.match(helper.codexUnaudited("0.181.0") ?? "", /not a version this helper has audited \(0\.180\.x\).*npm install -g @openai\/codex@0\.180\.0/);
+  assert.match(helper.codexUnaudited("0.181.0") ?? "", /not a version this helper has audited \(0\.180\.x\).*codexBin/);
   assert.match(helper.codexUnaudited("1.0.0-beta") ?? "", /not a version/);
   const servers = ["build", "items"];
   const line = (item: object) => JSON.stringify({ type: "item.started", item: { id: "item_1", ...item } });

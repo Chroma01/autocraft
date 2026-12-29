@@ -1,9 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { gzipSync } from "node:zlib";
 import * as helper from "../worker/autocraft.mjs";
 
 const model = (slug: string, over: object = {}) => ({
@@ -50,6 +54,22 @@ test("each tier defaults to the newest listed model of its family, and a family 
   const r = helper.codexTiers([model("gpt-6.9-astra"), model("gpt-6.10-astra"), model("gpt-7-astra", { visibility: "hide" }), model("gpt-6-sol"), model("gpt-5.6-sol"), model("gpt-6-terra")]);
   assert.deepEqual(r.tiers, { top: "gpt-6.10-astra", mid: "gpt-6-sol" });
   assert.match(r.missing.small ?? "", /luna/);
+});
+
+test("a tier takes a listed model or a family's name, and any other name leaves it its default and is said", () => {
+  const models = [model("gpt-6.3-astra"), model("gpt-6-astra"), model("gpt-6.2-sol"), model("gpt-6.1-terra"), model("gpt-6.9-sol", { visibility: "hide" })];
+  const plan = (want: object) => helper.codexTiers(models, { want });
+  const old = plan({ top: "Astra", mid: "terra", small: "luna" });
+  assert.deepEqual(old.tiers, { top: "gpt-6.3-astra", mid: "gpt-6.2-sol" });
+  assert.match(old.missing.small ?? "", /luna/, "a family without a listed model gives no tier");
+  assert.equal(old.notes.length, 1);
+  assert.ok(old.notes[0]!.includes('"terra"') && old.notes[0]!.includes("gpt-6.2-sol"));
+  const ids = plan({ top: "gpt-6-astra", mid: "gpt-6.1-terra", small: "sol" });
+  assert.deepEqual([ids.tiers, ids.notes], [{ top: "gpt-6-astra", mid: "gpt-6.1-terra", small: "gpt-6.2-sol" }, []]);
+  // An unlisted id never runs, also where the default has no model.
+  const wrong = plan({ top: "gpt-9-astra", small: "gpt-9-luna" });
+  assert.deepEqual(wrong.tiers, { top: "gpt-6.3-astra", mid: "gpt-6.2-sol" });
+  assert.match(wrong.missing.small ?? "", /gpt-9-luna/);
 });
 
 test("the login is refreshed before it is shorter than the longest call, a refused one at once, and a short-lived one not at every claim", () => {
@@ -187,4 +207,63 @@ test("a refused login is told apart from other failures", () => {
   const out = (message: string) => JSON.stringify({ type: "turn.failed", error: { message } });
   assert.equal(helper.parseCodexOutput(out("unexpected status 401 Unauthorized: token expired"), "m").loginRefused, true);
   assert.equal(helper.parseCodexOutput(out("stream error"), "m").loginRefused, undefined);
+});
+
+const VERSION = "9.9.9", MEMBER = "package/vendor/x/bin/codex";
+type Entry = { name: string; body?: string; type?: string; link?: string };
+/** An npm package (.tgz) with these entries. */
+const pack = (...entries: Entry[]) => gzipSync(Buffer.concat([...entries.flatMap(({ name, body = "", type = "0", link = "" }) => {
+  const head = Buffer.alloc(512), data = Buffer.from(body);
+  head.write(name, 0); head.write("0000755\0", 100); head.write(`${data.length.toString(8).padStart(11, "0")}\0`, 124);
+  head.write(type, 156); head.write(link, 157); head.write("ustar\x0000", 257);
+  head.write(`${head.reduce((n, b) => n + b, 8 * 32).toString(8).padStart(6, "0")}\0 `, 148);
+  return [head, data, Buffer.alloc((512 - (data.length % 512)) % 512)];
+}), Buffer.alloc(1024)]));
+const fake = (version: string) => `#!/bin/sh\necho codex-cli ${version}\n`;
+
+test("the Task Runner's own Codex is put in place only from a package with the expected checksum, entries and version", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "codex-own-")), packages = new Map<string, Buffer>();
+  const registry = createServer((q, s) => { const p = packages.get(q.url ?? ""); s.writeHead(p ? 200 : 404).end(p); }).listen(0, "127.0.0.1");
+  await new Promise((r) => registry.once("listening", r));
+  const install = async (name: string, tgz: Buffer, sha512 = createHash("sha512").update(tgz).digest("base64")) => {
+    packages.set(`/${name}`, tgz);
+    await helper.installCodex({ dir, version: VERSION, url: `http://127.0.0.1:${(registry.address() as AddressInfo).port}/${name}`, sha512, member: MEMBER });
+  };
+  const codex = { name: MEMBER, body: fake(VERSION) };
+  try {
+    await assert.rejects(install("hash", pack(codex), createHash("sha512").update("other").digest("base64")), /checksum/);
+    for (const [name, bad] of Object.entries<Entry>({
+      up: { name: "package/../../evil", body: "x" }, absolute: { name: "/tmp/evil", body: "x" }, outside: { name: "evil", body: "x" },
+      link: { name: "package/vendor/x/bin/codex", type: "2", link: "/bin/sh" }, hard: { name: "package/a", type: "1", link: "/etc/passwd" },
+    })) await assert.rejects(install(name, pack(bad, codex)), /does not belong/, name);
+    await assert.rejects(install("version", pack({ name: MEMBER, body: fake("9.9.8") })), /9\.9\.8/);
+    assert.deepEqual(readdirSync(dir), [], "a refused package leaves nothing");
+    await install("good", pack({ name: "package/", type: "5" }, { name: "package/package.json", body: "{}" }, codex));
+    assert.deepEqual([readdirSync(dir), readdirSync(join(dir, VERSION))], [[VERSION], ["codex"]]);
+    assert.equal(readFileSync(join(dir, VERSION, "codex"), "utf8"), codex.body);
+  } finally { registry.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("only the Task Runner's own Codex or codexBin runs, never the one on PATH", () => {
+  withRunner("t", ({ dir, cache }) => {
+    const path = process.env.PATH, put = (d: string, version: string) => { mkdirSync(d, { recursive: true }); writeFileSync(join(d, "codex"), fake(version)); chmodSync(join(d, "codex"), 0o755); return join(d, "codex"); };
+    put(join(dir, "bin"), helper.CODEX_VERSION);
+    try {
+      process.env.PATH = `${join(dir, "bin")}:${path}`;
+      assert.equal(helper.codexAdapter.detect({}).bin, null);
+      const own = put(join(cache, "codex", helper.CODEX_VERSION), helper.CODEX_VERSION);
+      assert.deepEqual([helper.codexAdapter.detect({}).bin, helper.codexAdapter.detect({}).version], [own, helper.CODEX_VERSION]);
+      assert.equal(helper.codexAdapter.detect({ codexBin: "/bin/sh" }).bin, realpathSync("/bin/sh"));
+    } finally { process.env.PATH = path; }
+  });
+});
+
+test("other Codex versions are removed once no live process uses them", () => {
+  withRunner("t", ({ cache }) => {
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid, dir = join(cache, "codex");
+    for (const d of ["0.1.0", "0.2.0", helper.CODEX_VERSION, `tmp-${dead}-a`, `tmp-${process.pid}-b`]) mkdirSync(join(dir, d), { recursive: true });
+    writeFileSync(join(dir, `0.1.0.${process.pid}.use`), ""); writeFileSync(join(dir, `0.2.0.${dead}.use`), "");
+    helper.dropOldCodex();
+    assert.deepEqual(readdirSync(dir).sort(), ["0.1.0", `0.1.0.${process.pid}.use`, helper.CODEX_VERSION, `tmp-${process.pid}-b`].sort());
+  });
 });

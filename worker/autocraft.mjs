@@ -15,7 +15,7 @@
 //                                          the Connect page shows (a Cloudflare Access service token), or an older acrun_/acmcp_ token
 //   autocraft harness claude [--keychain]  a `claude setup-token` token on stdin, or (macOS) Claude Code's own login from the Keychain
 //   autocraft harness claude --config-dir [<dir>]  the login of a Claude config directory, read at each call (Linux)
-//   autocraft harness codex [--device-auth]  logs Codex in to the runner's own CODEX_HOME
+//   autocraft harness codex [--device-auth]  downloads the runner's own copy of Codex and logs it in to the runner's own CODEX_HOME
 //   autocraft setup [<url>] [--yes]   installs what is missing (bubblewrap, git, tar, AppArmor rule, Claude Code, logins), asking first
 //   autocraft doctor                  checks platform, sandbox, harness, login and server
 //   autocraft update                  replaces this file with the server's current runner
@@ -34,17 +34,17 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import http from "node:http";
-import { accessSync, constants, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, chmodSync, closeSync } from "node:fs";
+import { accessSync, constants, cpSync, createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, chmodSync, closeSync } from "node:fs";
 import { homedir, hostname, userInfo } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { setTimeout as sleep } from "node:timers/promises";
-import { gzipSync } from "node:zlib";
+import { createGunzip, gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-export const HELPER_VERSION = "1.17.0";
+export const HELPER_VERSION = "1.18.0";
 
 // ---------------------------------------------------------------------------
 // Wire format: a copy of src/remote/protocol.ts (the helper is served alone, so it keeps its own).
@@ -234,6 +234,7 @@ const HEARTBEAT_MS = scaled(HEARTBEAT_S * 1000), PREPARE_MAX_MS = scaled(PREPARE
 /**
  * @typedef {object} Adapter
  * @property {HarnessId} id
+ * @property {(cfg: Config, mode: GetMode) => Promise<string | null>} [ensure]  makes the harness itself available, for one of which the Task Runner keeps its own copy; why there is none, or null
  * @property {(cfg: Config) => { bin: string | null, version: string | null, loggedIn: boolean }} detect
  * @property {(task: AdapterTask) => { cmd: string, args: string[], env: Record<string, string> }} command  the sandboxed process
  * @property {(stdout: string, model: string, stderr?: string) => Reply} parse
@@ -245,6 +246,7 @@ const HEARTBEAT_MS = scaled(HEARTBEAT_S * 1000), PREPARE_MAX_MS = scaled(PREPARE
  * @property {(cfg: Config) => { room: number, refreshAt: number } | null} [loginRoom]  the longest call timeout a claim may take before the login's refresh point (`refreshAt`, ms since epoch), or null when the login sets no limit
  * @property {(cfg: Config) => Partial<Record<Tier, string>>} models  the model of each tier: the config's, else the harness's default
  * @property {(cfg: Config) => Partial<Record<Tier, string>>} [missingModels]  why a tier has no model
+ * @property {(cfg: Config) => string[]} [modelNotes]  a sentence for each model name of the config that is ignored
  * @property {(model: string) => "low" | "medium" | "high" | "xhigh" | "max"} maxEffort  the highest level of the effort ladder the model is given; a bundle's higher effort is passed as this
  * @property {(cfg: Config, bin: string, version: string) => Promise<string | null>} [prepare]  before a claim: reads the harness's model list and refreshes its login when they are due; why no call can run, or null
  * @property {(token: string) => void} [loginRefused]  the provider refused this credential in a run: no call uses it again
@@ -272,6 +274,11 @@ const HEARTBEAT_MS = scaled(HEARTBEAT_S * 1000), PREPARE_MAX_MS = scaled(PREPARE
  * may be the end of its turn (stdin closes once STEER_TURN_QUIET_MS pass with no tool call open and no `turnBusy` line, a line that
  * shows the session still at work).
  * @typedef {{ message: (text: string) => string, ends: (line: string) => boolean, started: (line: string) => boolean, turnEnded: (line: string) => boolean, turnQuiet: (line: string) => boolean, turnBusy: (line: string) => boolean }} SteerInput
+ */
+
+/**
+ * Whether Adapter.ensure may download: "no" only looks, "start" starts a download whose turn it is and does not wait for its end,
+ * "wait" downloads now. @typedef {"no" | "start" | "wait"} GetMode
  */
 
 /** @typedef {{ opened: { id: string, limitMs: number }[], closed: string[], text: string | null }} Activity  `limitMs`: the tool call's own limit (toolLimitMs) */
@@ -1319,6 +1326,10 @@ export function serveMcpProxy(server, secret, names, access) {
 //   config.toml, from its own. project_doc_max_bytes = 0 turns off AGENTS.md from the working directory
 //   (core/src/agents_md.rs:74); skills are read from $CODEX_HOME/skills, ~/.agents and the working directory
 //   (ext/skills/src/host_roots.rs), all empty in the sandbox; /etc/codex is not in the Linux sandbox.
+// - The Task Runner's own Codex (installCodex): npm's package of CODEX_VERSION for this platform, of which it keeps bin/codex alone.
+//   The rest of the package serves what is off here: codex-path/rg the shell, codex-resources/bwrap Codex's own sandbox around
+//   commands, codex-code-mode-host code mode, and voice. auth.json has the same fields from 0.170 to 0.180
+//   (login/src/auth/storage.rs AuthDotJson; `other_sessions` came in between and is optional), so a login outlives the change.
 // - Audited versions only. The confinement above rests on the built-in tools of the versions in CODEX_AUDITED. Any other
 //   version is refused, and every run is checked twice: the --json stream stops the run at the first tool item other than an
 //   MCP call to the call's own servers (typed items, and a tool_call item for any other call once it ends:
@@ -1340,18 +1351,28 @@ const CODEX_HOME_INSTRUCTIONS = ["AGENTS.md", "AGENTS.override.md", ".env", "con
 const THREAD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /** Codex versions (major.minor) whose built-in tools were audited for the confinement above. */
 export const CODEX_AUDITED = ["0.180"];
-/** What installs an audited Codex. */
-export const CODEX_INSTALL = `npm install -g @openai/codex@${CODEX_AUDITED.at(-1)}.0`;
+/** The audited Codex that the Task Runner downloads for itself. */
+export const CODEX_VERSION = "0.180.0";
+/** npm's checksum (dist.integrity, sha512) of the package @openai/codex@<CODEX_VERSION>-<platform>. @type {Record<string, string>} */
+const CODEX_SHA512 = {
+  "linux-x64": "J4NDVus5omTCK+onN+a8KFUcXmP2ddc3FB/FPikrGQfIU5eJyMZ/5gu5bvp49+9pbbvx2YwO6VDMqmT+arcyQg==",
+  "linux-arm64": "8biBqj5XLrjfB1PKB5/WlZjKUGhQ8koRBVi5CIRwg97ZXlcd039vizJ3gOfr/3z/0sUaI+9Rx8GVEtS+fsQ5sA==",
+  "darwin-x64": "ActayWiZ1sOVQCZkZEMFzRB5eEYi8Baiesav+QLZSkwjH8ZTPMRVVM/9mRkHRXv0LYdsjYrEr8okKSPNiqmHCA==",
+  "darwin-arm64": "19IG8fNGmwNPqdkP9EusfDJKCP1iexr+WqpgUMSBD5fSstK25p4G+g4w43G1Mlu286PI+nFEDWyA1bjVSTxAJA==",
+};
 /** Rollout item types that are model tool calls (protocol/src/models.rs ResponseItem). */
 const CODEX_CALLS = new Set(["function_call", "custom_tool_call", "local_shell_call", "tool_search_call", "web_search_call", "image_generation_call"]);
 /** Codex's own tools that only ask the call's MCP servers for resources. */
 const CODEX_RESOURCE_TOOLS = new Set(["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"]);
 
+/** What a person does about a codexBin that cannot run calls. */
+const CODEX_BIN_FIX = "Remove codexBin from config.json, and the Task Runner uses its own Codex, or point it to an audited version";
+
 /** Why a Codex version may not run calls, or null. @param {string} version */
 export function codexUnaudited(version) {
   const m = /^(\d+)\.(\d+)\.\d+$/.exec(version);
   if (m && CODEX_AUDITED.includes(`${Number(m[1])}.${Number(m[2])}`)) return null;
-  return `codex ${version} is not a version this helper has audited (${CODEX_AUDITED.map((v) => `${v}.x`).join(", ")}): its built-in tools may read past the task's files. Install an audited version (${CODEX_INSTALL}) or update the helper.`;
+  return `codex ${version} is not a version this helper has audited (${CODEX_AUDITED.map((v) => `${v}.x`).join(", ")}): its built-in tools may read past the task's files. ${CODEX_BIN_FIX}.`;
 }
 
 /** The MCP servers a Codex call may call: the helper's file tools and the bundle's. @param {string[]} servers */
@@ -1539,22 +1560,38 @@ export function cleanCatalogue(models) {
     ({ ...m, shell_type: "disabled", apply_patch_tool_type: null, experimental_supported_tools: [], supports_search_tool: false, node_repl_disabled: true })) };
 }
 
-/** The model family each tier runs unless the config names a model. @type {Record<Tier, string>} */
+/** The model family each tier runs unless the config names another model or family. @type {Record<Tier, string>} */
 const CODEX_FAMILIES = { top: "astra", mid: "sol", small: "luna" };
 
-/** The newest listed model of each tier's family (gpt-<version>-<family>), and why a tier has none. @param {CodexModel[]} models @param {{ apiKey?: boolean }} [o] */
+/**
+ * The model of each tier, why a tier has none, and a sentence for each ignored name of the config (`want`): a listed model id is used
+ * as it is, a family's name means its newest listed model (gpt-<version>-<family>), and any other name leaves the tier its default,
+ * as Codex would run an unlisted model with tools of its own, which nothing here cleared.
+ * @param {CodexModel[]} models @param {{ apiKey?: boolean, want?: Partial<Record<Tier, unknown>> }} [o]
+ */
 export function codexTiers(models, o = {}) {
   /** @type {Partial<Record<Tier, string>>} */
   const tiers = {};
   /** @type {Partial<Record<Tier, string>>} */
   const missing = {};
-  for (const [tier, family] of /** @type {[Tier, string][]} */ (Object.entries(CODEX_FAMILIES))) {
-    const best = models.filter((m) => m.visibility === "list" && (!o.apiKey || m.supported_in_api !== false))
-      .flatMap((m) => { const v = new RegExp(`^gpt-(\\d+(?:\\.\\d+)*)-${family}$`).exec(m.slug)?.[1]; return v ? [{ slug: m.slug, v: v.split(".").map(Number) }] : []; })
-      .reduce((/** @type {{ slug: string, v: number[] } | null} */ a, b) => (a && versionOrder(a.v, b.v) >= 0 ? a : b), null);
-    if (best) tiers[tier] = best.slug; else missing[tier] = `Codex lists no ${family} model for this login`;
+  /** @type {string[]} */
+  const notes = [];
+  const newest = (/** @type {string} */ family) => models.filter((m) => m.visibility === "list" && (!o.apiKey || m.supported_in_api !== false))
+    .flatMap((m) => { const v = new RegExp(`^gpt-(\\d+(?:\\.\\d+)*)-${family}$`).exec(m.slug)?.[1]; return v ? [{ slug: m.slug, v: v.split(".").map(Number) }] : []; })
+    .reduce((/** @type {{ slug: string, v: number[] } | null} */ a, b) => (a && versionOrder(a.v, b.v) >= 0 ? a : b), null)?.slug;
+  for (const [tier, own] of /** @type {[Tier, string][]} */ (Object.entries(CODEX_FAMILIES))) {
+    const want = o.want?.[tier], name = String(want).trim().toLowerCase();
+    const listed = models.find((m) => m.slug === want)?.slug;
+    const named = listed ?? Object.values(CODEX_FAMILIES).find((f) => f === name);
+    const family = named ?? own, model = listed ?? newest(family);
+    // Without a list nothing can be said about the name.
+    const ignored = want !== undefined && !named && models.length ? `config.json names "${clean(String(want), 60)}" for the ${tier} tier, which is no model that Codex lists` : null;
+    const why = !model ? `Codex lists no ${family} model for this login`
+      : models.find((m) => m.slug === model)?.use_responses_lite !== true ? `Codex keeps no record of the tools it gives the model ${model}, so its replies could not be checked` : null;
+    if (why) missing[tier] = ignored ? `${ignored}; ${why}` : why;
+    else if (model) { tiers[tier] = model; if (ignored) notes.push(`${ignored}: it runs ${model}`); }
   }
-  return { tiers, missing };
+  return { tiers, missing, notes };
 }
 
 /** @param {number[]} a @param {number[]} b */
@@ -1718,25 +1755,199 @@ export function codexProgress(raw) {
   } catch { return null; }
 }
 
-/** The native codex binary: given, or `codex` on PATH; the npm package's launcher script is followed to its vendored binary. @param {Config} cfg */
-function resolveCodexBin(cfg) {
-  const given = process.env.AUTOCRAFT_RUNNER_CODEX_BIN || process.env.AUTOCRAFT_TASK_CODEX_BIN || cfg.codexBin;
-  const candidates = given ? [given] : (process.env.PATH ?? "").split(delimiter).filter(Boolean).map((d) => join(d, "codex"));
-  const mac = process.platform === "darwin";
-  const triple = `${process.arch === "arm64" ? "aarch64" : "x86_64"}-${mac ? "apple-darwin" : "unknown-linux-musl"}`;
-  const pkgArch = `${mac ? "darwin" : "linux"}-${process.arch === "arm64" ? "arm64" : "x64"}`;
-  for (const c of candidates) {
-    let p;
-    try { accessSync(c, constants.X_OK); p = realpathSync(c); } catch { continue; }
-    if (!isScript(p)) return p;
-    // npm: <pkg>/bin/codex.js runs <platform pkg>/vendor/<triple>/bin/codex, or <pkg>/vendor/<triple>/bin/codex.
-    const pkg = dirname(dirname(p));
-    for (const v of [join(pkg, "node_modules", "@openai", `codex-${pkgArch}`, "vendor"), join(dirname(pkg), `codex-${pkgArch}`, "vendor"), join(pkg, "vendor")]) {
-      const bin = join(v, triple, "bin", "codex");
-      try { accessSync(bin, constants.X_OK); return realpathSync(bin); } catch { /* next */ }
-    }
+/** The Codex the user chose instead of the Task Runner's own. @param {Config} cfg @returns {string | undefined} */
+const givenCodex = (cfg) => process.env.AUTOCRAFT_RUNNER_CODEX_BIN || process.env.AUTOCRAFT_TASK_CODEX_BIN || cfg.codexBin || undefined;
+/** The platform's name in the npm package of Codex's binary, and in its paths. */
+const codexPlatform = () => ({ pkg: `${process.platform}-${process.arch}`, triple: `${process.arch === "arm64" ? "aarch64" : "x86_64"}-${process.platform === "darwin" ? "apple-darwin" : "unknown-linux-musl"}` });
+
+/** The native binary of the given Codex; the npm package's launcher script is followed to its vendored binary. @param {string} given */
+function resolveCodexBin(given) {
+  let p;
+  try { accessSync(given, constants.X_OK); p = realpathSync(given); } catch { return null; }
+  if (!isScript(p)) return p;
+  // npm: <pkg>/bin/codex.js runs <platform pkg>/vendor/<triple>/bin/codex, or <pkg>/vendor/<triple>/bin/codex.
+  const pkg = dirname(dirname(p)), at = codexPlatform();
+  for (const v of [join(pkg, "node_modules", "@openai", `codex-${at.pkg}`, "vendor"), join(dirname(pkg), `codex-${at.pkg}`, "vendor"), join(pkg, "vendor")]) {
+    const bin = join(v, at.triple, "bin", "codex");
+    try { accessSync(bin, constants.X_OK); return realpathSync(bin); } catch { /* next */ }
   }
   return null;
+}
+
+/** What `codex --version` says, or null when it does not run. @param {string} bin @returns {string | null} */
+function codexVersionOf(bin) {
+  const r = spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 20_000, env: codexEnv() });
+  return r.status === 0 ? (r.stdout.trim().split(/\s+/).at(-1) || null) : null;
+}
+
+// The Task Runner's own Codex: codex/<version>/codex in the cache directory. Beside it, <version>.<pid>.use names a process that uses
+// that version, tmp-<pid>-* is a download under way, and failed.json says when the last one failed. The codex on PATH is the user's:
+// it is neither used nor changed.
+const codexDir = () => join(cacheDir(), "codex");
+const ownCodex = () => join(codexDir(), CODEX_VERSION, "codex");
+const codexLock = () => join(codexDir(), "lock");
+const codexFailedFile = () => join(codexDir(), "failed.json");
+/** The size of the package, for the messages; and the most a download may have. */
+const CODEX_MB = 160;
+const CODEX_MAX_BYTES = 400e6;
+/** The wait after a failed download, four times as long after each further one up to an hour; up to 6 hours when the package came whole but its Codex does not run. */
+const CODEX_GET_RETRY_MS = 60_000;
+const CODEX_GET_RETRY_MAX_MS = 3600_000;
+/** How long a `work` process waits for a download before it says so and goes on. */
+const CODEX_GET_WAIT_MS = 5000;
+
+/** The own copy that was seen running: its path, time and size. */
+let codexSeen = "";
+/** Whether the Task Runner's own copy is there and runs. */
+function codexReady() {
+  const bin = ownCodex();
+  let key;
+  try { const s = statSync(bin); key = `${bin} ${s.mtimeMs} ${s.size}`; } catch { return false; }
+  if (key !== codexSeen && codexVersionOf(bin) === CODEX_VERSION) codexSeen = key;
+  return key === codexSeen;
+}
+
+let codexUse = "";
+/** Marks this process as a user of its Codex version, so no other Task Runner removes it (dropOldCodex). */
+function markCodexUse() {
+  const file = join(codexDir(), `${CODEX_VERSION}.${process.pid}.use`);
+  if (file === codexUse) return;
+  writeFileSync(file, "", { mode: 0o600 });
+  codexUse = file;
+  process.once("exit", () => { try { rmSync(file, { force: true }); } catch { /* removed as a dead process's */ } });
+}
+
+/** Removes the other Codex versions that no live process uses, and what a stopped download left. */
+export function dropOldCodex() {
+  const dir = codexDir();
+  if (!existsSync(dir)) return;
+  const names = readdirSync(dir), used = new Set([CODEX_VERSION]);
+  for (const f of names) {
+    const m = /^(.+)\.(\d+)\.use$/.exec(f);
+    if (!m) continue;
+    if (alive(Number(m[2]))) used.add(String(m[1])); else rmSync(join(dir, f), { force: true });
+  }
+  for (const f of names) {
+    const pid = Number(/^tmp-(\d+)-/.exec(f)?.[1]);
+    if (pid ? !alive(pid) : /^\d+\.\d+\.\d+$/.test(f) && !used.has(f)) rmSync(join(dir, f), { recursive: true, force: true });
+  }
+}
+
+/**
+ * Writes the regular file `member` of an npm package (a .tgz) to `to`. A package with a link, a device or a path outside its
+ * package/ directory is refused.
+ * @param {string} tgz @param {string} member @param {string} to
+ */
+async function unpackFile(tgz, member, to) {
+  let head = Buffer.alloc(0), left = 0, pad = 0, found = false;
+  /** @type {number | null} */
+  let fd = null;
+  const text = (/** @type {number} */ start, /** @type {number} */ end) => head.toString("utf8", start, end).split("\0")[0] ?? "";
+  const entry = () => {
+    if (head.every((b) => b === 0)) return;
+    const prefix = text(345, 500), name = `${prefix && `${prefix}/`}${text(0, 100)}`, size = Number.parseInt(text(124, 136), 8), type = text(156, 157) || "0";
+    if (!["0", "5"].includes(type) || !name.startsWith("package/") || name.split("/").includes("..") || !(size >= 0)) throw new Error(`the Codex package has an entry that does not belong there: ${clean(name, 100)}`);
+    left = size; pad = (512 - (size % 512)) % 512;
+    if (name === member && type === "0" && size > 0) { fd = openSync(to, "wx", 0o600); found = true; }
+  };
+  try {
+    await pipeline(createReadStream(tgz), createGunzip(), async (/** @type {AsyncIterable<Buffer>} */ src) => {
+      for await (let rest of src) {
+        while (rest.length) {
+          const n = Math.min(rest.length, left || pad || 512 - head.length), part = rest.subarray(0, n);
+          rest = rest.subarray(n);
+          if (left) {
+            if (fd !== null) writeFileSync(fd, part);
+            left -= n;
+            if (!left && fd !== null) { closeSync(fd); fd = null; }
+          } else if (pad) pad -= n;
+          else {
+            head = Buffer.concat([head, part]);
+            if (head.length === 512) { entry(); head = Buffer.alloc(0); }
+          }
+        }
+      }
+    });
+  } finally { if (fd !== null) closeSync(fd); }
+  if (left || !found) throw new Error(left ? "the Codex package ends too early" : `the Codex package has no ${member}`);
+}
+
+/**
+ * Downloads the npm package at `url`, checks it against `sha512` before anything reads it, and puts the Codex binary in it at
+ * <dir>/<version>/codex in one rename, once it runs and says that version. `whole`: called when the checked package is there.
+ * @param {{ dir: string, version: string, url: string, sha512: string, member: string, signal?: AbortSignal, whole?: () => void }} o
+ */
+export async function installCodex(o) {
+  const tmp = mkdtempSync(join(privateDir(o.dir), `tmp-${process.pid}-`));
+  try {
+    const tgz = join(tmp, "codex.tgz"), hash = createHash("sha512"), signal = AbortSignal.any([AbortSignal.timeout(3 * 3600_000), ...(o.signal ? [o.signal] : [])]);
+    const res = await netFetch(o.url, { signal });
+    if (!res.ok || !res.body) throw new Error(`${o.url}: HTTP ${res.status}`);
+    let bytes = 0;
+    await pipeline(Readable.fromWeb(/** @type {any} */ (res.body)), async function* (/** @type {AsyncIterable<Buffer>} */ src) {
+      for await (const c of src) {
+        bytes += c.length;
+        if (bytes > CODEX_MAX_BYTES) throw new Error("the download is larger than the Codex package");
+        hash.update(c);
+        yield c;
+      }
+    }, createWriteStream(tgz, { mode: 0o600 }), { signal });
+    if (hash.digest("base64") !== o.sha512) throw new Error("the download does not have the package's checksum");
+    o.whole?.();
+    const made = join(tmp, "made"), bin = join(made, "codex");
+    mkdirSync(made, { mode: 0o700 });
+    await unpackFile(tgz, o.member, bin);
+    chmodSync(bin, 0o555);
+    const version = codexVersionOf(bin);
+    if (version !== o.version) throw new Error(version ? `the downloaded Codex says it is version ${version}` : "the downloaded Codex does not run on this machine");
+    rmSync(join(o.dir, o.version), { recursive: true, force: true });
+    renameSync(made, join(o.dir, o.version));
+  } finally { rmSync(tmp, { recursive: true, force: true }); }
+}
+
+/** This process's download, and what ends it when `work` stops. @type {{ run: Promise<void> | null, stop: AbortController }} */
+const codexGet = { run: null, stop: new AbortController() };
+/** The last failed download of this version. @returns {{ problem: string, failures: number, retryAt: number } | null} */
+const codexFailed = () => { const f = readJson(codexFailedFile()); return f?.version === CODEX_VERSION ? f : null; };
+
+/** Downloads the Task Runner's own Codex, one process at a time; a failure is kept in failed.json. */
+async function getCodex() {
+  const at = codexPlatform(), sha512 = CODEX_SHA512[at.pkg], { signal } = codexGet.stop;
+  let whole = false;
+  try {
+    if (!sha512) throw new Error(`there is no build for ${at.pkg}`);
+    privateDir(codexDir());
+    await withLockFile(codexLock(), async () => {
+      if (codexReady()) return;
+      try { dropOldCodex(); } catch { /* best effort */ }
+      console.log(`downloading Codex ${CODEX_VERSION} for the Task Runner (${CODEX_MB} MB)`);
+      await installCodex({
+        dir: codexDir(), version: CODEX_VERSION, url: `https://registry.npmjs.org/@openai/codex/-/codex-${CODEX_VERSION}-${at.pkg}.tgz`, sha512,
+        member: `package/vendor/${at.triple}/bin/codex`, signal, whole: () => { whole = true; },
+      });
+      console.log(`Codex ${CODEX_VERSION} is at ${ownCodex()}`);
+    }, signal);
+    rmSync(codexFailedFile(), { force: true });
+  } catch (e) {
+    if (signal.aborted) return;
+    const failures = (codexFailed()?.failures ?? 0) + 1;
+    const wait = Math.min(CODEX_GET_RETRY_MS * 4 ** (failures - 1), CODEX_GET_RETRY_MAX_MS * (whole ? 6 : 1));
+    writePrivate(codexFailedFile(), { version: CODEX_VERSION, problem: msg(e), failures, retryAt: Date.now() + scaled(wait) });
+    console.log(`Codex ${CODEX_VERSION} could not be downloaded: ${msg(e)}`);
+  }
+}
+
+/** The Adapter.ensure of Codex. @param {Config} cfg @param {GetMode} mode @returns {Promise<string | null>} */
+async function ensureCodex(cfg, mode) {
+  const given = givenCodex(cfg);
+  if (given) return resolveCodexBin(given) ? null : `codexBin (${given}) is no Codex that runs. ${CODEX_BIN_FIX}`;
+  if (codexReady()) return null;
+  if (mode === "wait" || (mode === "start" && Date.now() >= (codexFailed()?.retryAt ?? 0))) codexGet.run ??= getCodex().finally(() => { codexGet.run = null; });
+  if (codexGet.run) await (mode === "wait" ? codexGet.run : Promise.race([codexGet.run, sleep(CODEX_GET_WAIT_MS, undefined, { ref: false })]));
+  if (codexReady()) return null;
+  if (codexGet.run || existsSync(codexLock())) return `the Task Runner is downloading Codex ${CODEX_VERSION} (${CODEX_MB} MB)`;
+  const failed = codexFailed();
+  return failed ? `Codex ${CODEX_VERSION} could not be downloaded: ${failed.problem}; \`autocraft work\` tries again after ${clock(failed.retryAt)}` : `Codex ${CODEX_VERSION} is not downloaded yet: \`autocraft work\` and \`autocraft doctor\` do it`;
 }
 
 /** The helper's own Codex login: never the user's ~/.codex, and never seen by a call. */
@@ -1932,21 +2143,10 @@ async function refreshCodexModels(bin, version, fresh = false) {
   });
 }
 
-/** The models a Codex runs per tier: the config's, else the newest of the tier's family; and why a tier has none. @param {Config} cfg */
+/** The models of the tiers with this config and login (codexTiers). @param {Config} cfg */
 function codexModelPlan(cfg) {
-  const models = codexModels()?.models ?? [];
   const a = codexAuth();
-  const { tiers, missing } = codexTiers(models, { apiKey: !!a?.OPENAI_API_KEY && codexCredential(a) === a.OPENAI_API_KEY });
-  for (const [tier, model] of /** @type {[Tier, string][]} */ (Object.entries(cfg.tiers ?? {}))) {
-    if (models.some((m) => m.slug === model)) { tiers[tier] = model; delete missing[tier]; }
-    // Codex would run an unlisted model with tools of its own, which nothing here cleared.
-    else { delete tiers[tier]; missing[tier] = `Codex does not list the model ${model} of the config`; }
-  }
-  for (const [tier, model] of /** @type {[Tier, string][]} */ (Object.entries(tiers))) {
-    if (models.find((m) => m.slug === model)?.use_responses_lite === true) continue;
-    delete tiers[tier]; missing[tier] = `Codex keeps no record of the tools it gives the model ${model}, so its replies could not be checked`;
-  }
-  return { tiers, missing };
+  return codexTiers(codexModels()?.models ?? [], { apiKey: !!a?.OPENAI_API_KEY && codexCredential(a) === a.OPENAI_API_KEY, ...(cfg.tiers && { want: cfg.tiers }) });
 }
 
 /** The rollout files of thread `id` below `dir`. @param {string} dir @param {string} id */
@@ -1964,8 +2164,10 @@ export const codexAdapter = {
   loginRoom: () => codexRoomNow(codexAuth()),
   models: (cfg) => codexModelPlan(cfg).tiers,
   missingModels: (cfg) => codexModelPlan(cfg).missing,
+  modelNotes: (cfg) => codexModelPlan(cfg).notes,
   maxEffort: (model) => codexMaxEffort(codexModels()?.models.find((m) => m.slug === model)),
   fileTools: true,
+  ensure: ensureCodex,
   unaudited: codexUnaudited,
   guard: codexStreamProblem,
   async prepare(_cfg, bin, version) {
@@ -2009,13 +2211,10 @@ export const codexAdapter = {
     return true;
   },
   detect(cfg) {
-    const bin = resolveCodexBin(cfg);
-    let version = null;
-    if (bin) {
-      const r = spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 20_000, env: codexEnv() });
-      version = r.status === 0 ? (r.stdout.trim().split(/\s+/).at(-1) || null) : null;
-    }
-    return { bin, version, loggedIn: !!this.token(cfg) };
+    const given = givenCodex(cfg), own = !given && existsSync(ownCodex());
+    if (own) markCodexUse();
+    const bin = given ? resolveCodexBin(given) : own ? realpathSync(ownCodex()) : null;
+    return { bin, version: bin && codexVersionOf(bin), loggedIn: !!this.token(cfg) };
   },
   command(t) {
     if (!t.home) throw new Error("the call has no Codex home");
@@ -2504,8 +2703,8 @@ const ADAPTERS = { claude: claudeAdapter, codex: codexAdapter };
  * @property {"keychain"} [claudeAuth]  macOS: the helper uses the access token of the user's own Claude Code login in the Keychain instead
  * @property {{ service: string, account: string }} [claudeKeychain]  the Keychain item chosen at `harness claude --keychain` time
  * @property {string} [claudeBin]
- * @property {string} [codexBin]
- * @property {Partial<Record<Tier, string>>} [tiers]  model per tier; defaults are the adapter's
+ * @property {string} [codexBin]  a Codex of an audited version to use instead of the Task Runner's own
+ * @property {Partial<Record<Tier, string>>} [tiers]  model per tier (Codex: a model id or a family's name, see codexTiers); defaults are the adapter's
  * @property {string[]} [repos]  not read: the dashboard's My repos decide which repos the runner takes (`work` says so once)
  * @property {number} [treeCacheGb]  the cap of the cached trees in GB (default TREE_CACHE_GB)
  * @property {boolean} [autoUpdate]  false: `work` never replaces this file by itself (default true)
@@ -2834,6 +3033,7 @@ function prune() {
     for (const d of readdirSync(sd)) if (d.startsWith("store-") && !live.has(join(sd, d)) && age(join(sd, d)) > SESSION_TTL_MS) rmSync(join(sd, d), { recursive: true, force: true });
   }
   dropDeadTasks();
+  dropOldCodex();
   const tasks = join(cacheDir(), "tasks");
   if (existsSync(tasks)) for (const d of readdirSync(tasks)) if (age(join(tasks, d)) > 24 * 3600_000) rmSync(join(tasks, d), { recursive: true, force: true });
   const trees = join(cacheDir(), "trees");
@@ -3588,8 +3788,8 @@ const holdNow = (s, now) => (s.hold && alive(s.hold.pid) && (s.hold.until === nu
 
 /**
  * Works out whether the helper may claim now, keeps it in the status file and reports it to the server when it changed or
- * the last report is STATUS_EVERY_MS old.
- * @param {Config} cfg @param {{ send?: boolean }} [opt] @returns {Promise<Ready>}
+ * the last report is STATUS_EVERY_MS old. `get`: whether it may download the harness (Adapter.ensure).
+ * @param {Config} cfg @param {{ send?: boolean, get?: GetMode }} [opt] @returns {Promise<Ready>}
  */
 async function checkReady(cfg, opt = {}) {
   const now = Date.now();
@@ -3609,6 +3809,7 @@ async function checkReady(cfg, opt = {}) {
   else if (!adapter) st = { ...base, readiness: "harness-missing", until: null, reason: `no adapter for harness ${cfg.harness}` };
   else if (problem) st = { ...base, readiness: "sandbox-failed", until: null, reason: problem };
   else {
+    const without = await adapter.ensure?.(cfg, opt.get ?? "no");
     const d = adapter.detect(cfg);
     const old = d.version ? adapter.unaudited?.(d.version) : null;
     let canary = null;
@@ -3619,7 +3820,8 @@ async function checkReady(cfg, opt = {}) {
       models = adapter.models(cfg);
       base = { ...base, models };
     }
-    if (!d.bin || !d.version) st = { ...base, readiness: "harness-missing", until: null, reason: `${adapter.id} not found or not runnable` };
+    if (without) st = { ...base, readiness: "harness-missing", until: null, reason: without };
+    else if (!d.bin || !d.version) st = { ...base, readiness: "harness-missing", until: null, reason: `${adapter.id} not found or not runnable` };
     else if (!d.loggedIn) st = { ...base, readiness: "harness-missing", until: null, reason: `no ${adapter.id} login: run \`autocraft harness ${adapter.id}\`` };
     else if (old) st = { ...base, readiness: "harness-missing", until: null, reason: old };
     else if (unprepared) st = { ...base, readiness: "harness-missing", until: null, reason: unprepared };
@@ -4090,7 +4292,7 @@ export function claimLaneFlags(fastLane, ownLane, withOwnLane, interactiveLane) 
  */
 async function claimOnce(cfg, slot, fastLane = false, requestId = newClaimId(), signal = undefined, ownLane = false, withOwnLane = false, interactiveLane = false, stageUpdate = undefined) {
   const { server, agentToken } = needLogin(cfg);
-  const ready = await checkReady(cfg);
+  const ready = await checkReady(cfg, { get: stageUpdate ? "start" : "wait" });
   const cooled = ready.readiness === "cooled-off" && ready.quotaReady === true;
   if ((ready.readiness !== "ready" && !cooled) || !ready.adapter || !ready.detected) return { held: ready };
   // The check above may have saved a newer served version (the status that ended a hold): stage it before a call on the old one.
@@ -5032,15 +5234,17 @@ async function cmdHarness(argv) {
 }
 
 /**
- * Logs Codex in to the helper's own CODEX_HOME, a login separate from the user's ~/.codex with its own refresh token,
+ * Logs Codex in to the helper's own CODEX_HOME, with the helper's own copy of Codex: a login separate from the user's ~/.codex with its own refresh token,
  * so the helper's refreshes never invalidate the user's session, then reads the models of that login. `--device-auth` for a
  * machine without a browser.
  * @param {string[]} argv
  */
 async function codexLogin(argv) {
   const extra = argv.filter((a) => a === "--device-auth");
+  const without = await ensureCodex(loadConfig(), "wait");
+  if (without) throw new Error(without);
   const { bin, version } = codexAdapter.detect(loadConfig());
-  if (!bin || !version) throw new Error(`codex was not found on PATH (or set codexBin in the config); install it with: ${CODEX_INSTALL}`);
+  if (!bin || !version) throw new Error(`the Codex at ${bin} does not run`);
   const old = codexUnaudited(version);
   if (old) throw new Error(old);
   if (codexCredential(codexAuth())) console.log("This replaces the Task Runner's Codex login. Codex revokes the old one first: calls that are running now may fail, and if you stop before the new login is done, the Task Runner has none until you run this command again.");
@@ -5060,9 +5264,10 @@ async function codexLogin(argv) {
   // Another account may have other models.
   const why = await refreshCodexModels(bin, version, true);
   if (why) { console.log(`${why}; \`autocraft doctor\` tries again`); return; }
-  const { tiers, missing } = codexModelPlan(loadConfig());
+  const { tiers, missing, notes } = codexModelPlan(loadConfig());
   for (const [t, m] of Object.entries(tiers)) console.log(`  ${t}: ${m}`);
   for (const [t, w] of Object.entries(missing)) console.log(`  ${t}: no calls; ${w}`);
+  for (const n of notes) console.log(`  ${n}`);
 }
 
 async function cmdClaim() {
@@ -5192,13 +5397,14 @@ const FETCH_LOCK_STALE_MS = 5 * 60_000;
 
 /**
  * Runs `fn` while holding `file`, waiting while another process holds it (one git fetch per bare repo across processes, one
- * use of the helper's Codex home).
+ * use of the helper's Codex home, one download of Codex).
  * The lock is touched every minute, so a holder that hangs or died with its pid reused is taken over after FETCH_LOCK_STALE_MS.
- * @template T @param {string} file @param {() => Promise<T>} fn @returns {Promise<T>}
+ * `signal` ends the wait.
+ * @template T @param {string} file @param {() => Promise<T>} fn @param {AbortSignal} [signal] @returns {Promise<T>}
  */
-async function withLockFile(file, fn) {
+async function withLockFile(file, fn, signal) {
   let release;
-  while (!(release = takeLockFile(file, FETCH_LOCK_STALE_MS))) await sleep(500);
+  while (!(release = takeLockFile(file, FETCH_LOCK_STALE_MS))) await sleep(500, undefined, signal && { signal });
   const touch = setInterval(() => { try { const t = new Date(); utimesSync(file, t, t); } catch { /* released */ } }, 60_000);
   try { return await fn(); } finally { clearInterval(touch); release(); }
 }
@@ -5440,6 +5646,7 @@ async function cmdWork(argv) {
       if (ac.signal.aborted) process.exit(SIGNAL_EXIT[sig]);
       console.log(`stopping (${sig}): running calls are stopped and given back; ${sig === "SIGINT" ? "press Ctrl-C" : "signal"} again to quit at once`);
       ac.abort();
+      codexGet.stop.abort();
     });
   }
   // A hold of an earlier process (its pid may be ours now) ends with it.
@@ -5467,7 +5674,7 @@ async function cmdWork(argv) {
   capacity.slots = maxCalls + 1;
   capacity.busy = 0;
   capacity.interactive = true;
-  let idleSaid = "", heldSaid = "", failures = 0, notBefore = 0;
+  let idleSaid = "", heldSaid = "", notesSaid = "", failures = 0, notBefore = 0;
   /** @param {number} ms */
   const pause = (ms) => sleep(ms, undefined, { signal: AbortSignal.any([ac.signal, wake.signal]) }).catch(() => {});
   /** @param {Readiness} readiness @param {string} reason @param {number | null} until */
@@ -5547,6 +5754,8 @@ async function cmdWork(argv) {
         return null;
       }
       if (heldSaid) { console.log("ready again"); heldSaid = ""; }
+      const cfg = loadConfig(), notes = (adapterOf(cfg).modelNotes?.(cfg) ?? []).join("\n");
+      if (notes !== notesSaid) { notesSaid = notes; if (notes) console.log(notes); }
       noteMaxCalls(r);
       if (r.currentHelper) void checkUpdate(r.currentHelper);
       // A server older than the own lane ignores the field and offers any call: the lane runs what it got and then stops.
@@ -5627,7 +5836,7 @@ async function cmdWork(argv) {
   try {
     await Promise.all([claimLoop(undefined, false, false, false, true), loop(true), loop(false, true), loop(false, false, true)]);
     await Promise.all(interactiveRuns);
-  } finally { awake.stop(); }
+  } finally { awake.stop(); codexGet.stop.abort(); }
   if (updating && !ac.signal.aborted) {
     const { version, staged } = updating;
     const status = installStaged(staged);
@@ -5646,6 +5855,7 @@ async function cmdStatus() {
   const st = await checkReady(cfg);
   const s = readHelperStatus(), c = readControl();
   console.log(st.readiness === "ready" ? "ready: claims calls" : heldLine(st));
+  for (const n of st.adapter?.modelNotes?.(cfg) ?? []) console.log(n);
   const u = s.usage;
   /** @param {string} name @param {UsageWindow | null | undefined} w */
   const win = (name, w) => (w ? `${name} ${Math.round(w.usedPercent)}% used${w.resetsAt ? `, resets ${clock(Date.parse(w.resetsAt))}` : ""}` : `${name} not reported`);
@@ -5709,6 +5919,8 @@ async function cmdTry(argv) {
   if (b.mcpServers?.length) throw new Error("try runs without a server: the bundle may name no MCP servers");
   const cfg = loadConfig();
   const adapter = adapterOf(cfg);
+  const without = await adapter.ensure?.(cfg, "wait");
+  if (without) throw new Error(without);
   const d = adapter.detect(cfg);
   const old = d.version && adapter.unaudited?.(d.version);
   if (old) throw new Error(old);
@@ -5758,8 +5970,10 @@ async function cmdDoctor() {
   for (const tool of ["git", "tar"]) { const r = spawnSync(tool, ["--version"], { encoding: "utf8" }); check(r.status === 0, r.status === 0 ? `${tool} found` : `${tool} not found`); }
   const cfg = loadConfig();
   const adapter = adapterOf(cfg);
+  const without = await adapter.ensure?.(cfg, "wait");
   const d = adapter.detect(cfg);
-  check(!!d.bin && !!d.version, d.bin ? `${adapter.id} ${d.version ?? "(no version)"} at ${d.bin}` : `${adapter.id} not found on PATH`);
+  const whose = adapter.ensure ? (givenCodex(cfg) ? " (codexBin)" : " (the Task Runner's own copy)") : "";
+  check(!!d.bin && !!d.version, d.bin ? `${adapter.id} ${d.version ?? "(no version)"} at ${d.bin}${whose}` : without ?? `${adapter.id} not found on PATH`);
   if (d.version && adapter.unaudited) { const old = adapter.unaudited(d.version); check(!old, old ?? `${adapter.id} ${d.version} is an audited version`); }
   if (d.bin) {
     const c = mac ? macVersion(adapter, d.bin) : adapter.versionInSandbox(d.bin);
@@ -5812,9 +6026,10 @@ async function cmdDoctor() {
       try { updateHelperStatus((s) => ({ ...s, updateSource: { path: updated, at: Date.now() } })); } catch (e) { console.log(`warn the update source was not recorded: ${msg(e)}`); }
     }
   }
-  const tiers = Object.entries(adapter.models(cfg)), without = Object.entries(adapter.missingModels?.(cfg) ?? {});
+  const tiers = Object.entries(adapter.models(cfg)), noModel = Object.entries(adapter.missingModels?.(cfg) ?? {});
   check(tiers.length > 0, tiers.length ? `tiers: ${tiers.map(([t, m]) => `${t}=${m}`).join(", ")}` : `no tier has a model: add "tiers" with ${adapter.id} model ids to the config`);
-  for (const [t, why] of without) console.log(`warn no calls of the ${t} tier: ${why}`);
+  for (const [t, why] of noModel) console.log(`warn no calls of the ${t} tier: ${why}`);
+  for (const n of adapter.modelNotes?.(cfg) ?? []) console.log(`warn ${n}`);
   if (!mac && existsSync(systemdUnitFile(SERVICE_NAME)) && lingerOff()) console.log(`warn ${LINGER_HINT}`);
   if (bad) console.log("`autocraft setup` offers to install what is missing.");
   return bad ? 1 : 0;
@@ -5842,8 +6057,7 @@ function sandboxProbe() {
  * @property {boolean} bwrapProfile  /etc/apparmor.d/bwrap-userns-restrict exists
  * @property {"claude" | "codex"} harness
  * @property {boolean} harnessBin  the harness binary is found
- * @property {string | null} [harnessOld]  why the version found may not run calls (Codex)
- * @property {boolean} [npm]  npm is on PATH
+ * @property {string | null} [codexProblem]  why there is no Codex that may run calls: the download failed, or codexBin is not usable
  * @property {string | null} claudeBin  the Claude Code binary found (also outside PATH, through claudeBin or the environment)
  * @property {string | null} claudeDir  the Claude config directory the runner is set to read, when it is not the default one
  * @property {string | null} otherClaude  a Claude Code binary that is not on PATH and not usable as it is (snap, VS Code's own copy)
@@ -5900,12 +6114,6 @@ const APPARMOR_SCRIPT = `set -e; f=${BWRAP_PROFILE}; s=${BWRAP_PROFILE_SHIPPED};
 /** @param {string} s */
 const shq = (s) => /^[A-Za-z0-9_./:=@-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`;
 
-/** @param {string} problem @param {SetupFacts} f @returns {SetupStep} */
-const codexInstallStep = (problem, f) => ({
-  id: "harness-bin", problem, fix: `Install Codex ${CODEX_AUDITED.map((v) => `${v}.x`).join(" or ")}${f.npm ? " with npm" : ` (${CODEX_INSTALL}, which needs npm)`}, or set codexBin in the config.`,
-  ...(f.npm && { cmd: CODEX_INSTALL, defaultNo: true }),
-});
-
 /**
  * The steps that make this machine able to run calls, first to fix first; empty when nothing is missing.
  * @param {SetupFacts} f
@@ -5933,13 +6141,11 @@ export function setupSteps(f) {
     } else if (f.userns) out.push({ id: "sandbox", problem: `a sandbox does not start: ${f.sandboxError.slice(0, 200)}`, fix: `${BWRAP_PROFILE} exists but may not be loaded; load it.`, cmd: `${sudo}apparmor_parser -r ${BWRAP_PROFILE}`, defaultNo: true });
     else out.push({ id: "sandbox", problem: `a sandbox does not start: ${f.sandboxError.slice(0, 200)}`, fix: "bubblewrap needs unprivileged user namespaces; check the kernel settings (user.max_user_namespaces, kernel.unprivileged_userns_clone) and AppArmor." });
   }
-  if (!f.harnessBin) {
-    if (f.harness === "codex") out.push(codexInstallStep("codex not found on PATH", f));
-    else {
-      const why = f.otherClaude ? ` (${f.otherClaude} cannot be used: it is not a standalone binary at a fixed path)` : "";
-      out.push({ id: "harness-bin", problem: `claude not found on PATH${why}`, fix: "Download Claude Code's native installer from claude.ai and run it; it installs into ~/.local/bin (no sudo).", cmd: CLAUDE_INSTALL, defaultNo: true });
-    }
-  } else if (f.harness === "codex" && f.harnessOld) out.push(codexInstallStep(f.harnessOld, f));
+  if (f.codexProblem) out.push({ id: "harness-bin", problem: f.codexProblem, fix: "The Task Runner needs no installed Codex: it downloads its own copy, here, in `autocraft doctor` and in `autocraft work`." });
+  else if (!f.harnessBin) {
+    const why = f.otherClaude ? ` (${f.otherClaude} cannot be used: it is not a standalone binary at a fixed path)` : "";
+    out.push({ id: "harness-bin", problem: `claude not found on PATH${why}`, fix: "Download Claude Code's native installer from claude.ai and run it; it installs into ~/.local/bin (no sudo).", cmd: CLAUDE_INSTALL, defaultNo: true });
+  }
   else if (f.harnessLogin === "available") {
     out.push(mac
       ? { id: "harness-login", problem: "no harness login chosen", fix: "Use Claude Code's own login from the Keychain.", cmd: `${f.me} harness claude --keychain` }
@@ -5990,8 +6196,8 @@ function keychainItemExists(item = claudeKeychainItem()) {
   return process.platform === "darwin" && spawnSync("/usr/bin/security", ["find-generic-password", "-a", item.account, "-s", item.service], { stdio: "ignore", timeout: 20_000 }).status === 0;
 }
 
-/** @param {string | null} server @returns {SetupFacts} */
-function setupFacts(server) {
+/** @param {string | null} server @param {string | null} without  why the harness is not there (Adapter.ensure) @returns {SetupFacts} */
+function setupFacts(server, without) {
   const cfg = loadConfig();
   const linux = process.platform === "linux";
   const pkgs = /** @type {const} */ (["apt", "dnf", "pacman", "zypper", "apk"]);
@@ -6022,7 +6228,7 @@ function setupFacts(server) {
     platform: process.platform, root: process.getuid?.() === 0, pkg, missing,
     sandbox: probe ? (probe.ok ? "ok" : "failed") : null, sandboxError: probe?.error ?? "",
     userns: read("/proc/sys/kernel/apparmor_restrict_unprivileged_userns") === "1", bwrapProfile: existsSync(BWRAP_PROFILE),
-    harness: adapter.id === "codex" ? "codex" : "claude", harnessBin: !!d.bin, harnessOld: (d.version && adapter.unaudited?.(d.version)) || null, npm: onPath("npm"), otherClaude, harnessLogin,
+    harness: adapter.id === "codex" ? "codex" : "claude", harnessBin: !!d.bin, codexProblem: without ?? ((d.version && adapter.unaudited?.(d.version)) || null), otherClaude, harnessLogin,
     claudeLogin: cfg.claudeToken ? "token" : cfg.claudeConfigDir ? "config-dir" : cfg.claudeAuth === "keychain" ? "keychain" : null,
     claudeBin: adapter.id === "claude" ? d.bin : null,
     claudeDir: cfg.claudeConfigDir && resolve(cfg.claudeConfigDir) !== resolve(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude")) ? cfg.claudeConfigDir : null,
@@ -6074,8 +6280,9 @@ async function cmdSetup(argv) {
   // Each step is offered once; after it ran (or was declined) the next one is computed from a fresh look at the machine.
   const done = new Set();
   let listed = 0;
+  const cfg = loadConfig(), without = await adapterOf(cfg).ensure?.(cfg, "wait") ?? null;
   for (;;) {
-    const step = setupSteps(setupFacts(server)).find((s) => !done.has(s.id));
+    const step = setupSteps(setupFacts(server, without)).find((s) => !done.has(s.id));
     if (!step) break;
     done.add(step.id);
     listed++;
@@ -7211,7 +7418,7 @@ const LOCAL_SETUP = [
   { topic: "runner", path: ["login"], line: "login <url> --stdin", summary: "store a credential read from stdin: the client id and secret a Task Runner on the Connect page shows, or an older single token" },
   { topic: "runner", path: ["harness"], line: "harness claude [--keychain]", summary: "store a `claude setup-token` token from stdin; --keychain: Claude Code's login (macOS)" },
   { topic: "runner", path: ["harness"], line: "harness claude --config-dir [<dir>]", summary: "use a Claude config directory's login (default ~/.claude; Linux)" },
-  { topic: "runner", path: ["harness"], line: "harness codex [--device-auth]", summary: "log Codex in to the runner's own CODEX_HOME (not your ~/.codex)" },
+  { topic: "runner", path: ["harness"], line: "harness codex [--device-auth]", summary: "log Codex in for the runner: its own copy of Codex, its own CODEX_HOME (not your ~/.codex)" },
   { topic: "runner", path: ["setup"], line: "setup [<url>] [--yes]", summary: "find what this machine lacks and install it, asking first; then doctor" },
   { topic: "runner", path: ["doctor"], line: "doctor", summary: "check platform, sandbox, harness, login and server" },
   { topic: "runner", path: ["update"], line: "update", summary: "replace this file with the server's current runner" },
@@ -7433,7 +7640,7 @@ dashboard, default 20%), and holds whenever it cannot read the usage.
 
 Config: ${"$XDG_CONFIG_HOME"}/autocraft-runner/config.json, the credential in credentials.json beside it
 (mode 0600); "tiers" maps top/mid/small to models (Claude defaults to opus, sonnet and haiku;
-Codex to its newest astra, sol and luna).`;
+Codex to its newest astra, sol and luna, which are names it takes too).`;
   return [`autocraft ${HELPER_VERSION}: every command, by topic. \`autocraft help\` is the short version.`, ...TOPICS.map((t) => topicText(t.name)), notes].join("\n\n");
 }
 

@@ -60,12 +60,9 @@ test("a missing claude is installed with the native installer; a snap or VS Code
   const s = steps({ harnessBin: false, otherClaude: "VS Code's own Claude Code" })[0]!;
   assert.equal(s.cmd, `bash -c "$(curl -fsSL https://claude.ai/install.sh)"`);
   assert.match(s.problem, /VS Code's own Claude Code cannot be used/);
-  // Codex: an audited version, installed with npm when there is one, also over a version that may not run calls.
-  const c = steps({ harness: "codex", harnessBin: false })[0]!;
-  assert.equal(c.cmd, undefined);
-  assert.match(c.fix, new RegExp(helper.CODEX_AUDITED[0]!.replace(".", "\\.")));
-  assert.equal(steps({ harness: "codex", harnessBin: false, npm: true })[0]!.cmd, helper.CODEX_INSTALL);
-  assert.equal(steps({ harness: "codex", harnessOld: "codex 0.190.0 is not a version", npm: true })[0]!.cmd, helper.CODEX_INSTALL);
+  // Codex: nothing to install; what keeps it from running is said without a command.
+  const c = steps({ harness: "codex", harnessBin: false, codexProblem: "Codex could not be downloaded" });
+  assert.deepEqual(c.map((x) => [x.id, x.problem, x.cmd]), [["harness-bin", "Codex could not be downloaded", undefined]]);
 });
 
 test("the harness login: sign in first, then take over the login of the platform", () => {
