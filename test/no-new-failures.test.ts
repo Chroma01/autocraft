@@ -503,9 +503,9 @@ test("a main read stored before the node:test parser is dropped once at startup 
     db = null;
 
     db = await connectDb(path);
-    for (const sha of [main, mixed]) {
+    for (const [sha, keys] of [[main, { unit: empty }], [mixed, { "linux / test": rust, unit: empty }]] as const) {
       const m = await loadMainFailures(db, "app", sha);
-      assert.deepEqual([m?.state, m?.reason, m?.keys], ["unread", MAIN_REREAD, {}], `main's read with a check that names nothing is dropped (${sha.slice(0, 1)})`);
+      assert.deepEqual([m?.state, m?.reason, m?.keys], ["unread", MAIN_REREAD, keys], `main's read with a check that names nothing is dropped, its keys kept (${sha.slice(0, 1)})`);
     }
     assert.equal(await loadPrHeadFailures(db, "app", "n1"), null, "a PR head's read that names nothing is dropped");
     assert.deepEqual((await loadMainFailures(db, "app", later))?.keys, { unit: rust }, "a Rust read stays");
@@ -535,7 +535,7 @@ test("a main read stored before the node:test parser is dropped once at startup 
     };
     await emitMainCi(db, { gh: failingGh, nowMs: now });
     const waiting = await loadMainFailures(db, "app", main);
-    assert.deepEqual([waiting?.state, waiting?.reason, waiting?.readAt], ["unread", MAIN_REREAD, dropped?.readAt], "a re-read that stays unread keeps its mark and drop time");
+    assert.deepEqual([waiting?.state, waiting?.reason, waiting?.readAt, waiting?.keys], ["unread", MAIN_REREAD, dropped?.readAt, dropped?.keys], "a re-read that stays unread keeps its mark, drop time and keys");
     assert.equal((await loadMainFailures(db, "app", mixed))?.state, "read", "and the other marked heads are read in the same poll");
     assert.equal(await noNewFailures(db, "app", { head: "n1", base: main }, byCheck, null, now, reading("n1")), "unknown", "and the comparison still waits");
     await emitMainCi(db, { gh: fakeGh, nowMs: now });
@@ -548,6 +548,28 @@ test("a main read stored before the node:test parser is dropped once at startup 
     await db?.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("a marked main read whose log GitHub no longer serves is stored back as read with the keys it held, not as gone", async () => {
+  const { MAIN_REREAD } = await import("../src/db/node-test-reads.ts");
+  const { loadMainFailures } = await import("../src/data/merge/index.ts");
+  const { recordMainFailures } = await import("../src/mainci/no-new.ts");
+  const db = await connectDb(":memory:");
+  await putRepos(db, { name: "app" });
+  await db.run(db.k.insertInto("main_ci").values({ ...mainRow(main, "red", at), failing: JSON.stringify([{ name: "unit", url: null }]) }));
+  const rust: CheckFailures = { steps: [{ step: "test", keys: ["test a::t1"], targets: [], crash: false }], tests: ["a::t1"], summary: null, bad: null, runId: 4 };
+  const empty: CheckFailures = { steps: [{ step: "lint", keys: [], targets: [], crash: false }], tests: [], summary: null, bad: null, runId: 3 };
+  const keys = { "linux / test": rust, lint: empty };
+  await saveMainFailures(db, { repo: "app", headSha: main, state: "unread", keys, reason: MAIN_REREAD, readAt: at });
+  const gh = async (args: string[]): Promise<string> => {
+    const a = args.join(" ");
+    if (/commits\/[0-9a-f]{40}\/check-runs/.test(a)) return JSON.stringify({ check_runs: [{ id: 7, name: "unit", status: "completed", conclusion: "failure", details_url: "https://github.com/o/app/actions/runs/30/job/7", started_at: at }] });
+    throw new Error("HTTP 410: Gone");
+  };
+  assert.equal(await recordMainFailures(db, gh, "app", main, new Date(at)), "read");
+  const m = await loadMainFailures(db, "app", main);
+  assert.deepEqual([m?.state, m?.reason, m?.keys], ["read", null, keys]);
+  assert.equal(await noNewFailures(db, "app", { head: "n1", base: main }, [{ id: "check:linux / test", check: "linux / test" }], null, Date.parse(at) + 1000, async () => ({ kind: "failure" as const, failure: { head: "n1", checks: [{ name: "linux / test", conclusion: "failure", runId: 5, steps: [{ job: "j", step: "test", tail: "test a::t1 ... FAILED\n\nfailures:\n    a::t1\n\ntest result: FAILED. 0 passed; 1 failed\n" }] }] } })), true, "the test the dropped read named still excuses a PR");
 });
 
 test("next(): red CI with checks still running waits; flaky tests rerun once before a CI fix", async () => {

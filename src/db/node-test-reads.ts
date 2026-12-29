@@ -5,7 +5,8 @@
 // new until main moved to a head read anew. Each check is judged on its own, as the comparison judges it: a read stays only when
 // every failed check names a test, a location or a test target (a Rust read) or is marked bad, and unread and gone rows stay.
 // A PR head's read is deleted (the next comparison reads the head again). A default-branch head's read becomes an unread row
-// with the reason MAIN_REREAD: the comparison waits on it (src/mainci/no-new.ts setAt), and the poll reads a few such heads again
+// with the reason MAIN_REREAD, keeping its keys (comparisons use keys only of a `read` row, and a re-read GitHub no longer serves
+// stores them back as `read`, src/mainci/no-new.ts mainFailures): the comparison waits on it (src/mainci/no-new.ts setAt), and the poll reads a few such heads again
 // each time (src/mainci/emit.ts), since only the current head of each repo is read otherwise. Runs on SQLite with every connect
 // (src/db.ts migrateValues) and on Postgres inside migratePg's steps (src/db/pg-triggers.ts); the NODE_TEST_READS_DONE marker makes
 // a second run change nothing.
@@ -45,7 +46,7 @@ const ROWS = (table: Table, main: string) => `SELECT repo, head_sha, keys FROM $
 const DONE = (main: string) => `SELECT 1 FROM ${main}settings WHERE key = '${NODE_TEST_READS_DONE}'`;
 /** Drops one row's read: a default-branch head's becomes unread with MAIN_REREAD (parameters reason, read_at, repo, head_sha). */
 const DROP = (table: Table, main: string, p: (n: number) => string) => table === "main_ci_failures"
-  ? `UPDATE ${main}${table} SET state = 'unread', keys = '{}', reason = ${p(1)}, read_at = ${p(2)} WHERE repo = ${p(3)} AND head_sha = ${p(4)}`
+  ? `UPDATE ${main}${table} SET state = 'unread', reason = ${p(1)}, read_at = ${p(2)} WHERE repo = ${p(3)} AND head_sha = ${p(4)}`
   : `DELETE FROM ${main}${table} WHERE repo = ${p(1)} AND head_sha = ${p(2)}`;
 const dropArgs = (table: Table, r: Row, at: string): string[] => (table === "main_ci_failures" ? [MAIN_REREAD, at, r.repo, r.head_sha] : [r.repo, r.head_sha]);
 

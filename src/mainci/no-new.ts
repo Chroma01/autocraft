@@ -141,8 +141,15 @@ async function mainFailures(db: Db, gh: Gh, repo: string, sha: string, optional:
     const why = oneLine(reading.why);
     // A head marked to be read again (src/db/node-test-reads.ts) keeps its mark and drop time while its log cannot be read for a
     // passing reason, so the poll takes it again and the comparison keeps measuring its wait from the drop.
-    const rereading = !reading.permanent && stored?.state === "unread" && stored.reason === MAIN_REREAD;
-    await saveMainFailures(db, { repo, headSha: sha, state: reading.permanent ? "gone" : "unread", keys: {}, reason: rereading ? MAIN_REREAD : why, readAt: rereading ? stored.readAt : at });
+    const marked = stored?.state === "unread" && stored.reason === MAIN_REREAD;
+    const rereading = !reading.permanent && marked;
+    // A marked head's log GitHub no longer serves: the keys the dropped read held (what it did name) are stored back as read,
+    // rather than the head standing as gone with none.
+    if (reading.permanent && marked && Object.keys(stored.keys).length) {
+      await saveMainFailures(db, { repo, headSha: sha, state: "read", keys: stored.keys, reason: null, readAt: at });
+      return { keys: stored.keys };
+    }
+    await saveMainFailures(db, { repo, headSha: sha, state: reading.permanent ? "gone" : "unread", keys: rereading ? stored.keys : {}, reason: rereading ? MAIN_REREAD : why, readAt: rereading ? stored.readAt : at });
     return { why: `main's failure log: ${why}`, permanent: reading.permanent };
   }
   const keys = reading.kind === "failure" ? headFailures(reading.failure) : { ...(stored?.state === "read" ? stored.keys : {}) };
