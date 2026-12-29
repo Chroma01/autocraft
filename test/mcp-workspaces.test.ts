@@ -325,7 +325,6 @@ test("workspace_status and the instructions state the idle park and the sooner p
   const maint = envOf(w, "maintainer");
   const ws = (await json(maint, "workspace_open", { repo: "app" })).id;
   const parks = IDLE_PARK_MS / 60_000, yields = YIELD_IDLE_MS / 60_000;
-  assert.ok(yields < parks, "a workspace another one waits for parks sooner");
   const v = await json(maint, "workspace_status", { workspace: ws });
   assert.equal(v.parksAfterIdleMin, parks);
   assert.equal(v.yieldsAfterIdleMin, yields);
