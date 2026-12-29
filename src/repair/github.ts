@@ -40,8 +40,11 @@ export type RepairGithub = Pick<CarryGithub, "openOn" | "mirror"> & {
    * but put back where the batch stands.
    */
   push(db: Db, o: { item: ItemKey; id: number; sha: string; expect: string | null | "first"; moveOnly?: true }): Promise<void>;
-  /** Opens the batch's pull request; one a try before opened is given, for GitHub keeps one open per branch. */
-  open(db: Db, o: { item: ItemKey; id: number; base: string; title: string; body: string }): Promise<CarryOpened>;
+  /**
+   * Opens the batch's pull request; one a try before opened is given, for GitHub keeps one open per branch. The branch is first put at
+   * `sha`, as `push` with `expect: "first"` does, under the same grant: one that a try that stopped left elsewhere does not open it.
+   */
+  open(db: Db, o: { item: ItemKey; id: number; sha: string; base: string; title: string; body: string }): Promise<CarryOpened>;
   /** Closes the batch's own pull request with `text`; one that is no longer open counts as closed. */
   closeOwn(db: Db, pr: ItemKey, text: string): Promise<void>;
   /**
@@ -73,6 +76,14 @@ export function repairGithubOf(o: { exec?: Exec; root?: string; querier?: () => 
     const git = gitOf(repo), parents = [tip, m.head];
     const { name, email } = await actorOf(db, repo);
     return await git.mergeCommit(tree, parents, `Merge pull request #${m.number}\n`, { name, email }, await git.fixedDate(parents));
+  };
+  /** Puts the batch's branch at `o.sha` on `fork` under `g`, as `RepairGithub.push` says. */
+  const pushTo = async (db: Db, g: GuardedRepo, fork: string, { item, id, sha, expect, moveOnly }: Parameters<RepairGithub["push"]>[1]): Promise<void> => {
+    const branch = repairBranch(id), at = await branchAt(run, fork, branch);
+    if (at === sha || (moveOnly && at === null)) return;
+    if (expect !== "first" && at !== expect) throw new Error(`the branch ${branch} is at ${at?.slice(0, 7) ?? "no commit"}, not where the batch left it`);
+    const r = await pushRepairBranch(w(db), g, gitOf(item.repo), { repo: item.repo, remote: fork, branch, sha, expect: at });
+    if (r.code !== 0) throw failed(`${item.repo}: the repair batch's branch was not pushed`, r);
   };
   return {
     openOn: carry.openOn, mirror: carry.mirror,
@@ -118,19 +129,15 @@ export function repairGithubOf(o: { exec?: Exec; root?: string; querier?: () => 
       return tree === null ? null : await commit(db, repo, tree, tip, member);
     },
 
-    async push(db, { item, id, sha, expect, moveOnly }) {
-      const g = await grantOf(db, item), branch = repairBranch(id);
-      const fork = await forkOf(w(db), g, run, (await actorOf(db, item.repo)).login, item.repo);
-      const at = await branchAt(run, fork, branch);
-      if (at === sha || (moveOnly && at === null)) return;
-      if (expect !== "first" && at !== expect) throw new Error(`the branch ${branch} is at ${at?.slice(0, 7) ?? "no commit"}, not where the batch left it`);
-      const r = await pushRepairBranch(w(db), g, gitOf(item.repo), { repo: item.repo, remote: fork, branch, sha, expect: at });
-      if (r.code !== 0) throw failed(`${item.repo}: the repair batch's branch was not pushed`, r);
+    push: async (db, o) => {
+      const g = await grantOf(db, o.item);
+      await pushTo(db, g, await forkOf(w(db), g, run, (await actorOf(db, o.item.repo)).login, o.item.repo), o);
     },
 
-    async open(db, { item, id, base, title, body }) {
+    async open(db, { item, id, sha, base, title, body }) {
       const g = await grantOf(db, item), branch = repairBranch(id);
       const fork = await forkOf(w(db), g, run, (await actorOf(db, item.repo)).login, item.repo);
+      await pushTo(db, g, fork, { item, id, sha, expect: "first" });
       const r = await ghOpenPr(w(db), g, run, "repair-pr", { repo: item.repo, target: `${item.repo}:${branch}`, base, head: `${fork.split("/")[0]}:${branch}`, title, body }, { by: "fixed" }, { branch, batch: id });
       const url = r.stdout.trim().split("\n").pop() ?? "", m = PR_URL.exec(url);
       if (r.code === 0 && m) return { number: Number(m[1]), url };

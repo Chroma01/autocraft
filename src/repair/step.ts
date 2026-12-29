@@ -311,8 +311,7 @@ async function build(db: Db, b: RepairBatch, seen: Seen[], prs: Awaited<ReturnTy
   if (b.pr === null) {
     const base = (await loadRepos(db, { names: [repo] })).get(repo)?.default_branch ?? "main";
     // The branch holds what the batch stands at: nothing a try that stopped before it stored its push, or a member since gone, left on it.
-    await gh.push(db, { item, id: b.id, sha: b.tip!, expect: "first" });
-    const { number } = await gh.open(db, { item, id: b.id, base, ...pullText(b, prs) });
+    const { number } = await gh.open(db, { item, id: b.id, sha: b.tip!, base, ...pullText(b, prs) });
     await save({ pr: number, nextAt: now });
     return `opened #${number} with ${list(b.members.map((m) => m.number))}`;
   }

@@ -116,7 +116,8 @@ export async function repairWorld(plan: Plan, check: (w: RepairWorld, r: SimRepo
         if (!pushed++) await plan.afterPush?.(w);
         done();
       },
-      open: async (_db, o) => {
+      open: async (db, o) => {
+        await github.push(db, { item: o.item, id: o.id, sha: o.sha, expect: "first" });
         const branch = `autocraft/repair-${o.id}`, head = branches.get(branch)!;
         const was = [...state.items.values()].find((x) => x.branch === branch && x.state === "open");
         if (was) return { number: was.key.number, url: "" };

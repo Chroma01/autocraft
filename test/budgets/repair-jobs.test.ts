@@ -22,7 +22,7 @@ process.env.AUTOCRAFT_FACTS_ONE_QUERY = "1";
 
 /** What the job shell itself costs around the step (test/budgets/job-shell.test.ts), with room. */
 const SHELL_TRIPS = 4;
-/** The most statements one job of the step sends: on SQLite, which has no round trips, this is what bounds it (the largest job sends 16 today). */
+/** The most statements one job of the step sends: on SQLite, which has no round trips, this is what bounds it (the largest job sends 14 today). */
 const STATEMENTS_LIMIT = 24;
 
 afterEach(() => installFactsDeps({}));
