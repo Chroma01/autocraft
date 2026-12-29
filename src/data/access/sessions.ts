@@ -2,6 +2,7 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { retryRows } from "../../db/rows.ts";
 import type { AdminSession, NewOauthState, NewSession, OauthState, Role, Sealed, SessionRow } from "./types.ts";
 
 const DAY = 86_400_000;
@@ -26,11 +27,11 @@ export async function addSession(db: Db, row: NewSession): Promise<void> {
 }
 
 /** Joins `access` for the live role; deletes an over-age session; touches `last_seen` and `expires_at` when older than 60 s. */
-export async function loadSession(db: Db, idHash: string, o?: { now?: number }): Promise<SessionRow | null> {
+export async function loadSession(db: Db, idHash: string, o?: { now?: number }): Promise<(SessionRow & { source: string | null; source_checked_at: string | null }) | null> {
   const q = queryDb(db);
   const now = o?.now ?? Date.now();
   const row = await q.get(q.k.selectFrom("sessions as s").innerJoin("access as a", "a.login", "s.login")
-    .select([kx.rowid("sessions", "s").as("rowid"), ...kx.cols("sessions", "s"), "a.role"])
+    .select([kx.rowid("sessions", "s").as("rowid"), ...kx.cols("sessions", "s"), "a.role", "a.source", "a.source_checked_at"])
     .where("s.id_hash", "=", idHash).where("s.expires_at", ">", iso(now)));
   if (!row) return null;
   const role = row.role as Role;
@@ -103,13 +104,16 @@ export async function endAllSessions(db: Db): Promise<number> {
   return Number((await q.run(q.k.deleteFrom("sessions"))).changes);
 }
 
-/** Deletes expired sessions and OAuth states; one `db.write`. */
+/**
+ * Deletes expired sessions and OAuth states; one `rows` write: the deletes need no other row and are safe to run again, so it
+ * takes no writer lock and does not meet the pipeline's serializable writes. retryRows runs it again after a deadlock.
+ */
 export async function pruneExpired(db: Db, now: number): Promise<void> {
   const q = queryDb(db);
-  await db.write(async () => {
+  await retryRows(db, () => db.write(async () => {
     await q.run(q.k.deleteFrom("sessions").where((eb) => eb.or([eb("expires_at", "<=", iso(now)), eb("created_at", "<=", iso(now - SESSION_MAX))])));
     await q.run(q.k.deleteFrom("oauth_states").where("created_at", "<=", iso(now - OAUTH_STATE_TTL)));
-  });
+  }, { rows: true }));
 }
 
 /** Inserts a state. */

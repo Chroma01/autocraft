@@ -8,6 +8,7 @@ import { ArrowDownIcon, ArrowUUpLeftIcon, AtIcon, CaretRightIcon, CircleNotchIco
 import { t } from "../../../../../src/i18n/index.ts";
 import type { ItemEntry, ItemResponse, Part } from "../../../api/v2";
 import { clock, span } from "../../../lib/format";
+import { modelLabel } from "../../../lib/modelLabel";
 import type { Sent } from "../../../lib/useRequest";
 import { Badge } from "../../../ui/atoms/Badge";
 import { Button } from "../../../ui/atoms/Button";
@@ -16,12 +17,13 @@ import { Logo } from "../../../ui/atoms/Logo";
 import { cn } from "../../../ui/cn";
 import { Markdown } from "../../../ui/molecules/Markdown";
 import { chatRows, type Row } from "./chatRows";
+import { ReassignDecision } from "./ReassignDecision";
 import { costText, viaWords, withDays } from "./logParts";
 
 /** How long the chat is in view before the notes to the reader count as read, when none of them is on screen. */
 const NOTES_READ_AFTER_MS = 2000;
 
-export function ItemChat({ d, entries, sent, me, hasOlder, loadingOlder, onOlder, onShow, onDismiss, onWithdraw, visible, composer, onNotesSeen }: {
+export function ItemChat({ d, entries, sent, me, hasOlder, loadingOlder, onOlder, onShow, onDismiss, onWithdraw, onReassign, visible, composer, onNotesSeen }: {
   d: ItemResponse;
   entries: ItemEntry[];
   sent: Sent[];
@@ -34,6 +36,8 @@ export function ItemChat({ d, entries, sent, me, hasOlder, loadingOlder, onOlder
   onDismiss: (id: string) => void;
   /** Withdraws a message whose work waits for a Task Runner; resolves to the refusal's reason, or null once withdrawn. */
   onWithdraw: (key: string) => Promise<string | null>;
+  /** Moves the open decision to a login; resolves to the refusal's reason, or null once moved. */
+  onReassign: (to: string) => Promise<string | null>;
   /** False while another tab covers the chat. */
   visible: boolean;
   composer: ReactNode;
@@ -113,6 +117,7 @@ export function ItemChat({ d, entries, sent, me, hasOlder, loadingOlder, onOlder
                   {d.question.options.length > 0 && (
                     <ul className="mt-2 list-disc pl-5 text-sm text-ink/70">{d.question.options.map((o) => <li key={o.label}>{o.label}</li>)}</ul>
                   )}
+                  {d.reassign?.mayReassign && <ReassignDecision reassign={d.reassign} onReassign={onReassign} />}
                 </section>
               </li>
             )}
@@ -316,7 +321,7 @@ function ChatRow({ r, me, onShow, onDismiss, onWithdraw }: { r: Exclude<Row<Sent
       const run = e.runs[e.runs.length - 1];
       const running = e.task.state === "running" || e.task.state === "queued";
       const facts = [
-        run?.model,
+        run?.model && modelLabel(run.model),
         run?.runner ? t("{who}'s Task Runner", { who: run.runner }) : null,
         run?.durationMs ? span(run.durationMs) : null,
       ].filter(Boolean).join(" · ");

@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { Fragment, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { useApi, useQuery } from "../../api/client";
-import type { AccessEntry, AccessToken, Role, SessionInfo } from "../../api/types";
+import type { AccessBlock, AccessEntry, AccessToken, Role, SessionInfo } from "../../api/types";
 import type { ViewProps } from "../../registry/types";
 import { Avatar } from "../../ui/atoms/Avatar";
 import { Badge } from "../../ui/atoms/Badge";
@@ -19,6 +20,7 @@ import { Page } from "../../ui/organisms/Page";
 import { Select } from "../../ui/atoms/Select";
 import { Th } from "../../ui/atoms/Th";
 import { ROLE_LABEL, ROLES } from "./parts";
+import { PersonRepos, RepoSummary } from "./accessLevels";
 import { useWrite } from "../../lib/hooks";
 import { useNow } from "../../lib/useNow";
 import { t } from "../../../../src/i18n/index.ts";
@@ -31,9 +33,10 @@ export function AccessView({ user }: ViewProps) {
       {data && (
         <>
           <AccessList entries={data.entries} me={user.login} />
+          {data.blocks.length > 0 && <Blocked blocks={data.blocks} />}
           <AgentLimits entries={data.entries} defaults={data.agentDefaults} me={user.login} />
           <Sessions sessions={data.sessions} />
-          <AgentTokens tokens={data.tokens} />
+          <AgentTokens tokens={data.tokens} bearerStillUsed={data.bearerStillUsed} serviceTokens={!!data.serviceTokens} />
         </>
       )}
     </Page>
@@ -49,6 +52,10 @@ function AccessList({ entries, me }: { entries: AccessEntry[]; me: string }) {
   const [login, setLogin] = useState("");
   const [role, setRole] = useState<Role>("viewer");
   const [note, setNote] = useState("");
+  // The person whose repos are open is in the URL (`?person=login`).
+  const [sp, setSp] = useSearchParams();
+  const open = sp.get("person");
+  const toggle = (l: string) => setSp((p) => { if (open === l) p.delete("person"); else p.set("person", l); return p; }, { replace: true });
   const counts = ROLES.map((r) => plural(entries.filter((e) => e.role === r).length, r)).join(", ");
   const add = () =>
     void write.run("add", () => api.access.add({ login: login.trim(), role, note: note.trim() || undefined })).then((ok) => {
@@ -90,6 +97,7 @@ function AccessList({ entries, me }: { entries: AccessEntry[]; me: string }) {
                 <span className="ml-auto" />
                 <RolePicker e={e} write={write} />
               </div>
+              <RepoSummary e={e} open={open === e.login} onToggle={() => toggle(e.login)} />
               <div className="mt-1 text-xs text-ink/55">
                 Added {day(e.addedAt)} by {e.addedBy ?? "–"} · {plural(e.sessions, "session")}
               </div>
@@ -97,42 +105,58 @@ function AccessList({ entries, me }: { entries: AccessEntry[]; me: string }) {
               <div className="mt-1 flex justify-end">
                 <Remove e={e} write={write} />
               </div>
+              {open === e.login && <PersonRepos login={e.login} />}
             </li>
           ))}
         </ul>
       ) : (
         <div className="overflow-x-auto">
-          <table className="w-full min-w-[820px] border-collapse text-sm">
+          <table className="w-full min-w-[900px] border-collapse text-sm">
             <thead className="bg-ink/[0.03] text-xs">
               <tr className="border-b border-line">
                 <Th>Login</Th>
                 <Th className="w-[150px]">Role</Th>
-                <Th className="w-[230px]">Added</Th>
+                <Th className="w-[200px]">{t("Repos")}</Th>
+                <Th className="w-[180px]">Added</Th>
                 <Th>Note</Th>
                 <Th right className="w-[80px]">Sessions</Th>
-                <th className="w-[170px]" aria-label="Remove" />
+                <th className="w-[120px]" aria-label="Actions" />
               </tr>
             </thead>
             <tbody>
               {entries.map((e) => (
-                <tr key={e.login} className="h-10 border-b border-line last:border-0 hover:bg-ink/[0.03]">
+                <Fragment key={e.login}>
+                <tr className="h-10 border-b border-line last:border-0 hover:bg-ink/[0.03]">
                   <td className="px-3">
                     <Who login={e.login} me={me} />
                   </td>
                   <td className="px-3">
                     <RolePicker e={e} write={write} />
                   </td>
+                  <td className="px-3">
+                    <RepoSummary e={e} open={open === e.login} onToggle={() => toggle(e.login)} />
+                  </td>
                   <td className="num whitespace-nowrap px-3 text-ink/65">
                     {day(e.addedAt)} by {e.addedBy ?? "–"}
                   </td>
-                  <td className="max-w-[320px] truncate px-3 text-ink/70" title={e.note ?? undefined}>
+                  <td className="max-w-[160px] truncate px-3 text-ink/70" title={e.note ?? undefined}>
                     {e.note ?? ""}
                   </td>
                   <td className="num px-3 text-right">{e.sessions || <span className="text-ink/30">–</span>}</td>
-                  <td className="px-3 text-right">
-                    <Remove e={e} write={write} />
+                  <td className="px-3">
+                    <div className="flex items-center justify-end">
+                      <Remove e={e} write={write} />
+                    </div>
                   </td>
                 </tr>
+                {open === e.login && (
+                  <tr className="border-b border-line last:border-0">
+                    <td colSpan={7} className="px-3 pb-3">
+                      <PersonRepos login={e.login} />
+                    </td>
+                  </tr>
+                )}
+                </Fragment>
               ))}
             </tbody>
           </table>
@@ -170,6 +194,22 @@ function RolePicker({ e, write }: { e: AccessEntry; write: Write }) {
         </option>
       ))}
     </Select>
+  );
+}
+
+/** Logins an operator removed: GitHub write access does not add them again; adding one above ends its block. */
+function Blocked({ blocks }: { blocks: AccessBlock[] }) {
+  return (
+    <Block className="mt-4" flush title={<span className="flex items-center gap-2">Removed <Count n={blocks.length} /></span>}>
+      <ul>
+        {blocks.map((b) => (
+          <li key={b.login} className="flex flex-wrap items-center gap-x-3 gap-y-0.5 border-b border-line px-4 py-2 text-sm last:border-0">
+            <Who login={b.login} me="" />
+            <span className="num text-xs text-ink/60">{day(b.at)} by {b.by}</span>
+          </li>
+        ))}
+      </ul>
+    </Block>
   );
 }
 
@@ -372,7 +412,7 @@ function Sessions({ sessions }: { sessions: SessionInfo[] }) {
 }
 
 
-function AgentTokens({ tokens }: { tokens: AccessToken[] }) {
+function AgentTokens({ tokens, bearerStillUsed, serviceTokens }: { tokens: AccessToken[]; bearerStillUsed?: number; serviceTokens: boolean }) {
   useNow();
   const api = useApi();
   const write = useWrite();
@@ -382,6 +422,11 @@ function AgentTokens({ tokens }: { tokens: AccessToken[] }) {
   return (
     <Block className="mt-4" flush title={<span className="flex items-center gap-2">Agent tokens <Count n={tokens.length} /></span>} aside="Revoking a session also revokes that login's tokens">
       <ErrorLine error={write.error} className="px-4 pt-3" />
+      {serviceTokens && !!bearerStillUsed && (
+        <p className="border-b border-line px-3 py-2 text-sm text-ink/75">
+          {bearerStillUsed === 1 ? "1 old bearer token was" : `${bearerStillUsed} old bearer tokens were`} used in the last 7 days. Task Runners move to service tokens by themselves; people replace their agent tokens on the Connect page.
+        </p>
+      )}
       {tokens.length === 0 && <EmptyState>No agent tokens.</EmptyState>}
       {tokens.length > 0 && (
         <div className="overflow-x-auto">
@@ -408,6 +453,8 @@ function AgentTokens({ tokens }: { tokens: AccessToken[] }) {
                   <td className="px-3 text-ink/70">
                     {t.label ?? ""}
                     <Badge className={t.label ? "ml-2" : undefined}>{t.kind === "runner" ? "Task Runner" : "MCP Connector"}</Badge>
+                    {t.restricted && <Badge className="ml-2">Restricted</Badge>}
+                    {serviceTokens && t.bearer && <Badge tone="warn" className="ml-2">old token</Badge>}
                     {t.canAnswer && <Badge className="ml-2">sends commands</Badge>}
                   </td>
                   <td className="num whitespace-nowrap px-3 text-ink/65">{day(t.createdAt)}</td>

@@ -10,6 +10,8 @@ test("an optional entry matches its exact name, or every name it prefixes when i
   assert.equal(optional("SonarCloud"), true);
   assert.equal(optional("SonarCloud Code Analysis"), false, "an entry without * is exact");
   assert.equal(optional("gate / test"), false);
+  // The repo page's add control offers only the seen checks this leaves out, the listed prefix entry itself included.
+  assert.equal(optional("sonarcloud / *"), true, "a listed prefix entry covers itself");
   const bare = optionalMatcher(["*", " *"]);
   assert.equal(bare("build"), false);
   assert.equal(bare("*"), false);

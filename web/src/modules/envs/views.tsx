@@ -13,7 +13,7 @@ import { useUser } from "../../shell/UserContext";
 import { Badge, type Tone } from "../../ui/atoms/Badge";
 import { Button } from "../../ui/atoms/Button";
 import { ItemRef } from "../../ui/molecules/ItemRef";
-import { repoSlug } from "../../lib/links";
+import { repoLabel, repoSlug } from "../../lib/links";
 import { cn } from "../../ui/cn";
 import { Block, ConfirmButton, ErrorLine, Page, selectCls, TextInput, useUrlState, useWrite } from "../admin/parts";
 import { useNow } from "../../lib/useNow";
@@ -126,15 +126,13 @@ function EditEnv({ e, onDone }: { e: BuildEnv; onDone: () => void }) {
   );
 }
 
-const currentStep = (plan: { name: string }[], results: { step: string }[]) => plan.find((s) => !results.some((r) => r.step === s.name))?.name ?? null;
-
 function EnvTaskLine({ t }: { t: EnvTask }) {
   const ms = Math.max(0, nowMs() - Date.parse(t.startedAt));
   return (
     <li>
       <Link to={`/envs/${t.id}`} className="block min-w-0 break-words py-0.5 text-xs hover:underline max-md:py-2">
         <span className="code">{t.repo.split("/").pop()}{t.number !== null && `#${t.number}`}</span>
-        <span className="text-ink/60"> · {t.step}{t.current && ` · ${t.current}`} · <span className="num whitespace-nowrap">{span(ms)}</span></span>
+        <span className="text-ink/60"> · {t.step}{t.runningSteps.length > 0 && ` · ${t.runningSteps.join(", ")}`} · <span className="num whitespace-nowrap">{span(ms)}</span></span>
       </Link>
     </li>
   );
@@ -371,7 +369,7 @@ function TaskSource({ t, above }: { t: BuildTask; above?: boolean }) {
   if (t.baseline) return <span className="text-xs"><span className="font-medium">Baseline build</span> of <span className="code">{t.baseline.branch ?? t.repo}</span> <span className="text-ink/50">({t.repo})</span></span>;
   return (
     <span className="flex min-w-0 flex-col items-start gap-0.5">
-      {t.number ? <ItemRef repo={t.repo} number={t.number} kind="pr" state={t.item?.state} title={t.item?.title ?? null} size="sm" className={refCls} /> : <span className="code text-xs">{t.repo}</span>}
+      {t.number ? <ItemRef repo={t.repo} number={t.number} kind="pr" state={t.item?.state} title={t.item?.title ?? null} size="sm" className={refCls} /> : <span className="code text-xs">{repoLabel(t.repo)}</span>}
       <span className="text-xs text-ink/50 max-md:hidden">{t.step}</span>
     </span>
   );
@@ -471,7 +469,6 @@ function DetailBody({ id }: { id: number }) {
   const t = q.data;
   if (!t) return <div className="p-4">{q.error ? <ErrorLine error={q.error.message} /> : <span className="text-sm text-ink/50">Loading.</span>}</div>;
   const active = ACTIVE.includes(t.state);
-  const now = t.state === "running" || t.state === "claimed" ? currentStep(t.plan, t.results) : null;
   return (
     <div className="flex flex-col gap-3 p-4">
       <div className="flex flex-wrap items-center gap-2">
@@ -504,7 +501,7 @@ function DetailBody({ id }: { id: number }) {
         ) : (
           <>
             <dt className="text-ink/55">Source</dt>
-            <dd className="min-w-0">{t.number ? <ItemRef repo={t.repo} number={t.number} kind="pr" state={t.item?.state} title={t.item?.title ?? null} /> : <span className="code">{t.repo}</span>} <span className="code text-xs text-ink/50">{t.headSha}</span></dd>
+            <dd className="min-w-0">{t.number ? <ItemRef repo={t.repo} number={t.number} kind="pr" state={t.item?.state} title={t.item?.title ?? null} /> : <span className="code">{repoLabel(t.repo)}</span>} <span className="code text-xs text-ink/50">{t.headSha}</span></dd>
           </>
         )}
         <dt className="text-ink/55">Needs</dt>
@@ -553,7 +550,7 @@ function DetailBody({ id }: { id: number }) {
                   <span className="num ml-auto text-xs text-ink/60">
                     {r ? `${r.timedOut ? "timed out" : `exit ${r.exitCode ?? "–"}`} · ${span(r.durationMs)}`.replace("<1 m", `${(r.durationMs / 1000).toFixed(1)} s`) + (r.peakMemBytes !== undefined ? ` · peak ${memSize(r.peakMemBytes)}` : "") + (r.oomKilled ? " · out of memory" : "") : `limit ${s.timeoutSec} s`}
                   </span>
-                  {!r && now === s.name && <Badge tone="accent">Running now</Badge>}
+                  {!r && t.runningSteps.includes(s.name) && <Badge tone="accent">Running now</Badge>}
                   {r && <Badge tone={r.exitCode === 0 && !r.timedOut ? "ok" : "bad"}>{r.exitCode === 0 && !r.timedOut ? "Passed" : "Failed"}</Badge>}
                 </div>
                 <code className="code mt-0.5 block break-all text-xs text-ink/60">{s.cmd.join(" ")}</code>

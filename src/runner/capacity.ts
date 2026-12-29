@@ -11,6 +11,8 @@ import type { PoolReading } from "./pool.ts";
  * commands. `task` jobs leave this many of the cap free (src/runner/runner.ts startJobs).
  */
 export const JOBS_OTHER = 6;
+/** Of the JOBS_OTHER, those merge jobs leave free too: a merge job runs for each repo with work, and its pass can take minutes. */
+export const JOBS_NOT_MERGE = 3;
 /** The fewest job processes, whatever the capacity reads: work that needs neither keeps running while no Task Runner is connected. */
 export const JOBS_FLOOR = 8;
 /** How long one reading of the capacity serves. */

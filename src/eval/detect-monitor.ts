@@ -2,7 +2,8 @@
 // and flip-flopping questions, stale CI waits, stalled train cars, infrastructure retries and merge droughts. detectAll runs both
 // sets; `autocraft monitor` (src/eval/monitor.ts) and the hourly eval (src/eval/run.ts) read the same groups. Pure.
 import type { EvalEvidence, EvalFacts, MonitorFacts } from "../data/eval/index.ts";
-import { isStopLayer, SOURCE_SIZE_LAYER } from "../data/task/index.ts";
+import { cancelledRun, isStopLayer, SOURCE_SIZE_LAYER } from "../data/task/index.ts";
+import { delayedAfter, type Wait } from "../item/contract.ts";
 import { GIVEN_BACK, NO_ROOM, REPORT_LOST } from "../task/contract.ts";
 import { detect, dur, hash8, HOUR, MIN, normalizeError, type DetectInput, type Group } from "./detect.ts";
 import { DETECTOR_RULES, type Detector } from "./rules.ts";
@@ -107,6 +108,11 @@ function carCiP95(m: MonitorFacts): Map<string, number> {
 
 // ---- stalled things ---------------------------------------------------------------------------------------------------
 
+const waitOf = (it: MonitorFacts["items"][number]): Wait => ({
+  kind: it.waitKind, ref: it.waitRef, since: it.waitSince ?? it.updatedAt, detail: it.waitDetail ?? {},
+  ...(it.waitUntil === null ? {} : { until: it.waitUntil }),
+}) as Wait;
+
 function stalledItems(out: Out, m: MonitorFacts, now: number): void {
   const L = MONITOR_LIMITS;
   const live = new Set(m.liveTasks.map((t) => `${t.repo}#${t.number}`));
@@ -121,9 +127,20 @@ function stalledItems(out: Out, m: MonitorFacts, now: number): void {
       if (!it.waitUntil || now - at(it.waitUntil) < L.backoffLateMs) continue;
       kind = it.waitKind === "backoff" ? "backoff" : "limit"; since = it.waitUntil; note = `${refKey(ref)} still in its ${kind} (${it.waitRef}) ${dur(now - at(it.waitUntil))} after it ended`;
     } else if (it.state === "waiting" && it.waitKind && !PEOPLE_WAITS.has(it.waitKind) && L.itemFloorMs[it.waitKind] !== undefined) {
-      if (unchanged < L.itemFloorMs[it.waitKind]!) continue;
-      kind = it.waitKind; since = it.waitSince ?? it.updatedAt;
-      note = `${refKey(ref)} waiting on ${it.waitKind} (${it.waitRef}) for ${dur(now - at(since))}, unchanged for ${dur(unchanged)}`;
+      const bound = delayedAfter(waitOf(it));
+      if (bound === null) continue;
+      const what = it.waitKind === "github" && typeof it.waitDetail?.what === "string" ? it.waitDetail.what : null;
+      const label = what ? `${it.waitKind}/${what}` : it.waitKind;
+      if (bound === "until") {
+        const until = it.waitUntil ?? (typeof it.waitDetail?.until === "string" ? it.waitDetail.until : null);
+        if (!until || now - at(until) < L.backoffLateMs) continue;
+        kind = it.waitKind; since = until;
+        note = `${refKey(ref)} still waiting on ${label} (${it.waitRef}) ${dur(now - at(until))} after it ended`;
+      } else {
+        if (unchanged < L.itemFloorMs[it.waitKind]!) continue;
+        kind = it.waitKind; since = it.waitSince ?? it.updatedAt;
+        note = `${refKey(ref)} waiting on ${label} (${it.waitRef}) for ${dur(now - at(since))}, unchanged for ${dur(unchanged)}`;
+      }
     } else continue;
     out.add(`stalled:item:${kind}`, "stalled-item", { id: `item:${refKey(ref)}`, at: since, note, ref, ...(it.kind === "issue" && { issue: true }) }, { blocked: [ref, ...waitersOf(m, ref)] });
   }
@@ -166,38 +183,48 @@ function stalledRuns(out: Out, f: EvalFacts, m: MonitorFacts, now: number): void
 /** Since when a car is red: its first failed job. A car failed through its build stores none; its last update stands in (as the train's hold does). */
 export const redSince = (c: MonitorFacts["cars"][number]): string | null => c.firstFailedAt ?? (c.buildState === "failed" ? c.updatedAt : null);
 
+type CarFact = MonitorFacts["cars"][number];
+
+const carBounds = (ciP95: Map<string, number>, repo: string) => {
+  const L = MONITOR_LIMITS, p = ciP95.get(repo) ?? 0;
+  return { fail: Math.max(L.carFactor * p, L.carFailFloorMs), still: Math.max(L.carFactor * p, L.carStillFloorMs) };
+};
+
+/** Whether a live car has work running on it: an open CI run or check, a pending build, a live fix task, or a recently asked fix or rerun. */
+function carRunsOn(m: MonitorFacts, now: number, ciP95: Map<string, number>): (c: CarFact) => boolean {
+  const runs = groupBy(m.carRuns, (r) => String(r.batchId)), checks = groupBy(m.carChecks, (c) => String(c.batchId));
+  const liveTasks = new Set(m.liveTasks.map((t) => t.id));
+  return (c) => (runs.get(String(c.id)) ?? []).some((r) => !r.cancelled && r.completedAt === null)
+    || (checks.get(String(c.id)) ?? []).some((k) => k.status !== "completed")
+    || c.buildState === "pending"
+    || (c.fixTask !== null && liveTasks.has(c.fixTask))
+    // A fix or rerun asked a moment ago has its bound to start.
+    || [c.fixAt, c.ciRerunAt].some((t) => t !== null && now - at(t) < carBounds(ciP95, c.repo).fail);
+}
+
+/** Cars strictly below `c` in the stack (bounded against cycles). */
+function carsBelow(cars: readonly CarFact[], byId: ReadonlyMap<number, CarFact>, c: CarFact): CarFact[] {
+  const chain: CarFact[] = [];
+  for (let b = c.belowId === null ? undefined : byId.get(c.belowId); b && chain.length < cars.length; b = b.belowId === null ? undefined : byId.get(b.belowId)) chain.push(b);
+  return chain;
+}
+
 /**
  * Open cars (not beside the train) with nothing running on them or below them: red with no CI run, build or fix started after
  * their first failure, or unchanged, past twice the repo's car CI p95. Only the lowest such car of a train is reported; the
  * cars above it and their PRs are what it blocks.
  */
-function stalledCars(out: Out, m: MonitorFacts, now: number, ciP95: Map<string, number>): void {
-  const L = MONITOR_LIMITS;
+function stalledCars(out: Out, m: MonitorFacts, now: number, ciP95: Map<string, number>, runsOn: (c: CarFact) => boolean): void {
   const cars = m.cars.filter((c) => !c.side);
   const byId = new Map(cars.map((c) => [c.id, c]));
-  const runs = groupBy(m.carRuns, (r) => String(r.batchId)), checks = groupBy(m.carChecks, (c) => String(c.batchId));
-  const liveTasks = new Set(m.liveTasks.map((t) => t.id));
-  const bounds = (repo: string) => {
-    const p = ciP95.get(repo) ?? 0;
-    return { fail: Math.max(L.carFactor * p, L.carFailFloorMs), still: Math.max(L.carFactor * p, L.carStillFloorMs) };
-  };
-  const runsOn = (c: (typeof cars)[number]): boolean => (runs.get(String(c.id)) ?? []).some((r) => !r.cancelled && r.completedAt === null)
-    || (checks.get(String(c.id)) ?? []).some((k) => k.status !== "completed")
-    || c.buildState === "pending"
-    || (c.fixTask !== null && liveTasks.has(c.fixTask))
-    // A fix or rerun asked a moment ago has its bound to start.
-    || [c.fixAt, c.ciRerunAt].some((t) => t !== null && now - at(t) < bounds(c.repo).fail);
-  const below = (c: (typeof cars)[number]): (typeof cars)[number][] => {
-    const chain = [];
-    for (let b = c.belowId === null ? undefined : byId.get(c.belowId); b && chain.length < cars.length; b = b.belowId === null ? undefined : byId.get(b.belowId)) chain.push(b);
-    return chain;
-  };
-  const above = (c: (typeof cars)[number]) => cars.filter((x) => below(x).some((b) => b.id === c.id));
+  const runs = groupBy(m.carRuns, (r) => String(r.batchId));
+  const below = (c: CarFact) => carsBelow(cars, byId, c);
+  const above = (c: CarFact) => cars.filter((x) => below(x).some((b) => b.id === c.id));
   const stalled = new Set<number>();
   for (const c of [...cars].sort((a, b) => below(a).length - below(b).length || a.id - b.id)) {
     const chain = below(c);
     if (chain.some((b) => stalled.has(b.id)) || runsOn(c) || chain.some(runsOn)) continue;
-    const { fail, still } = bounds(c.repo);
+    const { fail, still } = carBounds(ciP95, c.repo);
     const started = Math.max(0, ...(runs.get(String(c.id)) ?? []).map((r) => at(r.startedAt ?? r.createdAt)));
     const redAt = redSince(c);
     const red = redAt !== null && now - at(redAt) >= fail && started <= at(redAt);
@@ -215,7 +242,7 @@ function stalledCars(out: Out, m: MonitorFacts, now: number, ciP95: Map<string, 
   }
 }
 
-/** PR CI waits at a head whose stored checks are complete (or that conflicts) and were read well after the item changed, or that are far past the repo's car CI p95 with no check running. */
+/** PR CI waits at a head whose stored checks are complete (or that conflicts) and were read well after the item changed, or that are far past the repo's car CI p95 with no check running (excluding answered fruitless waits where no run can be restarted). */
 function staleCiWaits(out: Out, m: MonitorFacts, now: number, ciP95: Map<string, number>): void {
   const L = MONITOR_LIMITS;
   const checks = new Map(m.prChecks.map((c) => [`${c.repo}#${c.number}`, c]));
@@ -228,9 +255,11 @@ function staleCiWaits(out: Out, m: MonitorFacts, now: number, ciP95: Map<string,
     let note: string | null = null;
     // `none`: no check has reported yet, which is not complete CI.
     const complete = atHead !== undefined && atHead.overall !== "pending" && atHead.overall !== "none";
-    if (atHead && (complete || atHead.mergeable === "CONFLICTING") && at(atHead.fetchedAt) - at(it.updatedAt) >= L.ciReadAfterMs) {
+    const settled = atHead !== undefined && (complete || atHead.mergeable === "CONFLICTING");
+    if (settled && at(atHead.fetchedAt) - at(it.updatedAt) >= L.ciReadAfterMs) {
       note = `${refKey(ref)} waits on CI at ${head.slice(0, 8)} while its stored checks there are ${atHead.overall}${atHead.mergeable === "CONFLICTING" ? " and it conflicts" : ""}, read ${dur(at(atHead.fetchedAt) - at(it.updatedAt))} after the item last changed`;
-    } else {
+    } else if (!(it.waitSpent && (c === undefined || (atHead !== undefined && !settled)))) {
+      // A spent wait is exempt only while no stored checks exist or they are at the wait's head and neither complete nor conflicting; checks at another head mean a new head ended it, and settled checks read too soon after the item changed still fall back to the age bound.
       const bound = Math.max(L.ciWaitFactor * (ciP95.get(it.repo) ?? 0), L.ciWaitFloorMs);
       if (now - at(since) >= bound && (atHead?.running ?? 0) === 0) note = `${refKey(ref)} waits on CI at ${head.slice(0, 8)} for ${dur(now - at(since))} (bound ${dur(bound)}) with no check running`;
     }
@@ -238,13 +267,20 @@ function staleCiWaits(out: Out, m: MonitorFacts, now: number, ciP95: Map<string,
   }
 }
 
-/** Repos whose queued PRs wait past twice their landed cars' p95 with no landing since the oldest was queued. */
-function droughts(out: Out, m: MonitorFacts, now: number): void {
+/** Repos whose queued PRs wait past twice their landed cars' p95 with no landing since the oldest was queued and no live car with running CI or a pending fix. */
+function droughts(out: Out, m: MonitorFacts, now: number, runsOn: (c: CarFact) => boolean): void {
   const L = MONITOR_LIMITS;
+  const cars = m.cars.filter((c) => !c.side);
+  const byId = new Map(cars.map((c) => [c.id, c]));
+  const carsByRepo = groupBy(cars, (c) => c.repo);
   // As the merge queue counts them (working or waiting), without those that wait on people or a pause.
   const queued = groupBy(m.items.filter((i) => i.kind === "pr" && i.mergeQueuedAt !== null
     && (i.state === "working" || (i.state === "waiting" && !PEOPLE_WAITS.has(i.waitKind ?? "")))), (i) => i.repo);
   for (const [repo, rows] of queued) {
+    const queuedPrs = new Set(rows.map((i) => i.number));
+    const repoCars = carsByRepo.get(repo) ?? [];
+    // A repo with a queued PR in a live car that still has CI running or a fix pending is making progress; stalls with nothing running are reported by car-stalled.
+    if (repoCars.some((c) => c.prs.some((n) => queuedPrs.has(n)) && (runsOn(c) || carsBelow(cars, byId, c).some(runsOn)))) continue;
     const landed = m.landed.filter((c) => c.repo === repo);
     const bound = Math.max(L.droughtFactor * (landed.length >= L.historyMin ? p95(landed.map((c) => at(c.at) - at(c.createdAt))) ?? 0 : 0), L.droughtFloorMs);
     const oldest = rows.reduce((a, b) => (a.mergeQueuedAt! <= b.mergeQueuedAt! ? a : b)).mergeQueuedAt!;
@@ -291,9 +327,10 @@ type TaskRunRow = EvalFacts["taskRuns"][number];
 const noRoom = (r: TaskRunRow): boolean => r.endKind === "infra" && (r.error ?? "").startsWith(NO_ROOM);
 /**
  * A run end that says nothing about a failure, as the retry rule counts (src/data/task triesAt): a progress stop (kept as
- * `infra`), a source over its size limit (kept so too), no room, a call given back by its Task Runner or a report lost with its session.
+ * `infra`), a source over its size limit (kept so too), a run whose task was cancelled while it ran (cancelledRun), a run at a head
+ * the PR had left (`moved`), no room, a call given back by its Task Runner or a report lost with its session.
  */
-const noFailure = (r: TaskRunRow): boolean => r.endKind === "infra" && (isStopLayer(r.layer) || r.layer === SOURCE_SIZE_LAYER || noRoom(r)
+const noFailure = (r: TaskRunRow): boolean => r.endKind === "infra" && (isStopLayer(r.layer) || r.layer === SOURCE_SIZE_LAYER || cancelledRun(r.endKind, r.layer, r.error) || r.moved || noRoom(r)
   || (r.layer === "runner" && ((r.error ?? "").startsWith(GIVEN_BACK) || (r.error ?? "").startsWith(REPORT_LOST))));
 
 function rateDrops(out: Out, f: EvalFacts, m: MonitorFacts, now: number): void {
@@ -324,7 +361,8 @@ function repeatedAsks(out: Out, m: MonitorFacts): void {
       const ref = { repo: q.repo, number: q.number };
       out.add(`asks:${q.kind}:${hash8(`${q.taskKind ?? ""}\u0000${causeOf(q)}`)}`, "repeated-asks", {
         id: `question:${q.id}`, at: q.askedAt, ref,
-        note: `${q.kind} question on ${refKey(ref)}${q.taskId !== null ? ` after ${q.taskKind ?? "a"} task ${q.taskId}` : ""} (${plural(rows.length, "such question")} on ${plural(items.size, "item")} in 24 h): ${(q.taskError ?? q.text).slice(0, 200)}`,
+        note: `${q.kind} question on ${refKey(ref)}${q.taskId !== null ? ` after ${q.taskKind ?? "a"} task ${q.taskId}` : ""} (${plural(rows.length, "such question")} on ${plural(items.size, "item")} in 24 h)${q.taskError !== null ? "" : `: ${q.text.slice(0, 200)}`}`,
+        ...(q.taskError !== null && { detail: q.taskError.slice(0, 200) }),
       }, { blocked: [ref], causes });
     }
   }
@@ -368,7 +406,7 @@ function infraRetries(out: Out, f: EvalFacts, m: MonitorFacts, now: number): voi
     if (rows.length < L.infraPerLayer || !hour.some((r) => r.endKind === "outcome" && !failing.has(r.taskId))) continue;
     for (const r of rows) {
       const ref = { repo: r.repo, number: r.number };
-      out.add(`infra:${layer}`, "infra-retries", { id: `run:${r.id}`, at: r.endedAt!, ref, note: `${r.kind} task ${r.taskId} run ended on ${layer} (${plural(rows.length, "such end")} in the last hour while other runs ended normally): ${(r.error ?? "").slice(0, 200)}` }, { blocked: [ref] });
+      out.add(`infra:${layer}`, "infra-retries", { id: `run:${r.id}`, at: r.endedAt!, ref, note: `${r.kind} task ${r.taskId} run ended on ${layer} (${plural(rows.length, "such end")} in the last hour while other runs ended normally)`, detail: (r.error ?? "").slice(0, 200) }, { blocked: [ref] });
     }
   }
 }
@@ -377,12 +415,12 @@ function infraRetries(out: Out, f: EvalFacts, m: MonitorFacts, now: number): voi
 export function detectMonitor(x: DetectInput): Group[] {
   const m = x.monitor;
   if (!m) return [];
-  const out = new Out(), now = x.nowMs, ciP95 = carCiP95(m);
+  const out = new Out(), now = x.nowMs, ciP95 = carCiP95(m), runsOn = carRunsOn(m, now, ciP95);
   stalledItems(out, m, now);
   stalledRuns(out, x.facts, m, now);
-  stalledCars(out, m, now, ciP95);
+  stalledCars(out, m, now, ciP95, runsOn);
   staleCiWaits(out, m, now, ciP95);
-  droughts(out, m, now);
+  droughts(out, m, now, runsOn);
   rateDrops(out, x.facts, m, now);
   repeatedAsks(out, m);
   flipFlops(out, m, now);

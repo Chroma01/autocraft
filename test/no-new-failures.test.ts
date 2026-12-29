@@ -1,9 +1,13 @@
 // Core v2 no-new-failures rule (design 4.3): failures are keyed by test id or location, never by check name.
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
+import { SCRATCH } from "./scratch.ts";
+import { sqliteOnly } from "./test-db.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
-import { saveMainFailures, savePrHeadFailures, type CheckFailures } from "../src/data/merge/index.ts";
+import { loadMainCiViews, saveMainFailures, savePrHeadFailures, type CheckFailures } from "../src/data/merge/index.ts";
 import { noNewFailures } from "../src/mainci/no-new.ts";
 import type { PrFacts } from "../src/item/contract.ts";
 
@@ -73,6 +77,49 @@ test("an AutoCraft CI run that stopped at an earlier failed step than the defaul
   // Stopped at the same step as main, with main's failures: not new.
   await savePrHeadFailures(db, { repo: "app", headSha: "p2", state: "read", keys: { "AutoCraft CI": failed("test") }, reason: null, readAt: at });
   assert.equal(await noNewFailures(db, "app", { head: "p2", base: main }, byCheck, null, now, noRead), true);
+});
+
+test("every failed step of a parallel run is compared, as one stop, also with a read stored before stops named the run", async () => {
+  const { compareRead, recordMainFailures } = await import("../src/mainci/no-new.ts");
+  const { readFailure } = await import("../src/task/ci-logs.ts");
+  const { appendTaskLogs, claimTasks, createTasks, finishTask, insertCiRun, updateCiRun } = await import("../src/data/build/index.ts");
+  const db = await connectDb(":memory:");
+  await putRepos(db, { name: "app" });
+  await db.run(db.k.insertInto("main_ci").values(mainRow(main, "red", at)));
+  await db.run(db.k.insertInto("build_envs").values({ id: "w1", label: "w1", kind: "remote", slots: 4, key_hash: "none", created_at: at }));
+  const plan = ["test-a", "test-b"].map((name) => ({ name, cmd: ["true"], network: "none" as const, timeoutSec: 60, parallel: "tests" }));
+  /** An ended AutoCraft CI run at `head`: each step of the run fails the test named for it, or passes (null). */
+  const build = async (number: number, head: string, tests: (string | null)[], ran = tests.length): Promise<void> => {
+    const [id] = await createTasks(db, [{ step: "verify", repo: "app", number, headSha: head, plan }]);
+    await claimTasks(db, "w1", [{ id: id! }], at);
+    for (const [i, t] of tests.entries()) if (t) await appendTaskLogs(db, "w1", id!, plan[i]!.name, [panics(t)]);
+    const results = tests.slice(0, ran).map((t, i) => ({ step: plan[i]!.name, exitCode: t ? 101 : 0, durationMs: 1, timedOut: false }));
+    await finishTask(db, "w1", id!, { results, summary: null, sandbox: null, failed: true });
+    const run = await insertCiRun(db, { repo: "app", number, head, taskId: id!, at });
+    await updateCiRun(db, run!, { state: "ended", endedAt: at });
+  };
+  const gh = async (): Promise<string> => JSON.stringify({ check_runs: [{ id: 1, name: "AutoCraft CI", status: "completed", conclusion: "failure", started_at: at }] });
+  const read = async (_db: unknown, repo: string, head: string) => await readFailure(gh, repo, head, [], compareRead(db, repo, head));
+  const byCheck = [{ id: "check:AutoCraft CI", check: "AutoCraft CI" }];
+  const compare = async (head: string) => await noNewFailures(db, "app", { head, base: main }, byCheck, null, Date.parse(at) + 1000, read);
+  await build(0, main, ["a::t1", "a::t2"]);
+  await recordMainFailures(db, gh, "app", main, new Date(at));
+  // The first failed step fails main's test, a later one a test main does not.
+  await build(1, "1".repeat(40), ["a::t1", "a::t3"]);
+  assert.equal(await compare("1".repeat(40)), false);
+  // Only a later step fails, with a test main fails there too.
+  await build(2, "2".repeat(40), [null, "a::t2"]);
+  assert.equal(await compare("2".repeat(40)), true);
+  // A worker that stopped at the first failed step never ran the later one: main's run, which stopped in a later step, does not excuse it.
+  await build(5, "5".repeat(40), ["a::t1", null], 1);
+  assert.equal(await compare("5".repeat(40)), false);
+  // A read stored before stops named the run holds its first failed step's own name: here the PR's, then main's.
+  const old: CheckFailures = { steps: [{ step: "test-a", keys: ["test a::t1"], targets: [], crash: false }], tests: ["a::t1"], summary: null, bad: null, runId: null, stoppedAt: "test-a" };
+  await savePrHeadFailures(db, { repo: "app", headSha: "3".repeat(40), state: "read", keys: { "AutoCraft CI": old }, reason: null, readAt: at });
+  assert.equal(await compare("3".repeat(40)), true);
+  await saveMainFailures(db, { repo: "app", headSha: main, state: "read", keys: { "AutoCraft CI": old }, reason: null, readAt: at });
+  await build(4, "4".repeat(40), ["a::t1", null]);
+  assert.equal(await compare("4".repeat(40)), true);
 });
 
 test("a red PR whose failing check is named by the mirror passes when its log's failures are main's, whatever the check names", async () => {
@@ -249,8 +296,151 @@ test("a node:test log that does not name every failure cannot be compared; a fai
   assert.ok(summaryTests(spaced)?.includes("test/a.test.ts"), "a list line whose comment has a long run of spaces before U+2028");
   assert.equal(missedTests(spaced), null, "such a line does not leave the log uncomparable");
   assert.ok(bad("test at test/a.test.ts:1:1\n✖ a\u0007b (2ms)"), "a control character");
+  assert.ok(bad("test at test/a.test.ts:1:1\n✖ multi\nline one (2ms)"), "a name over two lines");
+  assert.ok(bad("test at test/a.test.ts:1:1\n✖ first (1ms)\nsecond line (2ms)"), "a first line that ends in a duration, then another");
+  assert.ok(bad("test at test/a.test.ts:1:1\n✖ multi\n  indented (2ms)"), "a name whose second line is indented");
+  assert.ok(bad("test at test/a.test.ts:1:1\n✖ multi\n\nblank (2ms)"), "a name whose second line follows a blank line");
+  assert.equal(bad("test at test/a.test.ts:4:3\n✖ child one\n  'test did not finish before its parent and was cancelled'\n\ntest at test/a.test.ts:4:3\n✖ child two\n  'test did not finish before its parent and was cancelled'"), null, "a test cancelled before it started has no duration");
   assert.ok(bad("test at test/a@b.test.ts:1:1\n✖ fails (2ms)"), "a path that is no plain repo path");
   assert.ok(bad("failures by file (1 files):\n    1  test/a@b.test.ts  -- boom"), "such a path in the list alone");
+});
+
+test("node:test tests of one name in one file are keyed by their suite paths: a PR failing another one's than main is new", async () => {
+  const { report } = await import("../scripts/test-report.ts");
+  const { missedTests, summaryTests } = await import("../src/core/failure-locations.ts");
+  const { headFailures } = await import("../src/mainci/no-new.ts");
+  // The reporter writes its JSON where this names; these logs are not the run's.
+  delete process.env.TEST_REPORT_JSON;
+  const file = "test/d.test.ts";
+  /** A failed run's log as scripts/test.ts prints it: `suite > works` fails, with its parent and a failing TODO, then the spec section. */
+  const log = async (suite: string, line: number): Promise<string> => {
+    const counts = { tests: 2, passed: 0, failed: 1, skipped: 0, todo: 1, cancelled: 0 };
+    async function* events() {
+      yield { type: "test:start", data: { name: suite, file, nesting: 0 } };
+      yield { type: "test:start", data: { name: "works", file, nesting: 1 } };
+      yield { type: "test:fail", data: { name: "works", file, nesting: 1, details: { type: "test", error: { failureType: "testCodeFailure", message: "boom" } } } };
+      yield { type: "test:fail", data: { name: suite, file, nesting: 0, details: { type: "suite", error: { failureType: "subtestsFailed", message: "1 subtest failed" } } } };
+      yield { type: "test:start", data: { name: "later", file, nesting: 0 } };
+      yield { type: "test:fail", data: { name: "later", file, nesting: 0, todo: true, details: { type: "test", error: { failureType: "testCodeFailure", message: "not yet" } } } };
+      yield { type: "test:summary", data: { counts, duration_ms: 1000 } };
+    }
+    let text = "";
+    for await (const s of report(0)(events())) text += s;
+    return `${text}\n✖ failing tests:\n\ntest at ${file}:${line}:23\n✖ works (1.5ms)\n  Error: boom\n\ntest at ${file}:9:1\n⚠ later (1ms) # TODO\n`;
+  };
+  const mainLog = await log("A", 2), prLog = await log("B", 3);
+  const mainKeys = summaryTests(mainLog)!, prKeys = summaryTests(prLog)!;
+  assert.ok(mainKeys.length > 0 && prKeys.length > 0);
+  assert.ok(prKeys.every((k) => !mainKeys.includes(k)), `${mainKeys} and ${prKeys} share a key`);
+  for (const [suite, keys] of [["A", mainKeys], ["B", prKeys]] as const) {
+    assert.ok(keys.some((k) => k.includes(suite) && k.includes("works")), `a key names the suite path: ${keys}`);
+    assert.ok(!keys.some((k) => k.endsWith(`: ${suite}`) || k.includes("later")), `no key for the parent or the TODO test: ${keys}`);
+  }
+  assert.equal(missedTests(mainLog), null);
+  assert.equal(missedTests(prLog), null);
+
+  const db = await connectDb(":memory:");
+  await putRepos(db, { name: "app" });
+  await db.run(db.k.insertInto("main_ci").values(mainRow(main, "red", at)));
+  const reading = (head: string, tail: string) => ({ kind: "failure" as const, failure: { head, checks: [{ name: "unit", conclusion: "failure", runId: 3, steps: [{ job: "j", step: "test", tail }] }] } });
+  await saveMainFailures(db, { repo: "app", headSha: main, state: "read", keys: headFailures(reading(main, mainLog).failure), reason: null, readAt: at });
+  const byCheck = [{ id: "check:unit", check: "unit" }];
+  const now = Date.parse(at) + 1000;
+  assert.equal(await noNewFailures(db, "app", { head: "s1", base: main }, byCheck, null, now, async () => reading("s1", await log("A", 4))), true);
+  assert.equal(await noNewFailures(db, "app", { head: "s2", base: main }, byCheck, null, now, async () => reading("s2", prLog)), false);
+});
+
+test("a node:test log from the spec output alone that fails one name at two places in a file, or whose list is short or bad, cannot be compared", async () => {
+  const { missedTests, summaryTests } = await import("../src/core/failure-locations.ts");
+  const spec = (...at: string[]) => `✖ failing tests:\n\n${at.map((a) => `test at ${a}\n✖ works (1ms)\n  Error: boom\n`).join("\n")}`;
+  assert.ok(missedTests(spec("test/d.test.ts:2:23", "test/d.test.ts:3:23")), "two tests named `works` in one file share a key");
+  assert.equal(missedTests(spec("test/d.test.ts:2:23") + "\n" + spec("test/d.test.ts:2:23")), null, "one test in two sections");
+  assert.equal(missedTests(spec("test/d.test.ts:2:23", "test/e.test.ts:3:23")), null, "one name in two files");
+  const list = (n: number, ...entries: string[]) => `failing tests (${n}):\n${entries.map((e) => `  ${e}\n`).join("")}\n`;
+  assert.equal(missedTests(list(2, "test/d.test.ts: A > works", "test/d.test.ts: B > works")), null);
+  assert.ok(missedTests(list(3, "test/d.test.ts: A > works", "test/d.test.ts: B > works")), "a list with fewer entries than it counts");
+  assert.ok(missedTests(list(1, "test/d.test.ts: A > wo\u0007rks")), "a control character");
+  assert.ok(missedTests(list(1, "test/a@b.test.ts: A > works")), "a path that is no plain repo path");
+  // With the list there, the spec section's leaf names are not read.
+  assert.equal(missedTests(list(2, "test/d.test.ts: A > works", "test/d.test.ts: B > works") + spec("test/d.test.ts:2:23", "test/d.test.ts:3:23")), null);
+  assert.ok(missedTests(list(2, "test/d.test.ts: works", "test/d.test.ts: works")), "two tests of one suite path in a file share a key");
+  assert.equal(missedTests(list(1, "test/d.test.ts: works") + list(1, "test/d.test.ts: works")), null, "one test in two lists");
+  const leaf = "x".repeat(199);
+  assert.equal(missedTests(list(1, `test/d.test.ts: runner > ${leaf}`)), null, "a path longer than a name, with each name short enough");
+  assert.ok(missedTests(list(1, `test/d.test.ts: runner > ${leaf}xx`)), "a name in the path too long");
+  // The same header inside an indented error message of the spec output is no list.
+  const inError = `✖ failing tests:\n\ntest at test/d.test.ts:2:23\n✖ works (1ms)\n  Error: boom\n\n  failing tests (1):\n    test/x.test.ts: A > y\n  \n  end\n`;
+  assert.deepEqual(summaryTests(inError), ["test/d.test.ts: works"]);
+});
+
+test("scripts/test-report.ts leaves a file whose only failure is a failing TODO out of `failures by file`", async () => {
+  const { report } = await import("../scripts/test-report.ts");
+  const { summaryTests } = await import("../src/core/failure-locations.ts");
+  const error = { failureType: "testCodeFailure", message: "boom", cause: { message: "boom", code: "ERR_ASSERTION" } };
+  const fail = (file: string, name: string, todo?: unknown) => ({ type: "test:fail", data: { name, file: join(process.cwd(), file), nesting: 0, todo, details: { type: "test", duration_ms: 1, error } } });
+  async function* events() {
+    yield fail("test/zz-a.test.ts", "real failure");
+    yield fail("test/zz-b.test.ts", "not done yet", true);
+    yield fail("test/zz-c.test.ts", "not done either", "later");
+    yield { type: "test:summary", data: { duration_ms: 5, counts: { tests: 3, passed: 0, failed: 1, skipped: 0, todo: 2, cancelled: 0 } } };
+  }
+  const json = process.env.TEST_REPORT_JSON;
+  delete process.env.TEST_REPORT_JSON;
+  let out = "";
+  try {
+    for await (const s of report(0)(events())) out += s;
+  } finally {
+    if (json !== undefined) process.env.TEST_REPORT_JSON = json;
+  }
+  const list = out.slice(out.indexOf("failures by file"));
+  assert.ok(list.includes("test/zz-a.test.ts"), "the real failure's file is listed");
+  assert.ok(!list.includes("test/zz-b.test.ts") && !list.includes("test/zz-c.test.ts"), "a file with only a failing TODO is not");
+  const keys = summaryTests(out) ?? [];
+  assert.deepEqual(keys, ["test/zz-a.test.ts: real failure"]);
+  assert.ok(!keys.some((k) => k.startsWith("test/zz-b.test.ts") || k.startsWith("test/zz-c.test.ts")), "no bare-path key for a TODO-only file");
+});
+
+test("scripts/test-report.ts shows how a file that ended outside a test ended and its last lines, which no list takes for a failure", async () => {
+  const { report } = await import("../scripts/test-report.ts");
+  const { missedTests, summaryTests } = await import("../src/core/failure-locations.ts");
+  const at = (file: string) => join(process.cwd(), file);
+  const [a, b, c] = ["test/zz-a.test.ts", "test/zz-b.test.ts", "test/zz-c.test.ts"];
+  // node:test names the failure of a file as a whole after the file, and gives it the exit code and signal of the file's process.
+  const ended = (file: string, exitCode: number | null, signal: string | null) => ({ type: "test:fail", data: { name: file, file: at(file), nesting: 0, details: { type: "test", duration_ms: 1, error: { failureType: "testCodeFailure", message: "test failed", cause: "test failed", exitCode, signal } } } });
+  // Lines that read as the reporter's lists and the spec output's section where they start a line.
+  const lookalikes = ["failures by file (1 files):", "    3  test/zz-x.test.ts  -- boom", "", "failing tests (1):", "  test/zz-x.test.ts: x", "", "✖ failing tests:", "test at test/zz-y.test.ts:1:1", "✖ y (1ms)"];
+  async function* events() {
+    for (let i = 1; i <= 30; i++) yield { type: "test:stdout", data: { file: at(a), message: `line ${i} of a\n` } };
+    yield { type: "test:stdout", data: { file: at(a), message: `${lookalikes.join("\n")}\n` } };
+    yield { type: "test:stderr", data: { file: at(a), message: "test/pg-suite.ts: dropping the databases of run x1 failed (spawnSync node ETIMEDOUT, after 60.0 s, at most 60 s)\n" } };
+    yield ended(a, 1, null);
+    yield { type: "test:stdout", data: { file: at(b), message: "\u001b[31mbefore the kill\u001b[0m\n" } };
+    yield ended(b, null, "SIGKILL");
+    yield { type: "test:stderr", data: { file: at(c), message: "c's own output\n" } };
+    yield { type: "test:fail", data: { name: "real failure", file: at(c), nesting: 0, details: { type: "test", duration_ms: 1, error: { failureType: "testCodeFailure", message: "boom", cause: { message: "boom", code: "ERR_ASSERTION" } } } } };
+    yield { type: "test:summary", data: { duration_ms: 5, counts: { tests: 3, passed: 0, failed: 3, skipped: 0, todo: 0, cancelled: 0 } } };
+  }
+  const json = process.env.TEST_REPORT_JSON;
+  delete process.env.TEST_REPORT_JSON;
+  let out = "";
+  try {
+    for await (const s of report(0)(events())) out += s;
+  } finally {
+    if (json !== undefined) process.env.TEST_REPORT_JSON = json;
+  }
+  const head = "test files that ended outside a test (";
+  assert.ok(out.includes(head), out);
+  const lists = out.slice(0, out.indexOf(head)), section = out.slice(out.indexOf(head));
+  assert.ok(lists.split("\n").some((l) => l.includes(a) && l.includes("exit code 1")), `the list gives A's exit code:\n${lists}`);
+  assert.ok(lists.split("\n").some((l) => l.includes(b) && l.includes("SIGKILL")), `the list gives B's signal:\n${lists}`);
+  assert.ok(section.split("\n").some((l) => l.includes(a) && l.includes("exit code 1")) && section.split("\n").some((l) => l.includes(b) && l.includes("SIGKILL")), section);
+  assert.ok(section.includes("dropping the databases of run x1 failed"), `A's stderr is shown:\n${section}`);
+  assert.ok(section.includes("test at test/zz-y.test.ts:1:1"), "A's latest output is shown");
+  assert.ok(!section.includes("line 1 of a\n") && !section.includes("line 10 of a\n"), "A's earliest output is not");
+  assert.ok(section.includes("before the kill") && !section.includes("\u001b"), "B's output, without its colour codes");
+  assert.ok(!section.includes(c) && !section.includes("c's own output"), "C, which failed in a test, is not in the section");
+  assert.deepEqual(new Set(summaryTests(out)), new Set([a, b, `${c}: real failure`]), "the output lines read as no failures");
+  assert.equal(missedTests(out), null);
 });
 
 test("node:test failures are neither learned as flakes nor taken for known ones", async () => {
@@ -277,6 +467,111 @@ test("a node:test PR failing only main's tests passes; a test failing only on th
   assert.equal(await noNewFailures(db, "app", { head: "n2", base: main }, byCheck, null, now, more), false);
 });
 
+test("a main read stored before the node:test parser is dropped once at startup and read again; a PR failing the same node:test test is then not new", { skip: sqliteOnly("reopens a database file; Postgres runs the same drop in migratePg") }, async () => {
+  const { headFailures } = await import("../src/mainci/no-new.ts");
+  const { emitMainCi } = await import("../src/mainci/emit.ts");
+  const { loadMainFailures, loadPrHeadFailures } = await import("../src/data/merge/index.ts");
+  const { MAIN_REREAD, NODE_TEST_READS_DONE } = await import("../src/db/node-test-reads.ts");
+  const { coreOn } = await import("./helpers/core.ts");
+  mkdirSync(SCRATCH, { recursive: true });
+  const dir = mkdtempSync(join(SCRATCH, "node-test-reads-"));
+  let db: Awaited<ReturnType<typeof connectDb>> | null = null;
+  try {
+    const path = join(dir, "m.db");
+    db = await connectDb(path);
+    await putRepos(db, { name: "app" });
+    // `main` is an older red head than `later`: only the current head of a repo is read again when the poll settles it.
+    const earlier = "2026-11-28T00:00:00.000Z";
+    const mixed = "c".repeat(40);
+    await db.run(db.k.insertInto("main_ci").values({ ...mainRow(main, "red", earlier), failing: JSON.stringify([{ name: "unit", url: null }]) }));
+    await db.run(db.k.insertInto("main_ci").values({ ...mainRow(mixed, "red", earlier), failing: JSON.stringify([{ name: "unit", url: null }]) }));
+    await db.run(db.k.insertInto("main_ci").values({ ...mainRow(later, "red", at), failing: JSON.stringify([{ name: "unit", url: null }]) }));
+    // What the parser before node:test made of a failed `pnpm test`: a failed check that names nothing.
+    const empty: CheckFailures = { steps: [{ step: "test", keys: [], targets: [], crash: false }], tests: [], summary: null, bad: null, runId: 3 };
+    const rust: CheckFailures = { steps: [{ step: "test", keys: ["test a::t1"], targets: [], crash: false }], tests: ["a::t1"], summary: null, bad: null, runId: 4 };
+    await saveMainFailures(db, { repo: "app", headSha: main, state: "read", keys: { unit: empty }, reason: null, readAt: at });
+    await saveMainFailures(db, { repo: "app", headSha: mixed, state: "read", keys: { "linux / test": rust, unit: empty }, reason: null, readAt: at });
+    await saveMainFailures(db, { repo: "app", headSha: later, state: "read", keys: { unit: rust }, reason: null, readAt: at });
+    await savePrHeadFailures(db, { repo: "app", headSha: "n1", state: "read", keys: { unit: empty }, reason: null, readAt: at });
+    const byCheck = [{ id: "check:unit", check: "unit" }];
+    const now = Date.parse(at) + 1000;
+    const reading = (head: string) => async () => ({ kind: "failure" as const, failure: { head, checks: [{ name: "unit", conclusion: "failure", runId: 5, steps: [{ job: "j", step: "test", tail: nodeLog({ ms: "35001.2", line: 64, stack: 77 }) }] }] } });
+    assert.equal(await noNewFailures(db, "app", { head: "n0", base: main }, byCheck, null, now, reading("n0")), false, "against the stored empty read, main's own test counts as new");
+    // The first connect of this database set the marker; without it the database stands for one stored before the parser.
+    await db.run(db.k.deleteFrom("settings").where("key", "=", NODE_TEST_READS_DONE));
+    await db.close();
+    db = null;
+
+    db = await connectDb(path);
+    for (const [sha, keys] of [[main, { unit: empty }], [mixed, { "linux / test": rust, unit: empty }]] as const) {
+      const m = await loadMainFailures(db, "app", sha);
+      assert.deepEqual([m?.state, m?.reason, m?.keys], ["unread", MAIN_REREAD, keys], `main's read with a check that names nothing is dropped, its keys kept (${sha.slice(0, 1)})`);
+    }
+    assert.equal(await loadPrHeadFailures(db, "app", "n1"), null, "a PR head's read that names nothing is dropped");
+    assert.deepEqual((await loadMainFailures(db, "app", later))?.keys, { unit: rust }, "a Rust read stays");
+    assert.ok(await db.get(db.k.selectFrom("settings").select("value").where("key", "=", NODE_TEST_READS_DONE)));
+    assert.equal(await noNewFailures(db, "app", { head: "n1", base: main }, byCheck, null, now, reading("n1")), "unknown", "a dropped main read waits to be read again");
+    // Once only: a read that names nothing stored after the drop stays.
+    await savePrHeadFailures(db, { repo: "app", headSha: "n9", state: "read", keys: { unit: empty }, reason: null, readAt: at });
+    await db.close();
+    db = null;
+    db = await connectDb(path);
+    assert.ok(await loadPrHeadFailures(db, "app", "n9"));
+
+    const fakeGh = async (args: string[]): Promise<string> => {
+      const a = args.join(" ");
+      if (/commits\/[0-9a-f]{40}\/check-runs/.test(a)) return JSON.stringify({ check_runs: [{ id: 7, name: "unit", status: "completed", conclusion: "failure", details_url: "https://github.com/o/app/actions/runs/30/job/7", started_at: at }] });
+      if (a.startsWith("run view 30")) return nodeLog({ ms: "36507.6", line: 62, stack: 73 }).split("\n").map((l) => `unit\tRun tests\t${l}`).join("\n");
+      throw new Error(`unexpected gh ${a}`);
+    };
+    await coreOn(db);
+    // GitHub failing to serve a log for a passing reason keeps the mark and the drop time: the next poll takes the head again.
+    const dropped = await loadMainFailures(db, "app", main);
+    const failingGh = async (args: string[]): Promise<string> => {
+      const a = args.join(" ");
+      if (a.includes(`commits/${main}/check-runs`)) return (await fakeGh(args)).replaceAll("/runs/30/", "/runs/31/");
+      if (a.startsWith("run view 31")) throw new Error("HTTP 502: Bad Gateway");
+      return fakeGh(args);
+    };
+    await emitMainCi(db, { gh: failingGh, nowMs: now });
+    const waiting = await loadMainFailures(db, "app", main);
+    assert.deepEqual([waiting?.state, waiting?.reason, waiting?.readAt, waiting?.keys], ["unread", MAIN_REREAD, dropped?.readAt, dropped?.keys], "a re-read that stays unread keeps its mark, drop time and keys");
+    assert.equal((await loadMainFailures(db, "app", mixed))?.state, "read", "and the other marked heads are read in the same poll");
+    assert.equal(await noNewFailures(db, "app", { head: "n1", base: main }, byCheck, null, now, reading("n1")), "unknown", "and the comparison still waits");
+    await emitMainCi(db, { gh: fakeGh, nowMs: now });
+    const read = (await loadMainFailures(db, "app", main))?.keys["unit"]?.tests ?? [];
+    assert.ok(read.length > 0, "the poll reads main's older head again with the node:test parser");
+    assert.deepEqual(new Set(read), new Set(headFailures((await reading(main)()).failure)["unit"]!.tests));
+    assert.equal((await loadMainFailures(db, "app", mixed))?.state, "read");
+    assert.equal(await noNewFailures(db, "app", { head: "n1", base: main }, byCheck, null, now, reading("n1")), true);
+  } finally {
+    await db?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a marked main read whose log GitHub no longer serves is stored back as read with the keys it held, not as gone", async () => {
+  const { MAIN_REREAD } = await import("../src/db/node-test-reads.ts");
+  const { loadMainFailures } = await import("../src/data/merge/index.ts");
+  const { recordMainFailures } = await import("../src/mainci/no-new.ts");
+  const db = await connectDb(":memory:");
+  await putRepos(db, { name: "app" });
+  await db.run(db.k.insertInto("main_ci").values({ ...mainRow(main, "red", at), failing: JSON.stringify([{ name: "unit", url: null }]) }));
+  const rust: CheckFailures = { steps: [{ step: "test", keys: ["test a::t1"], targets: [], crash: false }], tests: ["a::t1"], summary: null, bad: null, runId: 4 };
+  const empty: CheckFailures = { steps: [{ step: "lint", keys: [], targets: [], crash: false }], tests: [], summary: null, bad: null, runId: 3 };
+  const keys = { "linux / test": rust, lint: empty };
+  await saveMainFailures(db, { repo: "app", headSha: main, state: "unread", keys, reason: MAIN_REREAD, readAt: at });
+  const gh = async (args: string[]): Promise<string> => {
+    const a = args.join(" ");
+    if (/commits\/[0-9a-f]{40}\/check-runs/.test(a)) return JSON.stringify({ check_runs: [{ id: 7, name: "unit", status: "completed", conclusion: "failure", details_url: "https://github.com/o/app/actions/runs/30/job/7", started_at: at }] });
+    throw new Error("HTTP 410: Gone");
+  };
+  assert.equal(await recordMainFailures(db, gh, "app", main, new Date(at)), "read");
+  const m = await loadMainFailures(db, "app", main);
+  assert.deepEqual([m?.state, m?.reason, m?.keys], ["read", null, keys]);
+  assert.equal(await noNewFailures(db, "app", { head: "n1", base: main }, [{ id: "check:linux / test", check: "linux / test" }], null, Date.parse(at) + 1000, async () => ({ kind: "failure" as const, failure: { head: "n1", checks: [{ name: "linux / test", conclusion: "failure", runId: 5, steps: [{ job: "j", step: "test", tail: "test a::t1 ... FAILED\n\nfailures:\n    a::t1\n\ntest result: FAILED. 0 passed; 1 failed\n" }] }] } })), true, "the test the dropped read named still excuses a PR");
+});
+
 test("next(): red CI with checks still running waits; flaky tests rerun once before a CI fix", async () => {
   const { next } = await import("../src/item/next.ts");
   const by = { login: "mira", at, via: "github" as const };
@@ -293,7 +588,7 @@ test("next(): red CI with checks still running waits; flaky tests rerun once bef
     landing: { to: "branch", why: null, resolution: null },
     redMain: null,
     ci: { head: "h1", state: "red", total: 4, running: 0, failing: [{ id: "check:unit", check: "unit" }], failingChecks: ["unit"], failingRunIds: ["r1"], transient: false, rerunsAtHead: 0, noNewFailures: false, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false, ...ci },
-    review: { headAccepted: true, fullCovered: false, finalCovered: true, reviewDone: false, lastReviewTaskId: null, recommendation: null },
+    review: { headAccepted: true, fullCovered: false, finalCovered: true, reviewDone: false, lastReviewTaskId: null, recommendation: null, recommendationTaskId: null },
     merge: { batch: null, place: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, humanRule: null, ejected: null },
   });
   const running = next(facts({ running: 2, noNewFailures: "unknown" }));
@@ -390,7 +685,7 @@ test("a failure that names nothing waits while the default branch is red at its 
   await failsIn(6, "unit");
   const readHead = async (_db: unknown, _repo: string, h: string) => ({ kind: "failure" as const, failure: { head: h, checks: [{ name: h === "sha5" ? CHECK : "unit", conclusion: "failure", runId: 25, run: { attempt: 1, createdAt: "2026-11-29T01:30:00.000Z" }, steps: [{ job: "j", step: "Run ./check.sh", tail: "Error: Process completed with exit code 1.\n" }] }] } });
   // The PRs' CI merged them with the red head, before the fix landed.
-  const deps = { readHead, tested: async (_r: string, _n: number, _h: string, shas: readonly string[]) => new Set(shas.filter((s) => s !== fix)), freshness: async () => ({ fresh: true as const }), sensitive: async () => [] };
+  const deps = { readHead, tested: async (_r: string, _n: number, _h: string, shas: readonly string[]) => new Set(shas.filter((s) => s !== fix)), freshness: async () => ({ fresh: true as const }), sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }) };
   const plan = async (n: number, now: string) => next((await loadFacts(w.db, { repo: "app", number: n }, now, deps))!);
 
   const waits = await plan(5, t2);
@@ -434,7 +729,7 @@ test("failures the default branch fixed since go to a car while its newest head 
     VALUES ('app', 8, 'review', 'final', 0, '{}', 'sha8', 'done', 'replied', ?, ?)`).run(t1, t1);
   // The PR's push run fails the test the default branch broke at `broke`; its CI tested nothing newer.
   const readHead = async (_db: unknown, _repo: string, h: string) => ({ kind: "failure" as const, failure: { head: h, checks: [{ name: CHECK, conclusion: "failure", runId: 28, run: null, steps: [{ job: "j", step: "test", tail: panics("a::t1") }] }] } });
-  const deps = { readHead, tested: async (_r: string, _n: number, _h: string, shas: readonly string[]) => new Set(shas.filter((s) => s === broke)), freshness: async () => ({ fresh: true as const }), sensitive: async () => [] };
+  const deps = { readHead, tested: async (_r: string, _n: number, _h: string, shas: readonly string[]) => new Set(shas.filter((s) => s === broke)), freshness: async () => ({ fresh: true as const }), sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }) };
   const plan = async (now: string) => next((await loadFacts(w.db, { repo: "app", number: 8 }, now, deps))!);
 
   const waits = await plan(t2);
@@ -443,4 +738,22 @@ test("failures the default branch fixed since go to a car while its newest head 
   await head(fixedRedElse, t3, ["a::t9"]);
   const car = await plan("2026-11-29T03:30:00.000Z");
   assert.ok(car.type === "merge", `the default branch fixed the PR's failure: ${car.why}`);
+});
+
+test("the default-branch views of several repos, read together, give each repo its own heads and stored failures", async () => {
+  const db = await connectDb(":memory:");
+  await putRepos(db, [{ name: "app" }, { name: "lib" }]);
+  const at = "2026-11-29T00:00:00.000Z";
+  const check: CheckFailures = { steps: [], tests: ["t"], summary: null, bad: null, runId: 1 };
+  for (const [repo, sha] of [["app", "a".repeat(40)], ["lib", "b".repeat(40)]] as const) {
+    await db.run(db.k.insertInto("main_ci").values({ repo, head_sha: sha, branch: "main", state: "red", failing: "[]", checks: "[]", committed_at: at, headline: null, first_seen_at: at, state_changed_at: at, updated_at: at }));
+    await saveMainFailures(db, { repo, headSha: sha, state: "read", keys: { [`${repo} / test`]: check }, reason: null, readAt: at });
+  }
+  const views = await loadMainCiViews(db, ["app", "lib", "none"]);
+  assert.deepEqual(views.get("app")?.heads.map((h) => h.head_sha), ["a".repeat(40)]);
+  assert.deepEqual([...views.get("app")!.failures.keys()], ["a".repeat(40)]);
+  assert.deepEqual(views.get("lib")?.heads.map((h) => h.head_sha), ["b".repeat(40)]);
+  assert.deepEqual(Object.keys(views.get("lib")!.failures.get("b".repeat(40))!.keys), ["lib / test"]);
+  assert.deepEqual(views.get("none")?.heads, [], "a repo with no kept head has an empty view");
+  await db.close();
 });

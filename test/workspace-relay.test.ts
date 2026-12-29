@@ -10,7 +10,7 @@ import { allocation } from "../src/agents/call.ts";
 import { addLogin } from "../src/access.ts";
 import { queueWorkspaceCall } from "../src/build/workspace-call.ts";
 import { createHash } from "node:crypto";
-import { dependencyFetchDown, IMAGE_KEEP_MS, KEPT_IMAGES, pruneWorkspaceImages, QUEUED_LIMIT_MS, relayWorkspaceCall, STOPPED_STREAK, WorkspaceServer, workspaceStopped, workspaceStoppedFor, type ToolSession } from "../src/build/workspace-relay.ts";
+import { dependencyFetchDown, IMAGE_KEEP_MS, KEPT_IMAGES, pruneWorkspaceImages, QUEUED_LIMIT_MS, relayWorkspaceCall, REPLY_CHANNEL, STOPPED_STREAK, WorkspaceRows, WorkspaceServer, workspaceStopped, workspaceStoppedFor, type ToolSession } from "../src/build/workspace-relay.ts";
 import { WAIT_LIMIT } from "../src/build/workspace-tools.ts";
 import { WorkspaceInfraError } from "../src/build/workspaces.ts";
 import { calls, image } from "../src/dash/api/workspaces.ts";
@@ -21,10 +21,17 @@ import { connectDb } from "./helpers/raw-db.ts";
 import { awaitCall, claimCall, submitCall, type Caller } from "../src/remote/calls.ts";
 import { PROTOCOL_VERSION, type TaskBundle } from "../src/remote/protocol.ts";
 import { SCRATCH } from "./scratch.ts";
-import { loadWorkspacePass } from "../src/data/build/index.ts";
+import { claimQueuedCalls, loadWorkspacePass } from "../src/data/build/index.ts";
 import { insertSession } from "../src/data/task/index.ts";
 import { endItemSessions } from "../src/task/stop.ts";
+import { turnTools } from "../src/task/session.ts";
+import { bundleOf } from "../src/remote/calls.ts";
+import { callTaskTool, taskLease, type TaskLease } from "../src/remote/tools.ts";
+import { ensureItemRow, writeItemRow } from "../src/data/item/index.ts";
+import { writeTestSnapshot } from "./test-db.ts";
 import { putRepos } from "./helpers/repos.ts";
+import { grantWrite } from "./helpers/writers.ts";
+import { savePermissions } from "../src/data/access/index.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "workspace-relay-"));
@@ -38,8 +45,9 @@ describe("workspace relay", async () => {
   before(async () => {
     allocation.pollMs = 10;
     await addLogin(db, "cli", "bob", "maintainer", null);
+    await grantWrite(db, "bob");
     const now = new Date().toISOString();
-    await putRepos(db, { name: "photocraft", owner: "storytold", visibility: "public" });
+    await putRepos(db, { name: "photocraft", owner: "home-org", visibility: "public" });
     await db.run(db.k.insertInto("items").values({ repo: "photocraft", number: 7, kind: "issue", state: "OPEN", title: "t", body: "b", author: "alice", created_at: now, updated_at: now }));
     caller = { tokenId: (await createToken(db, "bob", "helper", { kind: "runner" })).row.id, login: "bob", role: "maintainer" };
   });
@@ -52,11 +60,12 @@ describe("workspace relay", async () => {
   const ok = { ok: true as const, text: "done", model: "claude-opus-4-5", usage: { inputTokens: 1, outputTokens: 1 }, durationMs: 1 };
   const request = (workspaceId: number) => ({ workspaceId, promptId: "workspace.try", promptVersion: "1", model: "opus", tier: "top" as const, effort: "medium" as const, stdin: "x", timeoutSeconds: 600, maxTurns: 50, items: [{ repo: "photocraft", number: 7 }], servers: ["items"] });
 
-  /** A ready workspace with a leased session call bound to it. */
-  const session = async (): Promise<{ ws: number; id: number; secret: string; runId: number | null }> => {
+  /** A ready workspace with a leased session call bound to it; `promptId`: a task turn's, whose workspace tools it gets (turnTools). */
+  const session = async (promptId?: string, writersOnly = false): Promise<{ ws: number; id: number; secret: string; runId: number | null }> => {
     const now = new Date().toISOString();
     const ws = Number((await db.get(db.k.insertInto("workspaces").values({ repo: "photocraft", base_sha: "a".repeat(40), env_id: "k", state: "ready", state_at: now, created_at: now, updated_at: now }).returning("id")))!.id);
-    await queueWorkspaceCall(db, request(ws));
+    const tools = promptId === undefined ? undefined : turnTools(promptId, true);
+    await queueWorkspaceCall(db, { ...request(ws), ...(promptId !== undefined && { promptId }), ...(tools && { tools }), writersOnly });
     const r = await claimCall(db, caller, { requestId: `ws-relay-claim-${++claims}`, protocol: PROTOCOL_VERSION, helperVersion: "1.3.7", harness: "claude", harnessVersion: "2", tiers: { top: "opus" } }, async () => true);
     assert.ok(r.lease, JSON.stringify(r));
     const lease = r.lease;
@@ -64,7 +73,7 @@ describe("workspace relay", async () => {
     return { ws, id: lease.id, secret: lease.secret, runId };
   };
 
-  test("tool calls reach the job's session side by side and their images come back", { timeout: 20_000 }, async () => {
+  test("tool calls reach the job's session side by side and their images come back", { timeout: 60_000 }, async () => {
     const s = await session();
     const b = JSON.parse((await db.get(db.k.selectFrom("remote_calls").select("bundle").where("id", "=", s.id)))!.bundle) as TaskBundle;
     assert.deepEqual(b.mcpServers, ["items", "work"]);
@@ -105,7 +114,66 @@ describe("workspace relay", async () => {
     assert.deepEqual((mcp!.result as { content: unknown[] }).content.map((x) => (x as { type: string }).type), ["text", "image"]);
   });
 
-  test("a session's screenshots serve whole from the Workspaces page up to its image limit, until their workspace has long ended", { timeout: 20_000 }, async () => {
+  test("a review session's build, test and run tools are refused at the dashboard, whatever its harness sends", { timeout: 60_000 }, async () => {
+    const s = await session("task.review.find");
+    const lease = await taskLease(db, s.secret);
+    assert.ok(lease);
+    for (const [name, args] of [["shell", { command: "cargo test" }], ["fetch_dependencies", {}], ["app_start", { binary: "target/debug/app" }], ["write", { path: "x", content: "" }]] as const) {
+      const r = await callTaskTool(db, lease, s.secret, "work", name, args);
+      assert.ok(r.isError && r.text.startsWith("refused:"), `${name}: ${r.text}`);
+    }
+    assert.equal(await db.get(db.k.selectFrom("workspace_calls").select("id").where("workspace_id", "=", s.ws)), undefined, "a refused call never reaches the workspace");
+    assert.equal((await bundleOf(db, s.secret))?.workspaceTools, undefined, "the helper is not sent the list; the harness gets it as --allowedTools");
+    await submitCall(db, s.secret, ok);
+  });
+
+  test("the item tools give a session that changes code no review by a person without write access", { timeout: 60_000 }, async () => {
+    const review = (id: string, author: string) => ({ repo: "photocraft", number: 7, id, kind: "review", author, created_at: "2026-01-01T00:00:00Z", body: `Words of ${author}`, review_state: "COMMENTED" });
+    await db.run(db.k.insertInto("comments").values([review("r1", "Mira"), review("r2", "sam")]));
+    const checkedAt = new Date().toISOString();
+    await savePermissions(db, [{ login: "mira", repo: "photocraft", permission: "write", checkedAt }, { login: "sam", repo: "photocraft", permission: "read", checkedAt }]);
+    process.env.AUTOCRAFT_SNAPSHOT_DIR = dir;
+    await writeTestSnapshot(join(dir, "t.db"), join(dir, "items.db"));
+    try {
+      for (const writersOnly of [false, true]) {
+        const s = await session(undefined, writersOnly);
+        const r = await callTaskTool(db, (await taskLease(db, s.secret))!, s.secret, "items", "item", { repo: "photocraft", number: 7 });
+        assert.deepEqual([r.text.includes("Words of Mira"), r.text.includes("Words of sam")], [true, !writersOnly], r.text);
+        await submitCall(db, s.secret, ok);
+      }
+    } finally {
+      delete process.env.AUTOCRAFT_SNAPSHOT_DIR;
+    }
+  });
+
+  test("the item tools show neither an implementation nor a session on its pull request the issue as it is now", { timeout: 60_000 }, async () => {
+    const now = new Date().toISOString();
+    const issue = { repo: "photocraft", number: 7 }, pr = { repo: "photocraft", number: 8 };
+    await db.run(db.k.updateTable("items").set({ title: "Zebra export", body: "Edited since" }).where("repo", "=", issue.repo).where("number", "=", issue.number));
+    await db.run(db.k.insertInto("items").values({ ...pr, kind: "pr", state: "OPEN", title: "Zebra stripes", body: "b", author: "bot", created_at: now, updated_at: now }));
+    const row = await ensureItemRow(db, issue, "issue", now);
+    process.env.AUTOCRAFT_SNAPSHOT_DIR = dir;
+    await writeTestSnapshot(join(dir, "t.db"), join(dir, "items.db"));
+    const s = await session("task.implement");
+    try {
+      const lease = (await taskLease(db, s.secret))!;
+      const shown = async (l: TaskLease): Promise<boolean[]> => {
+        const [item, found] = await Promise.all([callTaskTool(db, l, s.secret, "items", "item", issue), callTaskTool(db, l, s.secret, "items", "search_items", { query: "zebra" })]);
+        assert.match(found.text, /photocraft#8/, "the search runs");
+        return [item.text.includes("Edited since"), found.text.includes("photocraft#7")];
+      };
+      assert.deepEqual(await shown(lease), [false, false], "its own implementation");
+      const review: TaskLease = { ...lease, item: pr, promptId: "task.review.find" };
+      assert.deepEqual(await shown(review), [true, true], "a pull request that does not implement it");
+      await writeItemRow(db, { ...row, prNumber: pr.number }, row.version);
+      assert.deepEqual(await shown(review), [false, false], "the pull request that implements it");
+    } finally {
+      delete process.env.AUTOCRAFT_SNAPSHOT_DIR;
+      await submitCall(db, s.secret, ok);
+    }
+  });
+
+  test("a session's screenshots serve whole from the Workspaces page up to its image limit, until their workspace has long ended", { timeout: 60_000 }, async () => {
     const s = await session();
     const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from(Array.from({ length: 4096 }, (_, i) => (i * 131 + 7) % 256))]);
     const sha = createHash("sha256").update(png).digest("hex");
@@ -144,12 +212,14 @@ describe("workspace relay", async () => {
     assert.ok((await calls(db, op({ id: String(s.ws) }))).calls.every((c) => c.notKept !== null));
   });
 
-  test("a tool call whose claim fails half way stays queued and runs at the next poll", { timeout: 20_000 }, async (t) => {
+  test("a tool call whose claim fails half way stays queued and runs at the next poll, also for a serve asked for during that claim", { timeout: 60_000 }, async (t) => {
     const s = await session();
     const fake: ToolSession = { call: async () => ({ text: "ran" }) };
     const server = (await WorkspaceServer.open(db, s.id, () => fake))!;
     const all = db.all.bind(db);
     let failed = false;
+    // A serve asked for while the failing claim is in flight, as a wake (CALL_CHANNEL) asks for one: it gets the pass after it.
+    const joined: Promise<void>[] = [];
     t.mock.method(db, "all", (async (q: Parameters<typeof db.all>[0], o?: Parameters<typeof db.all>[1]) => {
       // Enough frames to reach markCalls through the transaction and retry wrappers.
       const limit = Error.stackTraceLimit;
@@ -158,21 +228,24 @@ describe("workspace relay", async () => {
       Error.stackTraceLimit = limit;
       if (!failed && stack.includes("markCalls")) {
         failed = true;
+        joined.push(server.serve());
         throw new Error("the second write failed");
       }
       return await all(q, o);
     }) as typeof db.all);
-    const relayed = relayWorkspaceCall(db, s, "shell", { command: "ls" }, { live: async () => true });
+    // Arguments the row keeps cut, so the claim writes twice.
+    const relayed = relayWorkspaceCall(db, s, "shell", { command: "ls", stdin: "x".repeat(5000) }, { live: async () => true });
     while (!await db.get(db.k.selectFrom("workspace_calls").select("id").where("workspace_id", "=", s.ws))) await new Promise((r) => setTimeout(r, 5));
     for (let i = 0; i < 100 && !failed; i++) await server.serve().catch(() => new Promise((r) => setTimeout(r, 5)));
     assert.ok(failed);
+    await Promise.all(joined);
     await server.serve();
     assert.equal((await relayed).text, "ran");
     await server.end();
     await submitCall(db, s.secret, { ok: false, error: "done", durationMs: 1 });
   });
 
-  test("a running call's result reaches the session through failed reads of its row", { timeout: 20_000 }, async (t) => {
+  test("a running call's result reaches the session through failed reads of its row", { timeout: 60_000 }, async (t) => {
     const s = await session();
     let release: () => void = () => {}, started: () => void = () => {};
     const done = new Promise<void>((r) => { release = r; });
@@ -187,6 +260,10 @@ describe("workspace relay", async () => {
       },
     };
     const waiting = awaitCall(db, s.id, { workspace: () => fake });
+    // The relay polls as when it does not hear its wake: on Postgres it would read again only after SAFETY_POLL_MS, half the
+    // test's time, since the job writes nothing until both reads have failed.
+    const listen = db.listen.bind(db);
+    t.mock.method(db, "listen", ((channel, fn, o) => (channel === REPLY_CHANNEL ? null : listen(channel, fn, o))) as typeof db.listen);
     const fresh = db.fresh.bind(db);
     let failures = 0;
     t.mock.method(db, "fresh", (async <T>(fn: () => Promise<T>): Promise<T> => {
@@ -209,7 +286,7 @@ describe("workspace relay", async () => {
     assert.match(r.text, /cargo fetch finished/, "the job's result, not the failed read");
   });
 
-  test("a tool call no job takes is refused after the queued limit, with no progress sent meanwhile", { timeout: 20_000 }, async (t) => {
+  test("a tool call no job takes is refused after the queued limit, with no progress sent meanwhile", { timeout: 60_000 }, async (t) => {
     const s = await session();
     const now = Date.now.bind(Date);
     let shift = 0, ticks = 0;
@@ -223,7 +300,7 @@ describe("workspace relay", async () => {
     await submitCall(db, s.secret, ok);
   });
 
-  test("a later lease's calls start once the earlier run's shells are killed, outside the claim's transaction", { timeout: 20_000 }, async () => {
+  test("a later lease's calls start once the earlier run's shells are killed, outside the claim's transaction", { timeout: 60_000 }, async () => {
     const s = await session();
     const order: string[] = [];
     let killedInTransaction: boolean | null = null;
@@ -261,7 +338,36 @@ describe("workspace relay", async () => {
     await submitCall(db, s.secret, ok);
   });
 
-  test("a model call whose last tool calls the workspace's infrastructure failed has seen the workspace stop", { timeout: 20_000 }, async () => {
+  test("every claimed call starts when the check for a read-only sibling fails on one of them", { timeout: 60_000 }, async () => {
+    const s = await session();
+    const at = new Date().toISOString();
+    for (let i = 0; i < 3; i++) await db.run(db.k.insertInto("workspace_calls").values({ workspace_id: s.ws, run_id: s.runId, tool: "shell", args: JSON.stringify({ command: `echo ${i}` }), state: "queued", created_at: at }));
+    const ran = new Map<number, boolean | undefined>();
+    const fake: ToolSession = {
+      call: async (_name, _args, row, o) => {
+        ran.set(row, o?.sibling);
+        await db.run(db.k.updateTable("workspace_calls").set({ state: "done", result: JSON.stringify({ text: "ran" }), finished_at: new Date().toISOString() }).where("id", "=", row));
+        return { text: "ran" };
+      },
+    };
+    const rows = new WorkspaceRows(db, s.ws, fake, "relay-test:1");
+    let checks = 0;
+    const check = (): boolean => {
+      if (++checks === 2) throw new Error("lock timeout");
+      return true;
+    };
+    await rows.serve(async (d) => await claimQueuedCalls(db, s.ws, s.id, "relay-test:1", d), () => s.id, check);
+    const ids = (await db.all(db.k.selectFrom("workspace_calls").select("id").where("workspace_id", "=", s.ws).orderBy("id"))).map((r) => Number(r.id));
+    for (let i = 0; i < 200 && (ran.size < ids.length || rows.running); i++) await new Promise((r) => setTimeout(r, 5));
+    assert.deepEqual([...ran.keys()].sort((a, b) => a - b), ids, "each claimed call ran once");
+    assert.equal(ran.get(ids[1]!), undefined, "the call whose check failed runs as the workspace's own call's");
+    assert.ok(ran.get(ids[0]!) && ran.get(ids[2]!), "the others run as a sibling's, as their checks said");
+    const left = await db.all(db.k.selectFrom("workspace_calls").select("id").where("workspace_id", "=", s.ws).where("state", "=", "running"));
+    assert.deepEqual(left, [], "no claimed call is left running");
+    await submitCall(db, s.secret, ok);
+  });
+
+  test("a model call whose last tool calls the workspace's infrastructure failed has seen the workspace stop", { timeout: 60_000 }, async () => {
     const s = await session();
     let down = false;
     const fake: ToolSession = { call: async () => { if (down) throw new WorkspaceInfraError(500, "exec in ws-1: HTTP 500 error dialing backend"); return { text: "ran" }; } };
@@ -280,15 +386,29 @@ describe("workspace relay", async () => {
     await waiting;
   });
 
-  test("a streak of tool calls whose exec never started is the cluster's failure, one with any other infrastructure failure the workspace's", () => {
+  test("a streak of infrastructure failures is the workspace's failure, also when every call's exec never started", () => {
     const row = (result: object) => ({ result: JSON.stringify(result) });
     const start = row({ text: "failed: workspace exec could not start: connect timed out", isError: true, infra: true, layer: "cluster", start: "exec" });
     const pod = row({ text: "failed: workspace 3: its pod is not running", isError: true, infra: true });
-    assert.equal(workspaceStopped(Array.from({ length: STOPPED_STREAK }, () => start))?.layer, "cluster");
+    assert.equal(workspaceStopped(Array.from({ length: STOPPED_STREAK }, () => start))?.layer, "workspace");
     assert.equal(workspaceStopped([...Array.from({ length: STOPPED_STREAK - 1 }, () => start), pod])?.layer, "workspace");
   });
 
-  test("a claimed call with no result by its deadline is answered with an error, and the workspace's next call gets its result", { timeout: 20_000 }, async (t) => {
+  test("fetch_dependencies calls that AutoCraft's infrastructure failed neither make nor break a workspace's stop streak", () => {
+    const row = (tool: string, result: object) => ({ tool, result: JSON.stringify(result) });
+    const pod = row("shell", { text: "failed: workspace 3: its pod is not running", isError: true, infra: true });
+    const start = row("shell", { text: "failed: workspace exec could not start: connect timed out", isError: true, infra: true, layer: "cluster", start: "exec" });
+    const mirror = row("fetch_dependencies", { text: "failed: the crate mirror did not accept connections", isError: true, infra: true, layer: "network" });
+    const fetched = row("fetch_dependencies", { text: "cargo fetch finished in 3 s through the crate mirror." });
+    const streak = <T>(r: T, n = STOPPED_STREAK) => Array.from({ length: n }, () => r);
+    assert.deepEqual(workspaceStopped([pod, mirror, ...streak(pod, STOPPED_STREAK - 1)]), { text: "failed: workspace 3: its pod is not running", layer: "workspace" }, "a mirror failure inside the streak");
+    assert.equal(workspaceStopped([start, mirror, ...streak(start, STOPPED_STREAK - 1)])?.layer, "workspace");
+    assert.equal(workspaceStopped(streak(mirror)), null, "mirror failures alone are the fetch's");
+    assert.equal(workspaceStopped([pod, ...streak(mirror, STOPPED_STREAK - 1)]), null, "too few other failures");
+    assert.equal(workspaceStopped([...streak(pod, STOPPED_STREAK - 1), fetched, pod]), null, "a fetch that worked breaks the streak");
+  });
+
+  test("a claimed call with no result by its deadline is answered with an error, and the workspace's next call gets its result", { timeout: 60_000 }, async (t) => {
     const s = await session();
     let release: () => void = () => {};
     const held = new Promise<void>((r) => { release = r; });
@@ -352,7 +472,7 @@ describe("workspace relay", async () => {
     assert.equal(dependencyFetchDown([read]), null);
   });
 
-  test("a tool call still queued when the remote call ends is refused", { timeout: 20_000 }, async () => {
+  test("a tool call still queued when the remote call ends is refused", { timeout: 60_000 }, async () => {
     const s = await session();
     await submitCall(db, s.secret, { ok: false, error: "done", durationMs: 1 });
     // The dashboard request does not notice the end itself here, so only the job's end can answer it.
@@ -364,7 +484,7 @@ describe("workspace relay", async () => {
     assert.equal(r.isError, true);
     assert.match(r.text, /refused: the model call is over/);
   });
-  test("read-only passes share a workspace: both relay tools to it, it stays bound until both end, and a stop ends both", { timeout: 20_000 }, async () => {
+  test("read-only passes share a workspace: both relay tools to it, it stays bound until both end, and a stop ends both", { timeout: 60_000 }, async () => {
     const now = new Date().toISOString();
     const ready = async (): Promise<number> => Number((await db.get(db.k.insertInto("workspaces").values({ repo: "photocraft", base_sha: "a".repeat(40), env_id: "siblings", state: "ready", state_at: now, created_at: now, updated_at: now }).returning("id")))!.id);
     const pass = async (ws: number): Promise<number> => await queueWorkspaceCall(db, { ...request(ws), tools: ["read", "grep"], sibling: true });

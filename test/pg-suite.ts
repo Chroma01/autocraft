@@ -5,13 +5,15 @@
  * - The same resolved path gives the same database, so a test that reopens a file (or a child process given the path
  *   in AUTOCRAFT_DB) sees its data. `:memory:` always gives a new one.
  * - Each database is a copy of a template migrated to the app schema and triggers once per server and schema stamp
- *   (`t_tmpl_<stamp>`), so opening one costs a CREATE DATABASE, not a migration. The copy is of files (STRATEGY
+ *   (`t_tmpl_<stamp>_home`), so opening one costs a CREATE DATABASE, not a migration. The copy is of files (STRATEGY
  *   FILE_COPY), about a third of the cost of the default copy through the WAL.
  * - Names are `t_<run>_<key>`: the first process that opens one sets AUTOCRAFT_TEST_PG_RUN, children it spawns inherit
  *   it and share its databases, and that process drops all of the run's databases when it exits: its 'exit' handler runs
  *   test/pg-drop-run.ts with spawnSync. Not on 'beforeExit': that also fires whenever the event loop empties for a moment
  *   while a test waits (an unref'd timer beside a promise that holds no handle), and the test then goes on without them.
  * - The process's database role becomes "dashboard" (8 connections per handle), not the CLI's single connection.
+ * - The server ends no session for a transaction left idle: a loaded machine can stop a test process for longer than
+ *   production's limit of 10 s. A test of the limit sets its own (ConnectOptions.idleInTransactionMs).
  *
  * Tests that need SQLite itself skip here with `sqliteOnly(reason)` from test/test-db.ts. Code that opens SQLite without
  * connectDb (`connect()`, `new DatabaseSync`, `dbFor`) still gets SQLite.
@@ -19,7 +21,8 @@
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { join, resolve } from "node:path";
-import { setDbRole, setTestDbRedirect } from "../src/db/role.ts";
+import { setDbRole, setTestDbRedirect, setTestIdleInTransactionMs } from "../src/db/role.ts";
+import { TEST_OWNER } from "./helpers/test-owner.ts";
 
 const SERVER = process.env.AUTOCRAFT_TEST_PG_URL || undefined;
 
@@ -54,7 +57,9 @@ function templateDb(): Promise<string> {
     // Loaded with the first database: this module is in every process of the run, and the schema modules read environment
     // variables on import that a test file sets first, and take a second to load in a process that opens no database.
     const { migratePg, pgStamp } = await import("../src/db/pg-triggers.ts");
-    const name = `t_tmpl_${pgStamp()}`;
+    const { HOME_OWNER_KEY } = await import("../src/owners.ts");
+    // The name says what the template holds besides the schema, so one without its home owner row is never reused.
+    const name = `t_tmpl_${pgStamp()}_home`;
     await withClient(SERVER!, async (c) => {
       await c.query(`SELECT pg_advisory_lock(${TEMPLATE_LOCK})`);
       try {
@@ -62,7 +67,11 @@ function templateDb(): Promise<string> {
         const build = `${name}_build`;
         await c.query(`DROP DATABASE IF EXISTS ${build} WITH (FORCE)`);
         await c.query(`CREATE DATABASE ${build}`);
-        await withClient(urlOf(build), (b) => migratePg(b));
+        await withClient(urlOf(build), async (b) => {
+          await migratePg(b);
+          // An instance has a home owner; a test of one without deletes it.
+          await b.query("INSERT INTO settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = excluded.value", [HOME_OWNER_KEY, TEST_OWNER]);
+        });
         // The rename publishes it: other processes see either no template or a complete one.
         await c.query(`ALTER DATABASE ${build} RENAME TO ${name}`);
       } finally {
@@ -110,14 +119,33 @@ async function redirect(target: string): Promise<string> {
   return url;
 }
 
-/** How long the drop may take before the process gives up on it and fails. */
-const DROP_TIMEOUT_MS = 60_000;
+/**
+ * The most the drop may take before the process gives up on it and fails. Each DROP DATABASE waits for a checkpoint, which a
+ * server busy with the other files' databases can take seconds to finish. scripts/test.ts kills the whole file process, the drop
+ * included, once the file has run its timeout (default 10 minutes; it passes it as AUTOCRAFT_TEST_FILE_TIMEOUT, in minutes, 0
+ * for none), so the drop gets DROP_TIMEOUT_MS at most, and less when the file's tests used up part of the timeout: it ends
+ * DROP_MARGIN_MS before the kill, so a slow drop fails the file with its own message rather than as a hung file.
+ */
+const DROP_TIMEOUT_MS = 5 * 60_000;
+/** How long before the file timeout the drop is given up, for its message to be written first. */
+const DROP_MARGIN_MS = 10_000;
+/** The least a drop gets, however little of the file timeout is left. */
+const DROP_MIN_MS = 5_000;
+
+/** The time the drop may take: DROP_TIMEOUT_MS, or what is left of the file timeout (less the margin) when that is less. */
+function dropBudgetMs(): number {
+  const min = Number(process.env.AUTOCRAFT_TEST_FILE_TIMEOUT);
+  if (!(min > 0)) return DROP_TIMEOUT_MS;
+  // The file timeout counts from when scripts/test.ts first saw this process, a little after it started.
+  const left = min * 60_000 - process.uptime() * 1000 - DROP_MARGIN_MS;
+  return Math.min(DROP_TIMEOUT_MS, Math.max(DROP_MIN_MS, Math.floor(left)));
+}
 
 /**
  * Drops the run's databases from the owning process's 'exit' handler, in a child process it waits for. The child gets
  * neither the suite preload nor the run, so it opens nothing of its own; its stdout is not inherited, since a test file's
- * stdout carries node:test's reports to the runner. A drop that fails fails the process: the databases would fill the
- * server's tmpfs.
+ * stdout carries node:test's reports to the runner. A drop that fails or does not finish within dropBudgetMs() fails the
+ * process, with how long it ran and the child's stderr: the databases would fill the server's tmpfs.
  */
 function dropRunOnExit(): void {
   const preload = `--import=${join(import.meta.dirname, "suite-preload.ts")}`;
@@ -126,12 +154,15 @@ function dropRunOnExit(): void {
   const options = (env.NODE_OPTIONS ?? "").split(/\s+/).filter((o) => o && o !== preload).join(" ");
   if (options) env.NODE_OPTIONS = options;
   else delete env.NODE_OPTIONS;
+  const budget = dropBudgetMs();
+  const start = performance.now();
   const r = spawnSync(process.execPath, ["--no-warnings", join(import.meta.dirname, "pg-drop-run.ts"), run!], {
-    env, stdio: ["ignore", "ignore", "pipe"], encoding: "utf8", timeout: DROP_TIMEOUT_MS,
+    env, stdio: ["ignore", "ignore", "pipe"], encoding: "utf8", timeout: budget,
   });
   if (r.status === 0) return;
   const why = r.error ? r.error.message : r.signal ? `killed by ${r.signal}` : `exit code ${r.status}`;
-  process.stderr.write(`test/pg-suite.ts: dropping the databases of run ${run} failed (${why})${r.stderr ? `:\n${r.stderr}` : ""}\n`);
+  const took = `${((performance.now() - start) / 1000).toFixed(1)} s, at most ${(budget / 1000).toFixed(0)} s`;
+  process.stderr.write(`test/pg-suite.ts: dropping the databases of run ${run} failed (${why}, after ${took})${r.stderr ? `:\n${r.stderr}` : ""}\n`);
   process.exitCode = 1;
 }
 
@@ -140,4 +171,5 @@ export function install(): void {
   pgSuite = true;
   setDbRole("dashboard");
   setTestDbRedirect(redirect);
+  setTestIdleInTransactionMs(0);
 }

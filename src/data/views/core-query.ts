@@ -7,8 +7,8 @@ import type { Expression, SqlBool } from "kysely";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
-import { itemOfValue, KINDS, type ItemQuery, type QueryTerm, type StepValue } from "../../core/item-query.ts";
-import { ownedBy } from "../../owners.ts";
+import { itemOfValue, KINDS, updatedRange, type ItemQuery, type QueryTerm, type StepValue } from "../../core/item-query.ts";
+import { keyOfWritten, writtenRepo } from "../../owners.ts";
 import { heldExpr } from "../intake/fragments.ts";
 import { quietPrExpr } from "../security/fragments.ts";
 import { hasSecurityVerdict, isDuplicateClose } from "../triage/fragments.ts";
@@ -86,14 +86,14 @@ const hasLabel = (db: Db, eb: kx.AnyEb, names: string[]) =>
   eb.exists(kx.schemaEb(eb).selectFrom(kx.jsonEach(db, eb.fn.coalesce("x.labels", eb.val("[]")), "lb") as any).select(one(eb))
     .where(kx.inList(db, eb.fn("lower", ["lb.value"]), names.map((n) => n.toLowerCase()))));
 
-/** A comment on `x` by a maintainer of the repo: an owner, member or collaborator, or a dashboard operator or maintainer. */
+/** A comment on `x` by a maintainer of the repo: an owner, member or collaborator, or a dashboard operator or maintainer an operator added. */
 const maintainerReplied = (db: Db, eb: kx.AnyEb) => {
   const e = eb as any;
   return eb.exists(e.selectFrom("main.comments as c").select(one(eb)).whereRef("c.repo", "=", "x.repo").whereRef("c.number", "=", "x.number")
     .where("c.author", "is not", null).where((w: any) => w.not(kx.ciEq(db, "c.author", w.fn.coalesce("x.author", w.val("")))))
     .where((w: any) => w.or([
       w("c.author_association", "in", MAINTAINER_ASSOCIATIONS),
-      w.exists(w.selectFrom("main.access as a").select(one(w)).where(kx.ciEq(db, "a.login", "c.author")).where("a.role", "in", ["operator", "maintainer"])),
+      w.exists(w.selectFrom("main.access as a").select(one(w)).where(kx.ciEq(db, "a.login", "c.author")).where("a.role", "in", ["operator", "maintainer"]).where("a.source", "is", null)),
     ])));
 };
 
@@ -151,7 +151,7 @@ function stepExpr(eb: kx.AnyEb, v: StepValue): Expression<SqlBool> {
   switch (v) {
     case "implement": return liveTask(eb, ["implement"]);
     case "review": return liveTask(eb, ["review"], ["full", "issue", "investigate"]);
-    case "review-again": case "new-commits": return liveTask(eb, ["review"], ["delta", "final"]);
+    case "review-again": case "new-commits": return liveTask(eb, ["review"], ["delta", "final", "pre-merge", "fix-check"]);
     case "fix-up": return liveTask(eb, ["fix", "do"]);
     case "update": return liveTask(eb, ["update"]);
     case "fix-ci": return liveTask(eb, ["ci-fix", "conflict"]);
@@ -173,7 +173,8 @@ function termExpr(db: Db, eb: kx.AnyEb, r: QueryReader, t: QueryTerm): Expressio
     case "priority": return e("x.priority", "in", vs);
     case "size": return e("x.size", "in", vs);
     case "kind": return e("x.classified", "in", vs.map((v) => KINDS[v]!));
-    case "repo": return kx.inList(db, "x.repo", vs);
+    // `owner/name`, or a bare name of the home owner's repo (keyOfWritten): another owner's repo of that name matches nothing.
+    case "repo": return kx.inList(db, "x.repo", vs.map(keyOfWritten));
     case "author": return any(vs.map((v) => kx.ciEq(db, "x.author", eb.val(v))));
     case "area": {
       const named = vs.filter((v) => v !== "none");
@@ -195,11 +196,17 @@ function termExpr(db: Db, eb: kx.AnyEb, r: QueryReader, t: QueryTerm): Expressio
       const hours = Math.min(...vs.map((v) => Number.parseInt(v, 10)));
       return e.and([e("x.state", "in", UNMOVED_STATES), e("x.updated_at", "<", new Date(Date.now() - hours * 3_600_000).toISOString())]);
     }
+    // GitHub's last update, as ISO text in UTC: each value is a half-open range of days; an item never read from GitHub matches none.
+    case "updated": return any(vs.map((v) => {
+      const { gte, lt } = updatedRange(v);
+      return e.and([e("x.gh_updated", "is not", null), ...(gte ? [e("x.gh_updated", ">=", gte)] : []), ...(lt ? [e("x.gh_updated", "<", lt)] : [])]);
+    }));
     case "items": {
-      // A written owner must be the tracked repo's owner; an item of another owner's repo of the same name matches nothing.
+      // writtenRepo's rules: an item of another owner's repo of the same name, or a bare name of a non-home repo, matches nothing.
       const refs = vs.flatMap((v) => {
         const i = itemOfValue(v);
-        return i && (!i.owner || ownedBy(i.repo, i.owner)) ? [[i.repo, i.number] as const] : [];
+        const repo = i && writtenRepo(i.owner, i.repo);
+        return i && repo ? [[repo, i.number] as const] : [];
       });
       return kx.refIn(db, "x", refs);
     }
@@ -258,12 +265,16 @@ export function coreConds(db: Db, eb: kx.AnyEb, r: QueryReader, q: Pick<ItemQuer
   return out;
 }
 
-/** The order of `sort` on `x`, then repo and number, so pages never overlap. `updated` is the latest state change of the row. */
+/**
+ * The order of `sort` on `x`, then repo and number, so pages never overlap. `updated` is the latest state change of the row,
+ * `activity` GitHub's last update of the item.
+ */
 export function coreOrder(b: any, sort: ItemQuery["sort"]): any {
   const dir = sort.asc ? "asc" : "desc";
   const nz = (c: string) => (eb: any) => eb.fn.coalesce(c, eb.val(""));
   switch (sort.by) {
     case "created": b = b.orderBy(nz("x.gh_created"), dir); break;
+    case "activity": b = b.orderBy(nz("x.gh_updated"), dir); break;
     case "comments": b = b.orderBy((eb: any) => eb(eb.ref("x.comments"), "+", eb.ref("x.reactions")), dir).orderBy("x.updated_at", "desc"); break;
     case "discord": b = b.orderBy("x.discord", dir).orderBy("x.updated_at", "desc"); break;
     case "priority": b = b.orderBy("x.weight", dir).orderBy((eb: any) => eb.fn.coalesce("x.score", eb.lit(-1)), dir).orderBy("x.updated_at", "desc"); break;

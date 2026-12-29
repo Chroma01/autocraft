@@ -4,8 +4,9 @@ import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
-import { loadPermissionDenials } from "../access/index.ts";
-import { loadTrackedRepos } from "../control/index.ts";
+import { loadPermissionDenials, type Denial } from "../access/index.ts";
+import { loadTrackedRepos, setting, SETTINGS } from "../control/index.ts";
+import { REVIEW_WINDOW_MS, unfinishedReview } from "../discord/reviews.ts";
 import { loadStartedWork } from "../control/started.ts";
 import { loadQueue } from "./calls-read.ts";
 import { ASK_PROMPT, FIX_RED_MAIN_KEY, FIX_RED_MAIN_REPOS_KEY, TASK_PROMPT_LIKE, onInteractiveSlots } from "./calls-shared.ts";
@@ -19,8 +20,8 @@ import type { LoginLeases, LowerLogin, RunnerSnapshot, StartedWork, SweepState, 
 /** The reads of other modules the snapshot embeds; tests may pass fixed answers in their place. */
 export type SnapshotDeps = {
   started: (db: Db, now: number) => Promise<{ live: { repo: string; number: number; goal: string; startedBy: string; approvedBy: string | null; state: string }[]; prs: { repo: string; pr: number; startedBy: string; approvedBy: string | null }[] }>;
-  /** Non-write permission checks of every login with a live runner credential, by "login\nrepo", with when each was checked. */
-  denials: (db: Db, logins: { runners: true }, now: number) => Promise<Map<string, { checkedAt: string }>>;
+  /** The pairs of every login with a live runner credential that may not write, by "login\nrepo" (access Denial). */
+  denials: (db: Db, logins: { runners: true }, now: number) => Promise<Map<string, Denial>>;
 };
 const REAL: SnapshotDeps = { started: loadStartedWork, denials: loadPermissionDenials };
 
@@ -42,22 +43,53 @@ export function loadRunnerSnapshot(db: Db, now: number, deps?: SnapshotDeps): Pr
 
 async function readSnapshot(db: Db, now: number, deps: SnapshotDeps): Promise<RunnerSnapshot> {
   const q = queryDb(db);
+  const cols = snapshotColumns(db, now);
+  const [creds, settingRows, cooled, leases, marks, started, denials, codex] = await db.together(() => Promise.all([
+    q.all(cols.creds), q.all(cols.userSettings), q.all(cols.cooled), q.all(cols.leases), q.all(cols.marks),
+    deps.started(db, now),
+    deps.denials(db, { runners: true }, now),
+    setting(db, SETTINGS.codexWorkspaces.name),
+  ]));
+  return snapshotFrom({ creds, userSettings: settingRows, cooled, leases, marks }, now, startedOf(started), denials, SETTINGS.codexWorkspaces.read(codex));
+}
+
+/** The queries of the snapshot's own rows, for a statement that reads them beside its own (`kx.readColumns`); snapshotFrom maps them. */
+export function snapshotColumns(db: Db, now: number) {
+  const k = queryDb(db).k;
   const iso = new Date(now).toISOString();
-  const [creds, settingRows, cooled, leases, started, denials] = await db.together(() => Promise.all([
-    q.all(runnerCredentials(db, now).orderBy("t.id")),
-    q.all(q.k.selectFrom("main.user_settings").select(["login", "key", "value"]).where(kx.inList(db, "key", USER_SETTING_KEYS))
-      .where("login", "in", (eb) => eb.selectFrom("main.mcp_tokens").select("login").where("kind", "=", "runner").where("expires_at", ">", iso))),
-    q.all(q.k.selectFrom("main.remote_runner_cooloffs").select(["token_id", "until", "reason"]).where("until", ">", now)),
-    q.all(q.k.selectFrom(kx.indexedBy(db, "main.remote_calls", "remote_calls_leased", "c"))
+  const windowStart = new Date(now - REVIEW_WINDOW_MS).toISOString();
+  return {
+    creds: runnerCredentials(db, now).orderBy("t.id"),
+    userSettings: k.selectFrom("main.user_settings").select(["login", "key", "value"]).where(kx.inList(db, "key", USER_SETTING_KEYS))
+      .where("login", "in", (eb) => eb.selectFrom("main.mcp_tokens").select("login").where("kind", "=", "runner").where("expires_at", ">", iso)),
+    cooled: k.selectFrom("main.remote_runner_cooloffs").select(["token_id", "until", "reason"]).where("until", ">", now),
+    // The review-channel marks (src/remote/restricted.ts) of the items whose review is queued or running, the only ones the routing
+    // and the restricted claim read, each with whether its start counts toward the daily limit and how many of its poster's starts in
+    // the window count (ReviewChannelMark). Marks of finished reviews older than the window are pruned (pruneReviewStarts).
+    marks: k.selectFrom("main.review_channel_items as m").select((eb) => {
+      const start = () => eb.selectFrom("main.discord_review_starts as s").where("s.repo", "=", eb.ref("m.repo")).where("s.number", "=", eb.ref("m.number")).where("s.at", "=", eb.ref("m.at"));
+      return ["m.repo", "m.number", "m.login", "m.at", start().select((e) => e.fn.min<number>("s.shared").as("x")).as("counted"),
+        eb.selectFrom("main.discord_review_starts as u").select((e) => e.fn.countAll<number>().as("n")).where("u.shared", "=", 1).where("u.at", ">", windowStart)
+          .where("u.author", "in", start().select("s.author")).as("used")];
+    }).where((eb) => unfinishedReview(eb, "m")),
+    leases: k.selectFrom(kx.indexedBy(db, "main.remote_calls", "remote_calls_leased", "c"))
       .select((eb) => ["c.token_id", "c.user_login", "c.own_lane", eb.fn.countAll<number>().as("n"), eb.fn.max<number | null>("c.heartbeat_at").as("beat"),
         eb.fn.coalesce(eb.fn.sum<number>(eb.case().when(onInteractiveSlots(db, eb, "c")).then(1).else(0).end()), eb.lit(0)).as("interactive"),
         eb.fn.coalesce(eb.fn.sum<number>(eb.case().when("c.for_login", "is not", null).then(1).else(0).end()), eb.lit(0)).as("bound"),
         eb.fn.coalesce(eb.fn.sum<number>(eb.case().when(eb.or([eb("c.prompt_id", "like", TASK_PROMPT_LIKE), eb("c.prompt_id", "=", ASK_PROMPT)])).then(1).else(0).end()), eb.lit(0)).as("asks"),
         eb.fn.coalesce(eb.fn.sum<number>(eb.case().when(eb.and([eb("c.for_login", "is", null), eb("c.fallback_login", "is", null), eb.not(onInteractiveSlots(db, eb, "c"))])).then(1).else(0).end()), eb.lit(0)).as("yielding")])
-      .where("c.state", "=", kx.literal("leased")).groupBy(["c.token_id", "c.user_login", "c.own_lane"])),
-    deps.started(db, now),
-    deps.denials(db, { runners: true }, now),
-  ]));
+      .where("c.state", "=", kx.literal("leased")).groupBy(["c.token_id", "c.user_login", "c.own_lane"]),
+  };
+}
+
+type SnapshotRows = { [K in Exclude<keyof ReturnType<typeof snapshotColumns>, "marks">]: readonly Record<string, unknown>[] } & { marks?: readonly Record<string, unknown>[] | null };
+
+/** The snapshot of snapshotColumns' rows, the started work, the denials (`deps.denials`' map) and the setting `codex_workspaces` read with them. Pure. */
+export function snapshotFrom(rows: SnapshotRows, now: number, started: StartedWork, denials: ReadonlyMap<string, unknown>, codexWorkspaces: boolean): RunnerSnapshot {
+  type Cred = Parameters<typeof runnerRowOf>[0];
+  type Lease = { token_id: number | null; user_login: string | null; own_lane: number; n: number; beat: number | null; interactive: number; bound: number; asks: number; yielding: number };
+  const creds = rows.creds as unknown as Cred[], leases = rows.leases as unknown as Lease[];
+  const cooled = rows.cooled as unknown as { token_id: number; until: number; reason: string | null }[];
   const logins = [...new Set(creds.map((r) => r.login))];
 
   const perToken = new Map<number, { leased: number; own: number; yielding: number; beat: number | null }>();
@@ -83,15 +115,20 @@ async function readSnapshot(db: Db, now: number, deps: SnapshotDeps): Promise<Ru
       leasedByLogin.set(key, u);
     }
   }
-  const runners = creds.map((c) => {
+  const all = creds.map((c) => {
     const row = runnerRowOf(c);
     const t = perToken.get(row.tokenId);
     return { ...row, leased: t?.leased ?? 0, yielding: t?.yielding ?? 0, ownLaneLeased: t?.own ?? 0, beatAt: t?.beat ?? null };
   });
+  // Restricted Task Runners stay out of `runners`: only their own route (src/runner/core-route.ts restrictedRoute) and claim read them.
+  const runners = all.filter((r) => !r.restricted), restricted = all.filter((r) => r.restricted);
+  const marks = (rows.marks ?? []) as unknown as { repo: string; number: number | string; login: string; at: string; counted: number | string | null; used: number | string | null }[];
   return {
-    at: now, runners, settings: settingsByLogin(settingRows, logins),
+    at: now, runners, ...(restricted.length && { restricted }),
+    ...(marks.length && { reviewMarks: new Map(marks.map((m) => [`${m.repo}#${Number(m.number)}`, { login: m.login, at: m.at, counted: m.counted === null || Number(m.counted) === 1, used: Number(m.used ?? 0) }] as const)) }),
+    settings: settingsByLogin(rows.userSettings as never, logins),
     cooled: new Map(cooled.map((c) => [Number(c.token_id), { until: new Date(Number(c.until)).toISOString(), reason: c.reason ?? DROP_REASON }] as const)),
-    denied: new Set(denials.keys()), leasedByLogin, started: startedOf(started),
+    denied: new Set(denials.keys()), leasedByLogin, started, codexWorkspaces,
   };
 }
 
@@ -156,10 +193,13 @@ async function readTakerSignature(db: Db, now: number, deps: SnapshotDeps): Prom
     }
     return `${me}=${[...repos].sort().join(",")}`;
   });
-  // The takers' oldest cached denial: the signature changes when it expires, and not for a login that takes nothing now.
+  // The takers' oldest cached denial and the pairs an operator lowered: the signature changes when the denial expires or a limit is
+  // set or lifted, and not for a login that takes nothing now.
   const taking = new Set(takers.map((t) => t.login.toLowerCase()));
-  const oldest = [...denials].filter(([key]) => taking.has(key.slice(0, key.indexOf("\n")))).map(([, d]) => d.checkedAt).sort()[0];
-  const s = filtered.length ? `${sig.s}|items:${filtered.join(";")}` : sig.s;
+  const theirs = [...denials].filter(([key]) => taking.has(key.slice(0, key.indexOf("\n"))));
+  const oldest = theirs.flatMap(([, d]) => d.checkedAt ?? []).sort()[0];
+  const lowered = theirs.flatMap(([key, d]) => (d.checkedAt === null ? [key.replace("\n", "/")] : [])).sort();
+  const s = `${sig.s}${filtered.length ? `|items:${filtered.join(";")}` : ""}${lowered.length ? `|lowered:${lowered.join(",")}` : ""}`;
   return oldest ? `${s}|${oldest}` : s;
 }
 

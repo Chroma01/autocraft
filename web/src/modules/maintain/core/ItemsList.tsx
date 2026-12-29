@@ -23,16 +23,17 @@ import { ItemRef } from "../../../ui/molecules/ItemRef";
 import { SearchField } from "../../../ui/molecules/SearchField";
 import { Segmented } from "../../../ui/molecules/Segmented";
 import { useUser } from "../../../shell/UserContext";
-import { githubItemUrl } from "../../../lib/links";
+import { githubItemUrl, repoLabel } from "../../../lib/links";
 import { openKey } from "./itemsUrl";
 import { TextButton } from "../../../ui/atoms/TextButton";
 import { RequestBox } from "./RequestBox";
 import { RowFacts, Who } from "./RowFacts";
 import { labelText } from "./StateLine";
+import { holdsCredentials } from "../../../registry/permissions";
 
 const STATUSES: ViewLabel[] = ["Needs answer", "Working", "Waiting", "Waiting for author", "Not started", "On hold", "Backlog", "Merged", "Closed"];
 const SORT_OPTIONS: [string, string][] = [
-  ["updated", "Recently changed"], ["created", "Newest"], ["created-asc", "Oldest"], ["comments", "Most discussed"], ["priority", "Priority"], ["discord", "Discord mentions"],
+  ["updated", "Recently changed"], ["activity", "Recently updated on GitHub"], ["created", "Newest"], ["created-asc", "Oldest"], ["comments", "Most discussed"], ["priority", "Priority"], ["discord", "Discord mentions"],
 ];
 const githubState = (r: ItemsRow) => (r.label === "Merged" ? "merged" : r.label === "Closed" ? "closed" : "open") as "open" | "merged" | "closed";
 
@@ -136,7 +137,7 @@ export type ItemsListProps = {
 export function ItemsList({ open, compact, hrefOf, onMove, onFull, onClose }: ItemsListProps) {
   const [params, setParams] = useSearchParams();
   const user = useUser();
-  const staff = user.role !== "viewer";
+  const staff = holdsCredentials(user);
   const home = staff ? DEFAULT_QUERY : VIEWER_QUERY;
   const label = (params.get("label") as ViewLabel | null) ?? undefined;
   const q = params.get("q") ?? home;
@@ -286,7 +287,7 @@ export function ItemsList({ open, compact, hrefOf, onMove, onFull, onClose }: It
                 return (
                   <li key={k} className={cn("relative flex items-start gap-3 px-4 py-2.5 hover:bg-ink/[0.03]", on && "bg-accent/10 shadow-[inset_3px_0_0_rgb(var(--st-accent-rgb))]")}>
                     {staff && (
-                      <input type="checkbox" aria-label={t("Select {item}", { item: `${r.item.repo}#${r.item.number}` })} checked={picked.has(k)} onChange={() => toggle(k)}
+                      <input type="checkbox" aria-label={t("Select {item}", { item: `${repoLabel(r.item.repo)}#${r.item.number}` })} checked={picked.has(k)} onChange={() => toggle(k)}
                         className="relative z-10 mt-1 size-4 shrink-0 max-md:size-5" />
                     )}
                     <div className="flex min-w-0 flex-1 flex-col gap-1">
@@ -295,7 +296,7 @@ export function ItemsList({ open, compact, hrefOf, onMove, onFull, onClose }: It
                     </div>
                     {!compact && (
                       <div className="relative z-10 flex shrink-0 flex-col items-end gap-1.5 pt-0.5 text-xs text-ink/70">
-                        <GithubButton href={r.url ?? githubItemUrl(r.item.repo, r.item.number, r.kind)} label={t("Open {item} on GitHub", { item: `${r.item.repo}#${r.item.number}` })} />
+                        <GithubButton href={r.url ?? githubItemUrl(r.item.repo, r.item.number, r.kind)} label={t("Open {item} on GitHub", { item: `${repoLabel(r.item.repo)}#${r.item.number}` })} />
                         <Who r={r} />
                       </div>
                     )}
@@ -318,7 +319,7 @@ export function ItemsList({ open, compact, hrefOf, onMove, onFull, onClose }: It
             <TextButton onClick={() => setPicked(new Set())}>{t("Clear")}</TextButton>
           </div>
           <RequestBox items={chosen} label={t("Command for the selected items")} placeholder={t("merge, review, hold, backlog")} onDone={() => refetch()}
-            quick={[{ text: "review", label: t("Review all") }, { text: "merge", label: t("Merge all") }]} />
+            quick={[{ text: "review", label: t("Review all") }, { text: "merge", label: t("Merge all"), confirm: chosen.length === 1 ? t("Merge 1 item") : t("Merge {n} items", { n: chosen.length }) }]} />
         </section>
       )}
     </div>

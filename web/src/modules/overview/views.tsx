@@ -4,9 +4,11 @@
 import type { ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { t, tk } from "../../../../src/i18n/index.ts";
+import { TRAIN_NAME } from "../../../../src/core/scope.ts";
 import { useQuery } from "../../api/client";
 import type { OverviewCount, OverviewOldest, OverviewRebuildReason, OverviewResponse, OverviewSlots, OverviewWaitKind } from "../../api/v2";
 import { num, span } from "../../lib/format";
+import { harnessLabel } from "../../lib/modelLabel";
 import type { ViewProps } from "../../registry/types";
 import { Pending } from "../../ui/atoms/Pending";
 import { TimeAgo } from "../../ui/atoms/TimeAgo";
@@ -14,6 +16,7 @@ import { Block } from "../../ui/molecules/Block";
 import { ItemRef } from "../../ui/molecules/ItemRef";
 import { Page } from "../../ui/organisms/Page";
 import { Columns, type Column } from "../progress/charts";
+import { repoLabel } from "../../lib/links";
 
 const POLL_MS = 15_000;
 const OURS = "var(--st-c1)";
@@ -96,7 +99,7 @@ function Capacity({ c }: { c: OverviewResponse["capacity"] }) {
           <Sub>{t("By model family")}</Sub>
           <Facts>
             {c.families.map((f) => (
-              <Row key={f.harness} label={`${f.harness} · ${t("{n} Task Runners", { n: f.runners })}`} sub={t("{now} in use now · {h} last hour · {d} last 24 hours", { now: num(f.busy), h: avg(f.avg1h), d: avg(f.avg24h) })}>
+              <Row key={f.harness} label={`${harnessLabel(f.harness)} · ${t("{n} Task Runners", { n: f.runners })}`} sub={t("{now} in use now · {h} last hour · {d} last 24 hours", { now: num(f.busy), h: avg(f.avg1h), d: avg(f.avg24h) })}>
                 <span className="num font-semibold">{t("{n} slots", { n: num(f.total) })}</span>
               </Row>
             ))}
@@ -186,7 +189,7 @@ function Trains({ trains, waitMinutes }: { trains: OverviewResponse["train"]; wa
       {trains.length === 0 && <Note>{t("Nothing is queued to merge.")}</Note>}
       {trains.map((r) => (
         <div key={r.repo} className="mb-4 last:mb-0">
-          <Sub>{r.repo}</Sub>
+          <Sub>{repoLabel(r.repo)}</Sub>
           <Facts>
             <Row label={t("PRs queued")}><N c={{ n: r.queued, link: r.link }} what={t("PRs queued in {repo}", { repo: r.repo })} /></Row>
             <Row label={t("Cars in CI")} sub={r.minutesLeft !== null ? t("about {m} minutes of CI left", { m: r.minutesLeft }) : undefined}>
@@ -245,12 +248,12 @@ function Queues({ q }: { q: OverviewResponse["queues"] }) {
           {q.failedJobs.map((j) => <Row key={j.step} label={<span className="code">{j.step}</span>}><N c={{ n: j.n, link: j.link }} what={t("failed {step} jobs", { step: j.step })} /></Row>)}
         </Facts>
       )}
-      <Sub>{t("Tripped breakers")}</Sub>
+      <Sub>{t("{train} off", { train: TRAIN_NAME })}</Sub>
       {q.breakers.length === 0 ? <Note>{t("None.")}</Note> : (
         <ul className="flex flex-col gap-1 text-sm">
           {q.breakers.map((b) => (
             <li key={b.key}>
-              <Link to={b.link} className="code text-accent-ink underline-offset-2 hover:underline">{b.key}</Link> <TimeAgo iso={b.since} className="text-ink/60" />
+              <Link to={b.link} className="code text-accent-ink underline-offset-2 hover:underline">{b.key.startsWith("merge:") ? b.key.slice("merge:".length) : b.key}</Link> <TimeAgo iso={b.since} className="text-ink/60" />
               {b.reason && <div className="text-xs text-ink/60">{b.reason}</div>}
             </li>
           ))}

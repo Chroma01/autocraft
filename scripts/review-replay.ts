@@ -15,7 +15,8 @@
 // the instance's database) for what only the instance knows: who started or approved the item, its owner statements, its
 // repo's guidance and prompt edits, AutoCraft's own logins (whose comments the review leaves out) and the maintainers.
 // `--item-state` also takes its parts and open question, which are usually what earlier reviews left. `--variant` sets
-// review_variant (src/task/review/variant.ts) after the facts' settings, so the review runs that variant.
+// review_variant (src/task/review/variant.ts) after the facts' settings, so the review runs that variant; a value that names
+// no variant is refused before the run starts.
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
@@ -52,7 +53,10 @@ const must = (cmd: string, args: string[], o: { input?: string; timeoutMs?: numb
 // ---- the run's directories and environment, set before any AutoCraft module reads them ------------------------------------
 
 const ROOT = join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "review-replay");
-const live = JSON.parse(must("gh", ["api", `repos/${owner}/${name}/pulls/${number}`, "--jq", "{head: .head.sha, base: .base.sha, baseRef: .base.ref}"])) as { head: string; base: string; baseRef: string };
+const live = JSON.parse(must("gh", ["api", `repos/${owner}/${name}/pulls/${number}`, "--jq", "{head: .head.sha, base: .base.sha, baseRef: .base.ref, state: .state}"])) as { head: string; base: string; baseRef: string; state: string };
+// What an earlier head's diff is against: the given base; else, for an open PR, the base branch as it is now; else the base commit GitHub stored, since
+// the base branch may hold a closed PR's head by now and give an empty diff.
+const diffBase = a.base ?? (live.state === "open" ? live.baseRef : live.base);
 const head = a.head ?? live.head;
 if (!SHA.test(head)) throw new Error(`--head must be a full commit sha, not ${head}`);
 const runId = `${name}-${number}-${head.slice(0, 8)}-${new Date().toISOString().replace(/[-:]/g, "").slice(0, 15)}`;
@@ -104,7 +108,7 @@ const [
   { connectDb }, { queryDb }, { reloadRepoOwners }, { Client, ONE_QUERY, writeItemNode }, { writeSetting }, { createEnv }, { createWorkspace, execWs, moveWorkspace },
   { sourceArchive }, { workspaceEnv }, { POD_UID }, { WS_POD_PATH }, { WorkspaceSession, WORKSPACE_SERVER }, { addWorkspaceCalls }, { callTaskTool, TASK_TOOLS },
   { mcpReply }, { acceptsEvents, progressTokenOf, toolWaiter }, { writeSnapshot, snapshotFile }, { updateSession }, session, { workspaceCallBundle },
-  { reviewKind }, { reviewContext, reviewContextDeps }, { placeInputs, PR_DIFF_PATH }, { InfraError }, { cachedDiff }, helperModule,
+  { reviewKind }, { reviewContext, reviewContextDeps }, { placeInputs, PR_DIFF_PATH }, { InfraError }, { cachedDiff }, helper, { variantOf },
 ] = await Promise.all([
   import("../src/db/open.ts"), import("../src/db/query-db.ts"), import("../src/repos.ts"), import("../src/mirror.ts"), import("../src/data/control/index.ts"),
   import("../src/build/envs.ts"), import("../src/build/workspaces.ts"), import("../src/build/workspace-launch.ts"), import("../src/build/workspace-pods.ts"),
@@ -112,8 +116,16 @@ const [
   import("../src/remote/tools.ts"), import("../src/dash/mcp/index.ts"), import("../src/dash/mcp/progress.ts"), import("../src/itemtools/snapshot.ts"),
   import("../src/data/task/index.ts"), import("../src/task/session.ts"), import("../src/build/workspace-call.ts"), import("../src/task/kinds/review.ts"),
   import("../src/task/review/context.ts"), import("../src/task/workspace.ts"), import("../src/effects/infra.ts"), import("../src/task/review/diff.ts"),
-  import("../worker/autocraft.mjs"),
+  import("../worker/autocraft.mjs"), import("../src/task/review/variant.ts"),
 ]);
+// The review falls back to auto on a value that names no variant; an eval run must not, so a bad --variant stops here.
+if (a.variant !== undefined) {
+  const v = variantOf(a.variant);
+  if ("error" in v) {
+    console.error(`--variant: ${v.error}\n${usage}`);
+    process.exit(2);
+  }
+}
 type Task = import("../src/task/contract.ts").Task;
 type TaskRun = import("../src/task/contract.ts").TaskRun;
 type RunEnd = import("../src/task/contract.ts").RunEnd;
@@ -125,23 +137,8 @@ type ExecResult = import("../src/build/kube-api.ts").ExecResult;
 type KPod = import("../src/build/kube-api.ts").KPod;
 type WorkspaceToolResult = import("../src/build/workspace-tools.ts").WorkspaceToolResult;
 
-/** The Task Runner helper's parts the replay runs, as the helper's JSDoc declares them loosely. */
+/** The bundle fields the turns below read. */
 type Bundle = { callId: number; tier: string; mcpServers: string[]; keepSession: boolean; resume?: { parentCallId: number }; timeoutSeconds: number; capSeconds?: number };
-type Reply = { ok: boolean; text: string; error?: string; subtype?: string; costUsd?: number; usage?: unknown; turns?: number; sessionId?: string; model?: string };
-type Harnessed = { code: number | null; stdout: string; stamps: string[]; stderr: string; timedOut: boolean; unexpected?: string; limit?: "idle" | "cap"; lastText?: string };
-type Adapter = {
-  defaultTiers: Record<string, string>;
-  detect(cfg: unknown): { bin: string | null; version: string | null };
-  tokenFor(cfg: unknown, timeoutSeconds: number): { token: string } | { problem: string };
-  command(t: object): { cmd: string; args: string[]; env: Record<string, string> };
-  parse(stdout: string, model: string): Reply;
-  tools(stdout: string, stamps: string[]): unknown[];
-};
-const helper = helperModule as unknown as {
-  loadConfig(): { tiers?: Record<string, string> } & Record<string, unknown>; claudeAdapter: Adapter; HELPER_VERSION: string; capOf(b: Bundle): number;
-  harness(c: object, b: object, beat: null, signal: AbortSignal | undefined, adapter: Adapter, root: string, live: null): Promise<Harnessed>;
-  mcpConfig(server: string, names: string[], secret: string): object;
-};
 
 // ---- facts -------------------------------------------------------------------------------------------------------------
 
@@ -268,7 +265,7 @@ const workspace: import("../src/task/workspace.ts").WorkspaceDeps = {
     await moveWorkspace(db2, workspaceId, ["requested"], "seeding", { pod });
     log(`starting the workspace container ${CONTAINER}`);
     startContainer(pod);
-    const src = await sourceArchive(name, at, 2 * 1024 ** 3);
+    const src = await sourceArchive(db2, name, at, 2 * 1024 ** 3);
     const r = await execWs(db2, api, workspaceId, ["untar"], { tool: "seed", args: { repo: name, sha: at, bytes: src.bytes }, stdin: src.open(), timeoutMs: 600_000 });
     const commit = r.header?.kind === "ok" ? r.header.fields[0] : undefined;
     if (!commit || !SHA.test(commit)) throw new InfraError("workspace", `ws untar: ${r.error ?? JSON.stringify(r.header)} ${r.stderr}`);
@@ -333,8 +330,9 @@ const mcpUrl = `http://127.0.0.1:${(mcp.address() as { port: number }).port}`;
 
 const cfg = helper.loadConfig();
 const adapter = helper.claudeAdapter;
-const bin = adapter.detect(cfg).bin;
-if (!bin) throw new Error("claude is not installed where the Task Runner finds it");
+const need = <T>(v: T | null | undefined, problem: string): T => { if (v === null || v === undefined) throw new Error(problem); return v; };
+const bin = need(adapter.detect(cfg).bin, "claude is not installed where the Task Runner finds it");
+const tokenFor = need(adapter.tokenFor, "the Claude adapter reads no login"), toolsOf = need(adapter.tools, "the Claude adapter reads no tool uses");
 const harnessSessions = new Map<number, { dir: string; sessionId: string }>();
 type TurnRecord = {
   callId: number; prompt: string; resumed: boolean; model: string; startedAt: string; ms: number; ok: boolean; text: string; error?: string;
@@ -349,17 +347,18 @@ async function turn(o: TurnRequest): Promise<TurnReply> {
   const p = await session.itemSessionPrompt(o.db, o.task, o.as);
   const { bundle } = workspaceCallBundle(await session.turnCallRequest(o.db, p, o, o.resume));
   const b = { ...bundle, callId: ++callsMade } as Bundle & typeof bundle;
-  const model = ({ ...adapter.defaultTiers, ...cfg.tiers } as Record<string, string>)[b.tier]!;
+  const model = adapter.models(cfg)[b.tier];
+  if (!model) throw new Error(`no model for the ${b.tier} tier`);
   system ??= p.system;
   callArgs = (bundle.hints.claude?.args ?? []) as string[];
   callMeta = { promptId: p.id, promptVersion: p.version, askedModel: p.model, model, effort: p.effort, tier: b.tier, servers: b.mcpServers, capSeconds: b.capSeconds, idleSeconds: (bundle as { idleSeconds?: number }).idleSeconds, maxTurns: (bundle as { maxTurns?: number }).maxTurns };
   // The helper takes no call that would outlast its login. The replay shortens the cap down to 30 min; a login with less room
   // than that waits up to 40 min for its refresh (claude refreshes it in its last minutes).
-  for (const until = Date.now() + 40 * 60_000; "problem" in adapter.tokenFor(cfg, 1800) && Date.now() < until;) await new Promise((r) => setTimeout(r, 30_000));
-  let tok = adapter.tokenFor(cfg, helper.capOf(b));
+  for (const until = Date.now() + 40 * 60_000; "problem" in tokenFor(cfg, 1800) && Date.now() < until;) await new Promise((r) => setTimeout(r, 30_000));
+  let tok = tokenFor(cfg, helper.capOf(b));
   for (const cap of [3600, 2700, 1800]) {
     if (!("problem" in tok) || cap >= helper.capOf(b)) continue;
-    const shorter = adapter.tokenFor(cfg, cap);
+    const shorter = tokenFor(cfg, cap);
     if ("problem" in shorter) continue;
     gaps.push(`Turn ${b.callId} ran with a ${cap / 60} min cap instead of ${helper.capOf(b) / 60} min: the Task Runner's Claude login expires before the longer cap.`);
     b.capSeconds = cap;
@@ -386,7 +385,7 @@ async function turn(o: TurnRequest): Promise<TurnReply> {
   const stopped = r.limit ?? (reply.subtype === "error_max_turns" ? "turns" : undefined);
   turnsDone.push({
     callId: b.callId, prompt: o.prompt, resumed: !!parent, model: reply.model ?? model, startedAt: new Date(started).toISOString(), ms: Date.now() - started, ok: reply.ok, text: reply.text,
-    ...(reply.error && { error: reply.error }), costUsd: reply.costUsd ?? null, usage: reply.usage, harnessTurns: reply.turns, ...(stopped && { stopped }), tools: adapter.tools(r.stdout, r.stamps), transcript,
+    ...(reply.error && { error: reply.error }), costUsd: reply.costUsd ?? null, usage: reply.usage, harnessTurns: reply.turns, ...(stopped && { stopped }), tools: toolsOf(r.stdout, r.stamps), transcript,
   });
   log(`turn ${b.callId}: ${reply.ok ? "replied" : `failed (${stopped ?? reply.error ?? r.unexpected ?? "no result"})`} after ${Math.round((Date.now() - started) / 1000)} s, $${(reply.costUsd ?? 0).toFixed(2)}`);
   if (r.unexpected) throw new InfraError("call", `call ${b.callId} failed: ${r.unexpected}`);
@@ -404,13 +403,13 @@ const task: Task = {
   state: "running", outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: at, endedAt: null,
 };
 const run: TaskRun = { id: 1, taskId: 1, try: 1, runner: { login: "replay", helper: helper.HELPER_VERSION }, callId: null, workspaceId: null, claimedAt: at, endedAt: null, end: null, gate: [], turns: 0, cost: 0, transcript: null };
-// A head that is no longer the PR's: its diff against the base the PR has now (production reads it only at the live head).
-const prDiff = head === live.head ? undefined : async () => await cachedDiff(name, number, head, async () => {
-  const base = a.base ?? live.base;
-  const r = sh("gh", ["api", "-H", "Accept: application/vnd.github.diff", `repos/${owner}/${name}/compare/${base}...${head}`], { timeoutMs: 120_000 });
+// A head that is no longer the PR's: its diff against its merge base with the base branch as it is now for an open PR, as production reads a
+// PR's diff (only at the live head), and against the base commit GitHub stored for a PR that is closed (diffBase).
+const prDiff = head === live.head ? undefined : async () => await cachedDiff(name, number, head, diffBase, async () => {
+  const r = sh("gh", ["api", "-H", "Accept: application/vnd.github.diff", `repos/${owner}/${name}/compare/${diffBase}...${head}`], { timeoutMs: 120_000 });
   return r.code === 0 ? { ok: true, text: r.out } : { ok: false, tooLarge: /too_large|406/.test(r.err), error: r.err.trim().slice(0, 300) };
 });
-if (prDiff) gaps.push(`The head is not the PR's current head (${live.head.slice(0, 8)}): its diff is compared against ${a.base ? "the given base" : "the PR's current base"} ${(a.base ?? live.base).slice(0, 8)}, and the discussion is read as it is now.`);
+if (prDiff) gaps.push(`The head is not the PR's current head (${live.head.slice(0, 8)}): its diff is compared against ${a.base ? `the given base ${a.base.slice(0, 8)}` : live.state === "open" ? `its merge base with ${live.baseRef} as it is now` : `the PR's stored base ${live.base.slice(0, 8)}, the PR being closed`}, and the discussion is read as it is now.`);
 const kind = { ...reviewKind, context: (d: Parameters<typeof reviewContext>[0], t: Task) => reviewContext(d, t, { ...reviewContextDeps, ...(facts && { upstreams: async () => facts.upstreams }) }) };
 const deps: import("../src/task/session.ts").SessionDeps = {
   turn, workspace, taskState: async () => "running",
@@ -419,7 +418,7 @@ const deps: import("../src/task/session.ts").SessionDeps = {
     ownerStatements: async () => facts?.ownerStatements ?? [],
     parts: async () => (a["item-state"] ? facts?.parts ?? [] : []),
     question: async () => (a["item-state"] ? facts?.question ?? null : null),
-    reference: () => false,
+    reference: async () => false,
     quiet: async () => false,
     ...(prDiff && { prDiff }),
   },

@@ -9,17 +9,18 @@ import { addLogin, setWorkspaces } from "../src/access.ts";
 import { AgentWorkspaceServer, BUILD_LOG_DIR, BUILD_TOOL, SETUP_TOOL } from "../src/build/agent-workspaces.ts";
 import { createEnv } from "../src/build/envs.ts";
 import type { KubeApi } from "../src/build/kube-api.ts";
-import { MAX_PATCH_BYTES } from "../src/build/tasks.ts";
 import { getWorkspace, moveWorkspace } from "../src/build/workspaces.ts";
 import type { WorkspaceToolResult } from "../src/build/workspace-tools.ts";
 import { YIELD_IDLE_MS } from "../src/build/workspace-idle.ts";
 import { IDLE_PARK_MS } from "../src/build/workspace-launch.ts";
+import { STDIN_MAX_BYTES } from "../src/build/workspace-tool-specs.ts";
 import { handleMcp, type McpEnv } from "../src/dash/mcp/index.ts";
-import { createToken, loadToken } from "../src/dash/mcp/tokens.ts";
+import { createToken, isRestricted, loadToken } from "../src/dash/mcp/tokens.ts";
 import { connect } from "../src/db.ts";
 import { WORKSPACES_OFF_DONE, workspacesOffSqlite } from "../src/db/workspaces-off.ts";
 import type { Role } from "../src/dash/types.ts";
 import { OPERATOR, world, type World } from "./world-db.ts";
+import { grantWrite } from "./helpers/writers.ts";
 
 const MAIN = "a".repeat(40);
 let current: World | null = null;
@@ -34,7 +35,7 @@ async function fresh(k8s = true): Promise<World> {
 }
 
 const envOf = (w: World, role: Role, login = role === "operator" ? OPERATOR : "maint", canWrite = true, canAnswer = true, mayUseWorkspaces = true): McpEnv => ({
-  db: w.db, baseUrl: null, credential: "connector", canAnswer, mayUseWorkspaces, expensive: () => 0,
+  db: w.db, baseUrl: null, credential: "connector", canAnswer, mayUseWorkspaces, expensive: () => 0, commandItems: () => 0,
   user: async () => ({ login, role, canWrite: async () => canWrite, canRead: async () => true }),
 });
 
@@ -143,7 +144,9 @@ test("an operator's limit for one login caps that login's live workspaces and na
   const w = await fresh(false);
   await createEnv(w.db, { id: "pods", label: "Pods", kind: "kubernetes", slots: 2, settings: { workspaceSlots: 40 } }, OPERATOR);
   await addLogin(w.db, OPERATOR, "maint", "maintainer", null);
+  await grantWrite(w.db, "maint");
   await addLogin(w.db, OPERATOR, "other", "maintainer", null);
+  await grantWrite(w.db, "other");
   const maint = envOf(w, "maintainer"), other = envOf(w, "maintainer", "other"), op = envOf(w, "operator");
   const stored = async () => (await w.db.get(w.db.k.selectFrom("access").select(["agent_workspaces_max", "agent_build_slots_max"]).where("login", "=", "maint")))!;
   const audits = async () => (await w.db.all(w.db.k.selectFrom("audit").select("login").where("action", "=", "access-agent-limits"))).length;
@@ -295,15 +298,20 @@ test("agents' workspaces take at most half of an environment's workspace slots o
   assert.equal((await open("eve")).isError, false, "a closed workspace gives its place back");
 });
 
-test("a patch that is over 1 MiB once its final newline is added is refused at once", async () => {
+test("a patch over the limit once its final newline is added is refused at once, and one at the limit reaches git apply whole", async () => {
   const w = await fresh();
   const maint = envOf(w, "maintainer");
   const head = "diff --git a/x b/x\n";
-  const full = head + " ".repeat(MAX_PATCH_BYTES - head.length);
+  const full = head + " ".repeat(STDIN_MAX_BYTES - head.length);
   const r = await call(maint, "workspace_open", { repo: "app", patch: full });
   assert.equal(r.isError, true);
-  assert.match(r.text, /larger than 1 MiB/);
-  assert.equal((await call(maint, "workspace_open", { repo: "app", patch: full.slice(0, -1) })).isError, false);
+  assert.match(r.text, new RegExp(`larger than ${STDIN_MAX_BYTES / 1024 ** 2} MiB`));
+  const ws = (await json(maint, "workspace_open", { repo: "app", patch: full.slice(0, -1) })).id;
+  const { server, ran } = fakeServer(w);
+  await server.serve();
+  await settle(server);
+  assert.equal(ran[0]!.args.stdin, `${full.slice(0, -1)}\n`, "the setup gives git apply the whole patch");
+  assert.equal((await json(maint, "workspace_status", { workspace: ws })).patch, "applied");
 });
 
 test("workspace_status says when a resume rebuilt the workspace and lost changes", async () => {
@@ -514,6 +522,54 @@ test("a resumed build line without a recorded call reattaches its start row, or 
   assert.match(b.text, /1\. failed \(exit 2\)/);
 });
 
+test("a resumed build line counts its wait and run time from when its start call returned, not from its start row's start", async () => {
+  const w = await fresh();
+  const maint = envOf(w, "maintainer");
+  const ws = (await json(maint, "workspace_open", { repo: "app" })).id;
+  // The start rows were made 10 minutes ago, and their start calls returned seconds ago (they waited for the workspace to resume).
+  const rowAt = new Date(Date.now() - 10 * 60_000).toISOString();
+  const calledAt = new Date(Date.now() - 5_000).toISOString();
+  const insert = async (v: { tool: string; args: string; n?: number; parent_id?: number }): Promise<number> => Number((await w.db.get(w.db.k.insertInto("workspace_calls").values({ workspace_id: ws, state: "running", created_at: rowAt, started_at: rowAt, agent_login: "maint", ...v }).returning("id")))!.id);
+  // Two builds an earlier runner left with line 1 running on a recorded call.
+  const seed = async (command: string, n: number): Promise<{ build: number; start: number }> => {
+    const build = await insert({ tool: BUILD_TOOL, args: JSON.stringify({ steps: [command], step_minutes: 60, files: [], log_lines: 0 }) });
+    const dir = `${BUILD_LOG_DIR}/${build}`;
+    const start = await insert({ tool: "shell", n, parent_id: build, args: JSON.stringify({ command: `mkdir -p '${dir}' && bash -c '${command}' > '${dir}/line-1.log' 2>&1`, background: true }) });
+    const progress = { startedAt: rowAt, phase: "lines", lines: [{ line: 1, command, state: "running", exitCode: null, seconds: null, call: start, calledAt, log: `${dir}/line-1.log` }] };
+    await w.db.run(w.db.k.updateTable("workspace_calls").set({ progress: JSON.stringify(progress) }).where("id", "=", build));
+    return { build, start };
+  };
+  const a = await seed("cargo build", 7);
+  const b = await seed("cargo test", 8);
+  let looksA = 0;
+  const server = new AgentWorkspaceServer(w.db, null, () => {}, () => ({
+    whenReady: async () => {},
+    call: async (tool: string, args: any, row: number) => {
+      let res: WorkspaceToolResult;
+      // A waits in line once, then is found killed; B is found timed out at once.
+      if (tool === "shell_status" && args.id === a.start) {
+        res = ++looksA === 1
+          ? { text: "waiting for an agent build slot: 1st in line; 8 of 8 in use (bob 8); the command has not started" }
+          : { text: "killed after 3.0 s, 0 bytes of output in all\n(no new output)" };
+      } else if (tool === "shell_status" && args.id === b.start) res = { text: "timed out after 4.0 s, 0 bytes of output in all\n(no new output)" };
+      else throw new Error(`unexpected ${tool}`);
+      await w.db.run(w.db.k.updateTable("workspace_calls").set({ state: "done", result: JSON.stringify(res), finished_at: new Date().toISOString() }).where("id", "=", row));
+      return res;
+    },
+  }));
+  await server.recover();
+  await settle(server);
+  const ra = (await call(maint, "workspace_result", { workspace: ws, call: a.build, wait_sec: 5 })).text;
+  const waited = /1\. killed, (\d+) s, waited (\d+) s for an agent build slot: cargo build/.exec(ra);
+  assert.ok(waited, ra);
+  assert.equal(Number(waited[1]), 3, `the run time is the pod's, not the time since the start row: ${ra}`);
+  assert.ok(Number(waited[2]) < 60, `the wait leaves out the time before the start call returned: ${ra}`);
+  const rb = (await call(maint, "workspace_result", { workspace: ws, call: b.build, wait_sec: 5 })).text;
+  const ran = /1\. timed out, (\d+) s: cargo test/.exec(rb);
+  assert.ok(ran, rb);
+  assert.equal(Number(ran[1]), 4, `the run time is the pod's, not the time since the start row: ${rb}`);
+});
+
 test("a build line waiting for an agent build slot names the wait in its progress and result, and its time limit counts from its start", async () => {
   const w = await fresh();
   const maint = envOf(w, "maintainer");
@@ -594,10 +650,15 @@ test("workspace_queue shows each user's workspaces and builds, the slots and the
 test("maintainers have the workspaces permission by default; turning it off closes the login's workspaces and refuses their queued calls, and on gives it back", async () => {
   const w = await fresh();
   await addLogin(w.db, OPERATOR, "maint", "maintainer", null);
+  await grantWrite(w.db, "maint");
   await addLogin(w.db, OPERATOR, "viewer1", "viewer", null);
-  const may = async (login: string) => (await loadToken(w.db, (await createToken(w.db, login, "t", { canAnswer: true })).token))!.mayUseWorkspaces;
+  const may = async (login: string) => {
+    const caller = await loadToken(w.db, (await createToken(w.db, login, "t", { canAnswer: true })).token);
+    assert.ok(caller && !isRestricted(caller), "a connector token loads as an MCP caller");
+    return caller.mayUseWorkspaces;
+  };
   assert.equal(await may("maint"), true, "a maintainer without a grant has it by default");
-  assert.equal(await may("viewer1"), false, "a viewer does not");
+  assert.equal(await loadToken(w.db, (await createToken(w.db, "viewer1", "t", { canAnswer: true })).token), null, "a viewer holds no credentials, so their token is no MCP caller");
   const maint = envOf(w, "maintainer", "maint", true, true, await may("maint"));
   const ws = (await json(maint, "workspace_open", { repo: "app" })).id;
   const mine = (await json(envOf(w, "operator"), "workspace_open", { repo: "app" })).id;

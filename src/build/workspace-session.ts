@@ -6,7 +6,7 @@
 import { createHash } from "node:crypto";
 import type { Db } from "../db/index.ts";
 import { tierOfModel } from "../remote/mode.ts";
-import { noOwnRunnerReason, ownTaker } from "../remote/takers.ts";
+import { noOwnTaker } from "../remote/takers.ts";
 import { awaitCall, type Outcome } from "../remote/calls.ts";
 import { finishCallRun } from "../agents/runs.ts";
 import { addSession, claimSession, loadSessions, loadWorkspaceCallSince, moveWorkspaces, patchSessions, sweepSessions as sweepRows } from "../data/build/index.ts";
@@ -16,11 +16,13 @@ import type { Params, StepContext } from "../runner/steps.ts";
 import { BuildError } from "./envs.ts";
 import { assertFence } from "../db/fence.ts";
 import { guardedApi, inClusterApi } from "./kube-api.ts";
+import { kubeletMarker } from "./lost-nodes.ts";
 import { queueWorkspaceCall } from "./workspace-call.ts";
 import { READY_LIMIT_MS, SEED_LIMIT_MS } from "./workspace-launch.ts";
 import { availableToolchains, repoToolchain } from "./toolchain-choice.ts";
 import { OWN_CALLS, WORKSPACE_SERVER } from "./workspace-tools.ts";
 import { cleanOutput, createWorkspace, endWorkspace, execWs, getWorkspace, LIVE_STATES, refuseWarmWriter, resumeWorkspace, type WorkspaceStateName } from "./workspaces.ts";
+import { shownRepo } from "../owners.ts";
 
 export const TRY_STEP = "workspace-try";
 export const TRY_PROMPT_ID = "workspace.try";
@@ -70,15 +72,15 @@ export type TryRequest = {
 
 /** Checks and records a try session; returns its id. The caller queues the `workspace-try` job with `{repo, session}`. */
 export async function requestTrySession(db: Db, r: TryRequest): Promise<number> {
-  if (!(await loadTrackedRepos(db, [r.repo])).has(r.repo)) throw new BuildError(400, `${r.repo} is not a tracked repo`);
+  if (!(await loadTrackedRepos(db, [r.repo])).has(r.repo)) throw new BuildError(400, `${shownRepo(r.repo)} is not a tracked repo`);
   if (!GITHUB_LOGIN.test(r.forLogin)) throw new BuildError(400, "--for must be a GitHub login");
   if (!SHA.test(r.baseSha)) throw new BuildError(400, "the base must be a full 40-character commit sha");
   if (!Number.isInteger(r.item) || r.item < 1) throw new BuildError(400, "the item must be an issue or PR number");
   if (!(await loadItems(db, [{ repo: r.repo, number: r.item }], "ref")).size) throw new BuildError(404, `${r.repo}#${r.item} is not in the mirror`);
   // Checked at the request: a call bound to this user that none of their runners may take would wait queued for ever.
   // Only their runners count, whatever their My repos say (the call is bound to them).
-  if (!await ownTaker(db, r.forLogin, { prompt_id: TRY_PROMPT_ID, repos: [r.repo], tier: IMPLEMENT_TIER }))
-    throw new BuildError(409, noOwnRunnerReason(r.forLogin));
+  const noTaker = await noOwnTaker(db, r.forLogin, { prompt_id: TRY_PROMPT_ID, repos: [r.repo], tier: IMPLEMENT_TIER, workspace: true });
+  if (noTaker !== null) throw new BuildError(409, noTaker);
   const bytes = Buffer.byteLength(r.prompt, "utf8");
   if (!r.prompt.trim()) throw new BuildError(400, "the prompt is empty");
   if (bytes > TRY_PROMPT_MAX_BYTES) throw new BuildError(400, `the prompt is ${bytes} bytes; at most ${TRY_PROMPT_MAX_BYTES}`);
@@ -258,7 +260,7 @@ const DIFF_SCRIPT = `git -C /work/src diff --stat "$1" && git -C /work/src ls-fi
 
 /** Logs the session's change against the base commit (tracked and new files) and returns the stat's last line, or null. */
 async function logDiffStat(ctx: StepContext, wsId: number): Promise<string | null> {
-  const cluster = inClusterApi();
+  const cluster = inClusterApi({ onKubeletUnreachable: kubeletMarker(ctx.db) });
   if (!cluster) {
     ctx.log("diff stat: this runner is not in the cluster, so it cannot reach the workspace");
     return null;

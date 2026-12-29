@@ -1,11 +1,13 @@
-// CI and merge state of PR heads: one GraphQL query per chunk of PRs, stored in pr_checks.
-import { CHECKS_PER_QUERY, MERGE_CHECK_NAME } from "../item/contract.ts";
+// CI and merge state of PR heads: one GraphQL query per chunk of PRs, sized by the repo's checks per head, stored in pr_checks.
+import { CHECKS_PER_QUERY, MERGE_CHECK_NAME, type ItemEvent } from "../item/contract.ts";
 import { emitChecks } from "../mirror-events.ts";
-import { ownerOf } from "../owners.ts";
-import type { Querier } from "../mirror.ts";
-import { overallsAt, type Suite } from "../merge/ci-approval.ts";
+import { ghRepo } from "../owners.ts";
+import { optionalChecks } from "../optional-checks.ts";
+import { Transient, type Querier } from "../mirror.ts";
+import { isRateLimited } from "./unsent.ts";
+import { overallsFrom, type Suite } from "../merge/ci-approval.ts";
 import type { Db } from "../db/index.ts";
-import { loadPrHeadFailures, loadRunApprovals, recordRuns } from "../data/merge/index.ts";
+import { loadPrHeadFailuresMany, loadRunApprovals, loadRunsBefore, recordRuns } from "../data/merge/index.ts";
 import { learnFlakes, passedChecks, passedSince, testsOf } from "../merge/flakes.ts";
 import { githubIdentity } from "../github/identity.ts";
 import { listItems, loadChecks, saveChecks as saveCheckRows, SAVE_CHECKS_ROWS } from "../data/mirror/index.ts";
@@ -13,6 +15,48 @@ import { listItems, loadChecks, saveChecks as saveCheckRows, SAVE_CHECKS_ROWS } 
 export { CHECKS_PER_QUERY };
 /** Check contexts read per PR head: a reading with this many may lack some. */
 const CONTEXTS_READ = 100;
+/** Workflow runs' check suites read per PR head, the newest: a reading with this many may lack some. */
+const SUITES_READ = 20;
+
+/**
+ * Check contexts one checks query should read at most. GitHub gives up on a query after about 10 s; a context costs about 3 ms,
+ * and each PR's merge state about 125 ms, so this many keeps a query of a repo with many checks per head near 5 s.
+ */
+const CONTEXTS_PER_QUERY = 1_000;
+const MIN_CHECKS_PER_QUERY = 5;
+/** Contexts per head assumed for a repo no read has measured yet: a repo with many checks per head is not asked for 40 PRs at once. */
+const UNMEASURED_CONTEXTS = 50;
+/** Per database (one in a server, one per test world), the contexts per head each repo's recent reads returned. */
+const contextsPerHead = new WeakMap<Db, Map<string, number>>();
+const measuredOf = (db: Db): Map<string, number> => {
+  let m = contextsPerHead.get(db);
+  if (!m) contextsPerHead.set(db, (m = new Map()));
+  return m;
+};
+
+/** PRs of `repo` per checks query: as many as keep a query near CONTEXTS_PER_QUERY contexts, between MIN_CHECKS_PER_QUERY and CHECKS_PER_QUERY. */
+export function checksPerQuery(db: Db, repo: string): number {
+  const per = measuredOf(db).get(repo) ?? UNMEASURED_CONTEXTS;
+  return Math.min(CHECKS_PER_QUERY, Math.max(MIN_CHECKS_PER_QUERY, Math.floor(CONTEXTS_PER_QUERY / Math.max(per, 1))));
+}
+
+/**
+ * Learns the contexts per head of `repo` from a read: the most any head carried. A read of fresh heads, whose checks have not all
+ * registered yet, lowers the figure by at most a quarter, so one such read does not send the next query back to the size that timed out.
+ */
+export function learnContexts(db: Db, repo: string, rows: readonly PrChecks[]): void {
+  if (!rows.length) return;
+  const most = Math.min(CONTEXTS_READ, Math.max(...rows.map((r) => r.checks.length)));
+  const m = measuredOf(db);
+  const before = m.get(repo);
+  m.set(repo, before === undefined ? most : Math.max(most, before - Math.ceil(before / 4)));
+}
+
+/** A checks query of `repo` that GitHub gave up on at least halves the repo's next queries, down to MIN_CHECKS_PER_QUERY PRs. */
+export function checksQueryTimedOut(db: Db, repo: string): void {
+  const m = measuredOf(db);
+  m.set(repo, Math.min(CONTEXTS_PER_QUERY / MIN_CHECKS_PER_QUERY, Math.max(UNMEASURED_CONTEXTS, 2 * (m.get(repo) ?? UNMEASURED_CONTEXTS))));
+}
 
 export type CheckState = "success" | "failure" | "pending" | "skipped";
 export type Overall = "success" | "failure" | "pending" | "none";
@@ -22,7 +66,9 @@ export type Overall = "success" | "failure" | "pending" | "none";
  * startup_failure, stale, action_required) and its workflow run's id, so a reader can tell a time-out or cancel from a
  * failure and rerun that run. A pending one keeps whether it started (`running`: a check run in progress, or a status whose
  * service reported it pending), waits for a deployment environment's approval (`waiting`) or is queued (`queued`), and a
- * pending check run its workflow run's id. A pending check stored before `status` was read has none.
+ * pending check run its workflow run's id. A skipped one (not a neutral one) keeps its workflow run's id, which says a workflow
+ * ran at the head and skipped the job, only while no workflow run at the head is unfinished or failed and the
+ * reading holds every run and check (parseChecks). A pending check stored before `status` was read has none.
  */
 export type StoredCheck = { name: string; state: CheckState; conclusion?: string; run?: number; status?: "queued" | "running" | "waiting" };
 
@@ -42,7 +88,7 @@ export function prChecksFields(numbers: number[]): string {
     pr${n}: pullRequest(number: ${n}) {
       number state isDraft headRefOid mergeable mergeStateStatus maintainerCanModify isCrossRepository
       commits(last: 1) { nodes { commit { oid
-        checkSuites(last: 20, filterBy: { appId: 15368 }) { nodes { status conclusion workflowRun { databaseId event workflow { name } } } }
+        checkSuites(last: ${SUITES_READ}, filterBy: { appId: 15368 }) { nodes { status conclusion workflowRun { databaseId event workflow { name } } } }
         statusCheckRollup { contexts(first: ${CONTEXTS_READ}) { nodes {
         __typename
         ... on CheckRun { name status conclusion checkSuite { workflowRun { databaseId } } }
@@ -59,6 +105,32 @@ export function checksQuery(numbers: number[]): string {
 }`;
 }
 
+/** PR heads per heads query: four scalar fields each, so a car of any size takes one or two queries. */
+const HEADS_PER_QUERY = 100;
+
+export function headsQuery(numbers: number[]): string {
+  return `query($owner: String!, $name: String!) {
+  rateLimit { cost remaining resetAt }
+  repository(owner: $owner, name: $name) {${numbers.map((n) => `
+    pr${n}: pullRequest(number: ${n}) { number state isDraft headRefOid }`).join("")}
+  }
+}`;
+}
+
+export type PrHead = { number: number; state: string; is_draft: boolean; head_oid: string };
+
+/** The state, draft flag and head of PRs `numbers` of `repo`, without their checks; PRs GitHub returns as null are left out. Nothing is stored. */
+export async function readHeads(client: Querier, repo: string, numbers: readonly number[]): Promise<PrHead[]> {
+  const out: PrHead[] = [];
+  for (let i = 0; i < numbers.length; i += HEADS_PER_QUERY) {
+    const data = await client.query(headsQuery(numbers.slice(i, i + HEADS_PER_QUERY)), { ...ghRepo(repo) });
+    for (const node of Object.values((data as { repository: Record<string, { number?: number; state: string; isDraft?: boolean; headRefOid: string } | null> }).repository ?? {})) {
+      if (node && typeof node.number === "number") out.push({ number: node.number, state: node.state, is_draft: !!node.isDraft, head_oid: node.headRefOid });
+    }
+  }
+  return out;
+}
+
 export type Ctx = { __typename?: string; name?: string; status?: string; conclusion?: string | null; context?: string; state?: string; checkSuite?: { workflowRun?: { databaseId?: number | null } | null } | null };
 
 /** AutoCraft's own "AutoCraft merge" check run (src/merge/check.ts): it says where the item is in the merge queue, never what CI found. */
@@ -70,8 +142,10 @@ export function storedCheck(c: Ctx): StoredCheck {
   const out: StoredCheck = { name: c.name ?? c.context ?? "?", state };
   if (c.__typename === "StatusContext") return state === "pending" ? { ...out, status: "running" } : out;
   if (state === "pending") out.status = c.status === "IN_PROGRESS" ? "running" : c.status === "WAITING" ? "waiting" : "queued";
-  else if (state !== "failure") return out;
-  else if (c.conclusion) out.conclusion = c.conclusion.toLowerCase();
+  else if (state === "success") return out;
+  // A neutral check is stored as skipped too, but only a job the workflow skipped says the head was left to its car.
+  else if (state === "skipped" && c.conclusion !== "SKIPPED") return out;
+  else if (state === "failure" && c.conclusion) out.conclusion = c.conclusion.toLowerCase();
   const run = c.checkSuite?.workflowRun?.databaseId;
   if (typeof run === "number") out.run = run;
   return out;
@@ -134,6 +208,12 @@ function suitesOf(node: PrNode): Suite[] {
   return out;
 }
 
+/**
+ * Conclusions of a workflow run that did not work out. Such a run can have no job, so no check shows it (a startup failure). A
+ * cancelled run is not one: a newer run of its concurrency group replaces it, and its cancelled jobs are failed checks of their own.
+ */
+const FAILED_RUN: ReadonlySet<string> = new Set(["FAILURE", "STARTUP_FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "STALE"]);
+
 /** Parses the repository object of a checks query; PRs that GitHub returned as null are left out. */
 export function parseChecks(repo: string, repository: Record<string, PrNode | null>): PrChecks[] {
   const out: PrChecks[] = [];
@@ -141,10 +221,18 @@ export function parseChecks(repo: string, repository: Record<string, PrNode | nu
     if (!node || typeof node.number !== "number") continue;
     const head = headCommit(node);
     const ctx = head?.statusCheckRollup?.contexts?.nodes ?? [];
-    const checks = ctx.filter((c) => c && !ownMergeCheck(c)).map(storedCheck);
     const suites = suitesOf(node);
     // Checks read for another commit, or workflow runs not yet finished at the head, are not "no CI": wait for them.
     const unsettled = !head || suites.some((x) => x.status !== "" && x.status !== "COMPLETED");
+    // A skipped job says the workflows left the head to its car only once every run ended and none failed, also after the settle
+    // bound dropped a stuck check. A full reading may lack the run or check that failed.
+    const whole = ctx.length < CONTEXTS_READ && (head?.checkSuites?.nodes ?? []).length < SUITES_READ;
+    const skipsCount = whole && !unsettled && !suites.some((x) => FAILED_RUN.has(x.conclusion ?? ""));
+    const checks = ctx.filter((c) => c && !ownMergeCheck(c)).map(storedCheck).map((c) => {
+      if (c.state !== "skipped" || skipsCount) return c;
+      const { run: _run, ...rest } = c;
+      return rest;
+    });
     const overall = overallOf(checks.map((c) => c.state));
     out.push({
       repo, number: node.number, head_oid: node.headRefOid, state: node.state, is_draft: !!node.isDraft,
@@ -160,9 +248,10 @@ export function parseChecks(repo: string, repository: Record<string, PrNode | nu
  * Stores checks rows and what follows from them (approvable runs). Each part reads its
  * rows in one query per batch and writes in multi-row statements: on Postgres every statement is a network round trip.
  * `checks-changed` goes only for PRs whose stored reading changed (readingsOf), in the same write: the CI read polls every
- * PR waiting on its checks each minute, and a reading that repeats the stored one gives the reducer nothing new.
+ * PR waiting on its checks each minute, and a reading that repeats the stored one gives the reducer nothing new. `more`: events of
+ * the same reading, sent with them, so the reducer takes each PR's in one step.
  */
-export async function saveChecks(db: Db, rows: PrChecks[], at = new Date().toISOString()): Promise<void> {
+export async function saveChecks(db: Db, rows: PrChecks[], at = new Date().toISOString(), more: readonly ItemEvent[] = []): Promise<void> {
   // A PR read twice keeps its last reading: a multi-row upsert cannot touch one row twice.
   rows = [...new Map(rows.map((r) => [`${r.repo}#${r.number}`, r])).values()];
   if (!rows.length) return;
@@ -171,19 +260,22 @@ export async function saveChecks(db: Db, rows: PrChecks[], at = new Date().toISO
   const recheckDenied = await githubIdentity(db) === "box";
   let before = new Map<string, Reading>();
   await db.write(async () => {
-    before = await readingsOf(db, keys);
+    const [was, runs] = await db.together(() => Promise.all([readingsOf(db, keys), loadRunsBefore(db, rows)]));
+    before = was;
+    // A reading stored meanwhile by a read that began after this one stays.
+    rows = rows.filter((r) => !((was.get(`${r.repo}#${r.number}`)?.fetchedAt ?? "") > at));
     await saveCheckRows(db, rows.map((r) => ({
       repo: r.repo, number: r.number, head_oid: r.head_oid, state: r.state, is_draft: r.is_draft ? 1 : 0, overall: r.overall, checks: JSON.stringify(r.checks),
       mergeable: r.mergeable, merge_state: r.merge_state ?? null, maintainer_can_modify: r.maintainer_can_modify ? 1 : 0, fetched_at: at,
       ci_started_at: ciStartedAt(r, before.get(`${r.repo}#${r.number}`), at),
     })), at);
     // Under the box identity no event says its permissions changed: a refused approval is tried again once a sync reads other waiting runs.
-    await recordRuns(db, rows, at, { recheckDenied });
+    await recordRuns(db, rows, at, { recheckDenied, before: runs });
     const after = await readingsOf(db, keys);
     // A rerun marked after the read before this one (markChecksRerun) is settled by this read, even when the reading repeats.
     const reran = (k: string): boolean => { const b = before.get(k); return !!b?.rerunAt && !!b.fetchedAt && b.rerunAt >= b.fetchedAt; };
     const changed = rows.filter((r) => { const k = `${r.repo}#${r.number}`; return before.get(k)?.sig !== after.get(k)?.sig || reran(k); });
-    await emitChecks(db, changed.map((r) => ({ repo: r.repo, number: r.number, head_oid: r.head_oid, overall: r.overall, checks: JSON.stringify(r.checks), mergeable: r.mergeable, merge_state: r.merge_state ?? null, read_at: at })));
+    await emitChecks(db, changed.map((r) => ({ repo: r.repo, number: r.number, head_oid: r.head_oid, overall: r.overall, checks: JSON.stringify(r.checks), mergeable: r.mergeable, merge_state: r.merge_state ?? null, read_at: at })), more);
   });
   await learnFlakesAfterRerun(db, rows, before, at);
 }
@@ -194,16 +286,22 @@ export async function saveChecks(db: Db, rows: PrChecks[], at = new Date().toISO
  * (src/merge/flakes.ts). Only checks that turn passed in this reading count, so a repeated reading learns nothing.
  */
 async function learnFlakesAfterRerun(db: Db, rows: PrChecks[], before: ReadonlyMap<string, Reading>, at: string): Promise<void> {
+  const reran: { repo: string; head: string; rerunAt: string; turned: Set<string> }[] = [];
   for (const r of rows) {
     const b = before.get(`${r.repo}#${r.number}`);
     if (!b?.rerunAt || b.head !== r.head_oid) continue;
     const was = passedChecks(b.checks);
     const turned = new Set([...passedChecks(r.checks)].filter((n) => !was.has(n)));
-    if (!turned.size) continue;
-    const read = await loadPrHeadFailures(db, r.repo, r.head_oid);
-    if (read?.state !== "read" || read.readAt > b.rerunAt) continue;
-    await learnFlakes(db, r.repo, r.head_oid, passedSince(testsOf(read.keys, [...turned]), turned), new Date(at));
+    if (turned.size) reran.push({ repo: r.repo, head: r.head_oid, rerunAt: b.rerunAt, turned });
   }
+  if (!reran.length) return;
+  const repos = [...new Set(reran.map((x) => x.repo))];
+  const failures = new Map(await db.together(() => Promise.all(repos.map(async (repo) => [repo, await loadPrHeadFailuresMany(db, repo, reran.filter((x) => x.repo === repo).map((x) => x.head))] as const))));
+  await learnFlakes(db, reran.flatMap(({ repo, head, rerunAt, turned }) => {
+    const read = failures.get(repo)?.get(head);
+    if (read?.state !== "read" || read.readAt > rerunAt) return [];
+    return [{ repo, head, seen: passedSince(testsOf(read.keys, [...turned]), turned) }];
+  }), new Date(at));
 }
 
 /**
@@ -251,22 +349,42 @@ export async function refreshChecks(db: Db, client: Querier, repo: string, numbe
   const all: PrChecks[] = [];
   // Rows are stored once BATCH_ROWS are read (and at the end), so the statements per PR stay a fraction of one.
   let unsaved: PrChecks[] = [];
-  for (let i = 0; i < list.length; i += CHECKS_PER_QUERY) {
-    const chunk = list.slice(i, i + CHECKS_PER_QUERY);
+  // They carry the time before the first of their queries: what happens on GitHub after it comes after them (saveChecks).
+  let askedAt = "";
+  // A query GitHub gives up on (a 504, a timeout, too heavy) is asked again in halves, down to one PR, as the mirror's pages are.
+  const read = async (chunk: number[]): Promise<PrChecks[]> => {
+    try {
+      const data = await client.query(checksQuery(chunk), { ...ghRepo(repo) });
+      const rows = parseChecks(repo, (data as { repository: Record<string, PrNode | null> }).repository);
+      learnContexts(db, repo, rows);
+      return rows;
+    } catch (e) {
+      if (!(e instanceof Transient) || isRateLimited(e)) throw e;
+      checksQueryTimedOut(db, repo);
+      if (chunk.length < 2) throw e;
+      log(`checks: ${repo}: ${e.message}; asking for ${chunk.length} PRs in halves`);
+      const mid = Math.ceil(chunk.length / 2);
+      return [...await read(chunk.slice(0, mid)), ...await read(chunk.slice(mid))];
+    }
+  };
+  // Sized before each query: what the previous one read (or that it timed out) sizes the next.
+  for (let i = 0; i < list.length;) {
+    const chunk = list.slice(i, i + checksPerQuery(db, repo));
+    i += chunk.length;
+    if (!unsaved.length) askedAt = new Date().toISOString();
     let rows: PrChecks[];
     try {
-      const data = await client.query(checksQuery(chunk), { owner: ownerOf(repo), name: repo });
-      rows = parseChecks(repo, (data as { repository: Record<string, PrNode | null> }).repository);
+      rows = await read(chunk);
     } catch (e) {
       // The rows read before a failed query are stored: a chunk that keeps failing loses only its own rows and the ones after it.
-      if (unsaved.length) await saveChecks(db, unsaved).catch((s: unknown) => log(`checks: ${repo}: storing the rows read before the failed query failed: ${String((s as Error).message ?? s)}`));
+      if (unsaved.length) await saveChecks(db, unsaved, askedAt).catch((s: unknown) => log(`checks: ${repo}: storing the rows read before the failed query failed: ${String((s as Error).message ?? s)}`));
       throw e;
     }
     unsaved.push(...rows);
     all.push(...rows);
-    if (unsaved.length >= SAVE_CHECKS_ROWS) { await saveChecks(db, unsaved); unsaved = []; }
+    if (unsaved.length >= SAVE_CHECKS_ROWS) { await saveChecks(db, unsaved, askedAt); unsaved = []; }
   }
-  if (unsaved.length) await saveChecks(db, unsaved);
+  if (unsaved.length) await saveChecks(db, unsaved, askedAt);
   log(`checks: ${repo}: ${all.length} PRs (${(["success", "failure", "pending", "none"] as const).map((o) => `${all.filter((r) => r.overall === o).length} ${o}`).join(", ")})`);
   return all;
 }
@@ -276,13 +394,20 @@ export async function checksOf(db: Db, repo: string, number: number): Promise<St
   return (await checksOfAll(db, [{ repo, number }])).get(`${repo}#${number}`);
 }
 
-export type StoredChecks = { head_oid: string; overall: Overall; mergeable: string | null; maintainer_can_modify: number | null };
+/** `failing`: the names of the checks stored as failed (none for an older row that kept no check names). */
+export type StoredChecks = { head_oid: string; overall: Overall; mergeable: string | null; maintainer_can_modify: number | null; failing: string[] };
 
-/** checksOf for many PRs, by `repo#number`, in two waves whatever their number; a PR without stored checks has no entry. */
+/**
+ * checksOf for many PRs, by `repo#number`, in one wave whatever their number (the checks rows, the runs waiting for approval and the
+ * repos' optional checks); a PR without stored checks has no entry.
+ */
 export async function checksOfAll(db: Db, refs: readonly { repo: string; number: number }[]): Promise<Map<string, StoredChecks>> {
   if (!refs.length) return new Map();
-  const rows = await loadChecks(db, [...refs]);
+  const repos = [...new Set(refs.map((r) => r.repo))];
+  const [rows, runs, optional] = await db.together(() => Promise.all([
+    loadChecks(db, [...refs]), loadRunApprovals(db, [...refs]), Promise.all(repos.map(async (repo) => [repo, await optionalChecks(db, repo)] as const)),
+  ]));
   const found = refs.flatMap((ref) => { const r = rows.get(`${ref.repo}#${ref.number}`); return r ? [{ ...ref, r }] : []; });
-  const overall = await overallsAt(db, found.map(({ repo, number, r }) => ({ repo, number, head: r.head_oid, overall: r.overall })));
-  return new Map(found.map(({ repo, number, r }) => [`${repo}#${number}`, { head_oid: r.head_oid, overall: overall.get(`${repo}#${number}`) as Overall, mergeable: r.mergeable, maintainer_can_modify: r.maintainer_can_modify }]));
+  const overall = overallsFrom(found.map(({ repo, number, r }) => ({ repo, number, head: r.head_oid, overall: r.overall })), { checks: rows, optional: new Map(optional), runs });
+  return new Map(found.map(({ repo, number, r }) => [`${repo}#${number}`, { head_oid: r.head_oid, overall: overall.get(`${repo}#${number}`) as Overall, mergeable: r.mergeable, maintainer_can_modify: r.maintainer_can_modify, failing: parseStored(r.checks).filter((c) => c.state === "failure").map((c) => c.name) }]));
 }

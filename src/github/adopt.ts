@@ -6,8 +6,8 @@ import type { Db } from "../db/index.ts";
  * `gh pr list` arguments' `--json` fields and `--jq` filter for the URLs of the PRs the pipeline may adopt; `withHead`: each line is
  * the URL and the PR's head commit, tab-separated.
  */
-export async function ownPrSelect(db: Db, repo: string, headOwners: string[], base: string | null, o: { withHead?: boolean } = {}): Promise<{ json: string; jq: string }> {
-  const logins = [...await ownLogins(db, repo)].map(plain);
+export async function ownPrSelect(db: Db, repo: string, headOwners: string[], base: string | null, o: { withHead?: boolean; /** AutoCraft's logins as the caller read them; read here when absent. */ own?: ReadonlySet<string> } = {}): Promise<{ json: string; jq: string }> {
+  const logins = [...o.own ?? await ownLogins(db, repo)].map(plain);
   const out = o.withHead ? "[.url, .headRefOid] | @tsv" : ".url";
   return {
     json: `url,headRepositoryOwner,author,baseRefName${o.withHead ? ",headRefOid" : ""}`,

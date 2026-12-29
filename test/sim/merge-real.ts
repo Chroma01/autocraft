@@ -10,14 +10,15 @@ import type { Db } from "../../src/db/index.ts";
 import { SCRATCH } from "../scratch.ts";
 import type { ExecResult, Exec } from "../../src/github/git.ts";
 import { itemId, type FailingTest, type ItemId, type ItemKey } from "../../src/item/contract.ts";
-import { runTrainPass as trainPassOfAdapter, type MergeAdapter, type MergeJob } from "../../src/merge/adapter.ts";
+import { runTrainPass as trainPassOfAdapter, type HeldMergeEvents, type MergeAdapter, type MergeJob } from "../../src/merge/adapter.ts";
 import type { MergeEvent as TrainEvent, TrainPassResult } from "../../src/merge/train/events.ts";
+import { loadPermissions, permKey } from "../../src/data/access/index.ts";
 import { type Car, type CarCi, type CarCiState, type CarRun, type FirstFailure, type PassCtx, type TrainDeps } from "../../src/merge/train/types.ts";
 import type { FailureOptions } from "../../src/merge/train/failure.ts";
 import type { CulpritCalls } from "../../src/merge/train/culprit.ts";
 import type { CulpritAnswer } from "../../src/merge/train/culprit-ask.ts";
 import { CAR_ENDED, MEMBER_LEFT, NOT_GRANTED } from "../../src/merge/train/ci.ts";
-import { recordCarRuns, updateCars, type CarPatch } from "../../src/data/merge/train.ts";
+import { recordCars, updateCars, type CarPatch } from "../../src/data/merge/train.ts";
 import { loadItemRows } from "../../src/data/item/index.ts";
 import type { CiFailure } from "../../src/task/ci-logs.ts";
 import type { Querier } from "../../src/mirror.ts";
@@ -114,7 +115,7 @@ export type SimTrainPass = {
   /** The simulated culprit read and failure logs (the model read answers from what the simulated world knows). */
   failure: FailureOptions;
   log: (line: string) => void;
-};
+} & HeldMergeEvents;
 
 /** One train pass over the repo's queue, as the merge adapter runs it. */
 export type TrainPassRunner = (p: SimTrainPass) => Promise<TrainPassResult>;
@@ -234,7 +235,7 @@ export function trainMerge(state: SimState, gh: SimGithub, o: { pass?: TrainPass
         addCommit(state, at, parents, [...(trees.get(tree) ?? [])].filter((id) => !from.has(id)));
         return ok(`${at}\n`);
       }
-      case "show": {
+      case "log": {
         // fixedDate: each parent's committer date, in seconds.
         const shas = a.filter((x) => /^[0-9a-f]{40}$/.test(x));
         return ok(shas.map((x) => String(Math.floor((state.graph.get(x)?.at ?? 0) / 1000))).join("\n") + "\n");
@@ -322,7 +323,7 @@ export function trainMerge(state: SimState, gh: SimGithub, o: { pass?: TrainPass
     const cancel = async (car: Car): Promise<boolean> => {
       const going = latest(car.tip).filter((run) => run.cancelledAt === null && run.jobs.some((j) => gh.jobState(run, j) === "running"));
       gh.cancelRuns(car.tip);
-      if (going.length) await recordCarRuns(db, repo, car.id, going.map(carRun));
+      if (going.length) await recordCars(db, repo, [{ car: car.id, runs: going.map(carRun) }]);
       return true;
     };
     return {
@@ -352,7 +353,7 @@ export function trainMerge(state: SimState, gh: SimGithub, o: { pass?: TrainPass
       },
       async read(car) {
         const runs = latest(car.tip).map(carRun);
-        await recordCarRuns(db, repo, car.id, runs);
+        await recordCars(db, repo, [{ car: car.id, runs }]);
         const r = readingOf(car.tip);
         const ids = runs.map((x) => x.runId).sort((x, y) => x - y);
         const set: CarPatch = {};
@@ -447,15 +448,18 @@ export function trainMerge(state: SimState, gh: SimGithub, o: { pass?: TrainPass
     mainHead: async (r) => state.repos.get(r)?.mainHead ?? null,
     bot: { slug: () => "autocraft-sim", botId: async () => 99 },
     ci: carCi(state.db, repo),
+    // GitHub's answer is the permission the world gave the login.
+    permission: async (db, login, r) => ({ kind: "ok", permission: (await loadPermissions(db, [{ login, repo: r }])).get(permKey(login, r))?.source?.level ?? "none" }),
   });
 
   const pass = o.pass ?? runTrainPass;
   const adapter: MergeAdapter = {
-    run: (db, repo, job, apply) => atSimTime(clock, async () => {
+    run: (db, repo, job, apply, o) => atSimTime(clock, async () => {
       const events: TrainEvent[] = [];
       const log = process.env.SIM_MERGE_LOG ? (l: string) => process.stderr.write(`train ${clock.now().slice(11, 16)} ${l}\n`) : () => {};
       const r = await pass({
         db, repo, job, deps: depsOf(repo), failure, log,
+        ...(o?.applied ? { applied: o.applied } : {}), ...(o?.kept ? { kept: o.kept } : {}), ...(o?.takeOver ? { takeOver: o.takeOver } : {}),
         apply: async (e) => {
           if (e.kind === "merge-started") calls.set(itemId(e.item), e.call.by);
           if (apply) await apply(e);

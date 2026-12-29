@@ -15,7 +15,7 @@ mkdirSync(SCRATCH, { recursive: true });
 const db = await connectDb(join(mkdtempSync(join(SCRATCH, "mcp-settings-")), "t.db"));
 
 const env = (login: string, role: Role): McpEnv => ({
-  db, baseUrl: null, credential: "connector", canAnswer: false, expensive: () => 0,
+  db, baseUrl: null, credential: "connector", canAnswer: false, expensive: () => 0, commandItems: () => 0,
   user: async () => ({ login, role, canWrite: async () => true, canRead: async () => true }) as never,
 });
 const call = (e: McpEnv, name: string, args: unknown) => handleMcp(e, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) as Promise<{ result: { isError?: boolean; content: { text: string }[] } }>;
@@ -37,7 +37,7 @@ test("set_my_settings changes the caller's reserve and audits it; a viewer is re
 });
 
 test("cancel_job and set_fix_red_main refuse a maintainer without write access on the repo", async () => {
-  await trackRepo(db, "op", "storytold/photocraft");
+  await trackRepo(db, "op", "home-org/photocraft");
   await db.run(db.k.insertInto("jobs").values({ step: "opus-review", params: "{}", requested_by: "pipeline", requested_at: new Date().toISOString(), state: "queued", repo: "photocraft" }));
   const job = (await db.get(db.k.selectFrom("jobs").select("id").where("repo", "=", "photocraft")))!.id;
   const noWrite = (): McpEnv => ({ ...env("mia", "maintainer"), canAnswer: true, user: async () => ({ login: "mia", role: "maintainer", canWrite: async () => false, canRead: async () => true }) as never });

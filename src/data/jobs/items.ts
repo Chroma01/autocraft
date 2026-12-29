@@ -1,5 +1,6 @@
 // `job_items` writer and readers (M07 jobs).
 import { AsyncLocalStorage } from "node:async_hooks";
+import { hasConnectionLost } from "../../db/errors.ts";
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
@@ -7,14 +8,46 @@ import type { Ref } from "../keys.ts";
 import { hasFilter, repoVisible } from "./sql.ts";
 import type { HiddenRepos, ItemJobRow, JobItemRow, JobState, NewJobItem, RefKey } from "./types.ts";
 
+/** Rows whose insert got no answer: it may have been committed. */
+const unsure = new WeakSet<NewJobItem>();
+/** Notes that the rows' insert got no answer, so the next one writes only those not stored. */
+export const maybeStored = (rows: readonly NewJobItem[]): void => { for (const r of rows) unsure.add(r); };
+export const isUnsure = (r: NewJobItem): boolean => unsure.has(r);
+
+/** One multi-row insert of up to 500 rows, for a statement that writes them beside its own (lifecycle.ts recordResult); rows that may be stored (maybeStored) only when they are not. */
+export const jobItemsInsert = (db: Db, part: readonly NewJobItem[]) => {
+  const k = queryDb(db).k;
+  const values = part.map((r) => ({ job_id: r.job_id, repo: r.repo, number: r.number, outcome: r.outcome, at: r.at }));
+  if (!part.some(isUnsure)) return k.insertInto("job_items").values(values);
+  const v = kx.valuesTable(db, values.map((r, n) => ({ n, unsure: isUnsure(part[n]!) ? 1 : 0, ...r })), { n: "bigint", unsure: "bigint", job_id: "bigint", repo: "text", number: "bigint", outcome: "text", at: "text" }, "i");
+  return k.insertInto("job_items").columns(["job_id", "repo", "number", "outcome", "at"])
+    .expression((eb) => eb.selectFrom(v).select(["i.job_id", "i.repo", "i.number", "i.outcome", "i.at"] as never).where((w: kx.AnyEb) => w.or([w("i.unsure", "=", 0), w.not(isStored(w, "i.job_id"))]) as never).orderBy("i.n" as never) as never);
+};
+
+/** Whether a row of the values table `i` is stored for job `job`. */
+export const isStored = (eb: kx.AnyEb, job: string) => eb.exists(eb.selectFrom("job_items as had").select(eb.lit(1).as("one"))
+  .whereRef("had.job_id", "=", job).whereRef("had.repo", "=", "i.repo").whereRef("had.number", "=", "i.number").whereRef("had.outcome", "=", "i.outcome").whereRef("had.at", "=", "i.at"));
+
 /** Multi-row insert, one statement per 500 rows. */
-export async function addJobItems(db: Db, rows: NewJobItem[]): Promise<void> {
+export async function addJobItems(db: Db, rows: readonly NewJobItem[]): Promise<void> {
   if (!rows.length) return;
   const q = queryDb(db);
   const parts = kx.batches(rows);
-  const insert = async (part: NewJobItem[]) => void await q.run(q.k.insertInto("job_items").values(part.map((r) => ({ job_id: r.job_id, repo: r.repo, number: r.number, outcome: r.outcome, at: r.at }))));
+  const insert = async (part: NewJobItem[]) => void await q.run(jobItemsInsert(db, part));
   if (parts.length === 1) await insert(parts[0]!);
   else await db.write(async () => { for (const p of parts) await insert(p); });
+}
+
+/**
+ * The open pulse of each job running in this process (lifecycle.ts openJobPulse): it takes the job's rows, and the process's
+ * next pulse writes them with the job's progress and counts, so a job's items cost no statement of their own.
+ */
+const sinks = new Map<number, (row: NewJobItem) => void>();
+
+/** Sends the job's rows to `sink` until the returned function is called. */
+export function sinkJobItems(jobId: number, sink: (row: NewJobItem) => void): () => void {
+  sinks.set(jobId, sink);
+  return () => { if (sinks.get(jobId) === sink) sinks.delete(jobId); };
 }
 
 const FLUSH_ROWS = 50, FLUSH_MS = 2_000;
@@ -35,6 +68,7 @@ export async function flushJobItems(db: Db, jobId?: number, log: (line: string) 
     const rows = b.rows.splice(0, b.rows.length);
     b.flushedAt = Date.now();
     const insert = addJobItems(db, rows).catch((e: unknown) => {
+      if (hasConnectionLost(e)) maybeStored(rows);
       bufferOf(id).rows.unshift(...rows);
       log(`job items not recorded: ${(e as Error).message}`);
     });
@@ -57,9 +91,9 @@ function bufferOf(jobId: number): ItemBuffer {
 }
 
 /**
- * Logs the tagged line at once (inside a write transaction, once it commits) and queues the row in a per-process buffer keyed by `jobId` (null outside a job: nothing is
- * stored). The buffer flushes through `addJobItems` at 50 rows, within 2 s of a note, and at the job's end or stop
- * (`JobPulse.end`).
+ * Logs the tagged line at once (inside a write transaction, once it commits) and queues the row (null `jobId`, outside a job: nothing
+ * is stored): with the job's open pulse (sinkJobItems), which writes it with its next write; without one, in a per-process buffer
+ * keyed by `jobId` that flushes through `addJobItems` at 50 rows, within 2 s of a note, and at the job's end or stop (`JobPulse.end`).
  */
 export async function noteJobItem(db: Db, jobId: number | null, repo: string, number: number, outcome: string, log: (line: string) => void): Promise<void> {
   // Inside a write transaction, once it commits: a try that rolls back and runs again (src/db/write-mode.ts) notes nothing.
@@ -67,8 +101,11 @@ export async function noteJobItem(db: Db, jobId: number | null, repo: string, nu
   const line = outcome.replace(/\s+/g, " ").trim().slice(0, 300);
   log(`[${repo}#${number}] ${line}`);
   if (jobId === null) return;
+  const row: NewJobItem = { job_id: jobId, repo, number, outcome: line, at: new Date().toISOString() };
+  const sink = sinks.get(jobId);
+  if (sink) return sink(row);
   const b = bufferOf(jobId);
-  b.rows.push({ job_id: jobId, repo, number, outcome: line, at: new Date().toISOString() });
+  b.rows.push(row);
   if (b.rows.length >= FLUSH_ROWS || Date.now() - b.flushedAt >= FLUSH_MS) await flushJobItems(db, jobId, log);
   else b.timer ??= apart(() => setTimeout(() => void flushJobItems(db, jobId, log), FLUSH_MS).unref());
 }

@@ -90,7 +90,7 @@ function standIns(world: Sim, opened: ReadonlyMap<ItemId, number>, forkWorkflows
         const end = await runTask(db, task, run, base, { ...deps.session, gate: (d, input) => gate(d, input, keep) });
         if (end.end !== "outcome" || end.outcome !== "pushed" || !end.pushedHead) return end;
         world.state.resolutions.set(end.pushedHead, { item: itemId(task.item), against: new Set(repo.landed.keys()) });
-        const resolution = { commit: end.pushedHead, base: repo.mainHead, remote: `sim/${task.item.repo}`, branch: `autocraft/resolved-${task.item.number}` };
+        const resolution = { commit: end.pushedHead, base: task.trigger.base ?? repo.mainHead, remote: `sim/${task.item.repo}`, branch: `autocraft/resolved-${task.item.number}` };
         if (task.headAtStart) await addResolution(db, { ...task.item, head: task.headAtStart }, { ...resolution, taskId: task.id, at: world.clock.now() });
         return { end: "outcome", outcome: "pushed", result: { ...end.result, resolution } };
       },
@@ -163,7 +163,7 @@ export async function coreSimDeps(world: Sim, o: { realMerge?: boolean; forkWork
       const row = (await loadItems(db, [k], "text")).get(refKey(k.repo, k.number));
       return { title: row?.title ?? "", body: row?.body ?? "", comments: [] };
     },
-    repoDocs: async () => [], reference: () => false,
+    repoDocs: async () => [], reference: async () => false,
     defaultHead: async (_db: unknown, repo: string) => world.state.repos.get(repo)!.mainHead,
   };
   world.deps = {
@@ -195,7 +195,7 @@ export async function coreSimDeps(world: Sim, o: { realMerge?: boolean; forkWork
   const real = o.train || o.realMerge ? trainMerge(world.state, world.github, o.trainPass ? { pass: o.trainPass } : {}) : null;
   if (real) world.deps = { ...world.deps, merge: real.adapter };
   installFactsDeps({ readHead: simHeadRead(world), ownDiffs: async () => ({ ok: true, before: "", after: "" }),
-    tested: async (repo, _n, head, shas) => new Set(shas.filter((s) => s !== world.state.repos.get(repo)?.mainHead || reaches(world.state, head, s))), sensitive: async () => [],
+    tested: async (repo, _n, head, shas) => new Set(shas.filter((s) => s !== world.state.repos.get(repo)?.mainHead || reaches(world.state, head, s))), sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }),
     // A running review's start head is read in the simulated history, not AutoCraft's clone.
     startsUnder: async (_repo, _n, head, shas) => new Set(shas.filter((s) => reaches(world.state, head, s))),
     // The simulated build pods run AutoCraft's build and test at every head.

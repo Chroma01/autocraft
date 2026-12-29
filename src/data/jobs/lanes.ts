@@ -40,11 +40,11 @@ export async function loadLaneInputs(db: Db, nowMs: number): Promise<LaneInputs>
   // The PR of a job of a per-item lane, null for every other job: each PR's jobs keep their own ends and streaks.
   const laneNumber = (eb: kx.AnyEb) => eb.case().when(perItemOf(db, eb)).then(numberOf(db)).end().as("lane_number");
   const windowStart = (eb: kx.AnyEb) => eb(eb.selectFrom("jobs as mx").select((e) => e.fn.max<number>("mx.id").as("m")), "-", STREAK_WINDOW);
-  const recent = q.k.selectFrom("jobs").select((eb) => ["step", "repo", "id", "state", "error", "ended_at", laneNumber(eb)])
+  const recent = q.k.selectFrom("jobs").select((eb) => ["step", "repo", "id", "state", "error", "ended_at", "items", "acted", "items_before", "acted_before", laneNumber(eb)])
     .where("id", ">", windowStart)
     .where("requested_by", "=", PIPELINE_USER).where("state", "in", ["done", "failed"])
     .where((eb) => eb.and([notStopped(eb), notPaced(db, eb)]));
-  const ranked = q.k.selectFrom(recent.as("j")).select((eb) => ["j.step", "j.repo", "j.id", "j.state", "j.error", "j.ended_at", "j.lane_number",
+  const ranked = q.k.selectFrom(recent.as("j")).select((eb) => ["j.step", "j.repo", "j.id", "j.state", "j.error", "j.ended_at", "j.items", "j.acted", "j.items_before", "j.acted_before", "j.lane_number",
     eb.fn.agg<number>("row_number").over((o) => o.partitionBy(["j.step", "j.repo", "j.lane_number"]).orderBy("j.id", "desc")).as("rn"),
     eb.fn.max<number | null>(eb.case().when("j.state", "=", "done").then(eb.ref("j.id")).end()).over((o) => o.partitionBy(["j.step", "j.repo", "j.lane_number"])).as("last_ok")]);
   const [live, used, ends, streaks, fps, resets, heldLeaseKeys, marks] = await db.together(() => Promise.all([
@@ -54,7 +54,7 @@ export async function loadLaneInputs(db: Db, nowMs: number): Promise<LaneInputs>
       .where("id", "in", (eb) => eb.selectFrom(eb.selectFrom("jobs").select((e) => ["id", "step", "repo", "requested_by", laneNumber(e)])
         // A per-item job's end counts only within the streak window: there is one per PR ever worked, and the checks that read ends are about recent runs.
         .where((e) => e.and([e("ended_at", "is not", null), notStopped(e), e.or([e.not(perItemOf(db, e)), e("id", ">", windowStart(e))])])).as("e")).select((e) => e.fn.max<number>("e.id").as("m")).groupBy(["e.step", "e.repo", "e.requested_by", "e.lane_number"]))),
-    q.all(q.k.selectFrom(ranked.as("r")).select(["r.step", "r.repo", "r.id", "r.state", "r.error", "r.ended_at", "r.lane_number"]).$narrowType<{ state: JobState }>()
+    q.all(q.k.selectFrom(ranked.as("r")).select(["r.step", "r.repo", "r.id", "r.state", "r.error", "r.ended_at", "r.items", "r.acted", "r.items_before", "r.acted_before", "r.lane_number"]).$narrowType<{ state: JobState }>()
       .where("r.rn", "<=", STREAK_ROWS).where((eb) => eb.or([eb("r.last_ok", "is", null), eb("r.id", ">=", eb.ref("r.last_ok"))])).orderBy("r.step").orderBy("r.repo").orderBy("r.id", "desc")),
     q.all(q.k.selectFrom("lane_state").select(["step", "repo", "value", "job_id"]).where("kind", "=", "fp")
       .where((eb) => eb.or([eb.not(itemFp(db, eb)), eb("job_id", ">", windowStart(eb))]))),
@@ -66,7 +66,7 @@ export async function loadLaneInputs(db: Db, nowMs: number): Promise<LaneInputs>
     live,
     usedToday: new Map(used.map((r) => [r.step, Number(r.n)])),
     ends: (ends as EndedJob[]).map((e) => ({ ...e, lane_number: laneNum(e.lane_number) })),
-    streaks: (streaks as StreakRow[]).map((r) => ({ ...r, lane_number: laneNum(r.lane_number) })),
+    streaks: (streaks as StreakRow[]).map((r) => ({ ...r, items: laneNum(r.items), acted: laneNum(r.acted), items_before: laneNum(r.items_before), acted_before: laneNum(r.acted_before), lane_number: laneNum(r.lane_number) })),
     fps: new Map(fps.map((r): [string, FpRecord] => [`${r.step}|${r.repo}`, { job: r.job_id, fp: r.value }])),
     resets: new Map(resets.map((r) => [r.step, r.reset_at!])),
     heldLeaseKeys,
@@ -108,6 +108,23 @@ export async function removeLaneState(db: Db, keys: { kind: LaneStateKind; step:
   return (await q.run(q.k.deleteFrom("lane_state").where(kx.tupleIn(db, ["kind", "step", "repo"], keys.map((k) => [k.kind, k.step, k.repo ?? ""]), ["text", "text", "text"])))).changes;
 }
 
+/**
+ * Changes marks in one round trip: `drop`'s go, `put`'s are stored (each key at most once), and with `only`, every mark of that step
+ * goes whose repo is not in `keep`.
+ */
+export async function changeMarks(db: Db, o: { put?: readonly { step: string; repo: string; value: string }[]; drop?: readonly { step: string; repo: string }[]; only?: { step: string; keep: readonly string[] } }): Promise<void> {
+  const q = queryDb(db);
+  const at = nowIso();
+  const { put = [], drop = [], only } = o;
+  const changes = [
+    ...kx.batches([...drop]).map((part) => q.k.deleteFrom("lane_state").where(kx.tupleIn(db, ["kind", "step", "repo"], part.map((d) => ["mark", d.step, d.repo]), ["text", "text", "text"]))),
+    ...(only ? [q.k.deleteFrom("lane_state").where("kind", "=", "mark").where("step", "=", only.step).$if(only.keep.length > 0, (b) => b.where("repo", "not in", [...only.keep]))] : []),
+    ...kx.batches([...put]).map((part) => q.k.insertInto("lane_state").values(part.map((p) => ({ kind: "mark", step: p.step, repo: p.repo, value: p.value, job_id: null, at })))
+      .onConflict((oc) => oc.columns(["kind", "step", "repo"]).doUpdateSet(kx.excluded(["value", "job_id", "at"])))),
+  ];
+  if (changes.length) await retryRows(db, () => q.batch(changes, { rows: true }));
+}
+
 /** State rows of the kinds (all without `kinds`), keyed "kind|step|repo". */
 export async function loadLaneState(db: Db, kinds?: LaneStateKind[]): Promise<Map<string, LaneStateRow>> {
   if (kinds && !kinds.length) return new Map();
@@ -117,20 +134,28 @@ export async function loadLaneState(db: Db, kinds?: LaneStateKind[]): Promise<Ma
   return new Map(rows.map((r) => [`${r.kind}|${r.step}|${r.repo}`, r]));
 }
 
-/** The lane_state mark of the item core's last sweep (src/runner/core-steps.ts sweepStep): what it corrected and the invariants it found broken. */
+/**
+ * The lane_state mark of the item core's sweep (src/runner/core-steps.ts sweepStep): what the last sweep corrected and the
+ * invariants found broken.
+ */
 export const CORE_SWEEP_MARK = "core_sweep";
 
 /**
- * The last sweep: when it ran, the items it re-ran, each correction (a missed event) with the wait kind the item had, and each
- * broken invariant. `resumeAfter` is the item after which the next sweep's re-runs start, when this one stopped at its time
- * slice; null or absent (a mark written before the slices) when they start at the first item.
+ * The last sweep: when it ran, the items it re-ran, and each correction (a missed event) it made with the wait kind the item
+ * had. `violations` holds the last sweep's broken invariants and those earlier parts found on working, waiting or asking items
+ * this sweep did not reach, each kept until the part covering its item checks it again or the item leaves those states.
+ * `resumeAfter` is the item after which the next sweep's re-runs start, when this one stopped at its time slice; null or absent
+ * (a mark written before the slices) when they start at the first item. `full`: the last pass over every swept item that ended,
+ * from the sweep that began it at the first item (`since`) to the one that reached the last item (`at`); absent in marks of code
+ * before it, and until a pass ends. `passSince`: when the pass now under way began at the first item (absent: not known to have).
  */
 export type SweepMark = {
   at: string; checked: number; corrected: { ref: string; waitKind: string | null }[]; violations: { ref: string; invariant: string; detail: string }[];
   resumeAfter?: { repo: string; number: number } | null;
+  full?: { since: string; at: string }; passSince?: string;
 };
 
-/** Parses the stored mark; an empty or unreadable one is none. */
+/** Parses the stored mark; an empty or unreadable one is none, and an unreadable optional field is absent. */
 export function sweepMarkOf(value: string | null | undefined): SweepMark | null {
   if (!value) return null;
   try {
@@ -139,8 +164,37 @@ export function sweepMarkOf(value: string | null | undefined): SweepMark | null 
     const r: unknown = v.resumeAfter;
     const resume = r && typeof r === "object" && typeof (r as { repo?: unknown }).repo === "string" && Number.isInteger((r as { number?: unknown }).number)
       ? { repo: (r as { repo: string }).repo, number: (r as { number: number }).number } : null;
-    return { ...v, resumeAfter: resume };
+    const { full, passSince, ...rest } = v;
+    return {
+      ...rest, resumeAfter: resume,
+      ...(full && typeof full.since === "string" && typeof full.at === "string" ? { full: { since: full.since, at: full.at } } : {}),
+      ...(typeof passSince === "string" ? { passSince } : {}),
+    };
   } catch { return null; }
+}
+
+/**
+ * The lane_state mark of the Cloudflare service token sweep (src/dash/mcp/tokens.ts), shared by the dashboard replicas: when the
+ * last sweep ran (`at`), how many of its calls failed and the last error text, and when a sweep last ended with no failure (`okAt`).
+ */
+export const SERVICE_TOKEN_SWEEP_MARK = "service_token_sweep";
+export type ServiceTokenSweepMark = { at: string; okAt: string | null; failed: number; lastError: string | null };
+
+/** Parses the stored mark; an empty or unreadable one is none. */
+export function serviceTokenSweepOf(value: string | null | undefined): ServiceTokenSweepMark | null {
+  if (!value) return null;
+  try {
+    const v = JSON.parse(value) as ServiceTokenSweepMark;
+    return v && typeof v.at === "string" && typeof v.failed === "number" ? { at: v.at, okAt: typeof v.okAt === "string" ? v.okAt : null, failed: v.failed, lastError: typeof v.lastError === "string" ? v.lastError : null } : null;
+  } catch { return null; }
+}
+
+export async function loadServiceTokenSweepMark(db: Db): Promise<ServiceTokenSweepMark | null> {
+  return serviceTokenSweepOf((await loadLaneState(db, ["mark"])).get(`mark|${SERVICE_TOKEN_SWEEP_MARK}|`)?.value);
+}
+
+export async function saveServiceTokenSweepMark(db: Db, mark: ServiceTokenSweepMark): Promise<void> {
+  await saveLaneState(db, [{ kind: "mark", step: SERVICE_TOKEN_SWEEP_MARK, value: JSON.stringify(mark) }]);
 }
 
 /** The last sweep's mark, or null. */

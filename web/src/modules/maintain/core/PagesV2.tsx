@@ -15,6 +15,7 @@ import { Section } from "../../../ui/molecules/Section";
 import { Page } from "../../../ui/organisms/Page";
 import { MergeTrains } from "./MergeTrain";
 import { labelText, StateLine } from "./StateLine";
+import { repoLabel } from "../../../lib/links";
 
 const ref = (k: ItemKey) => `${k.repo}#${k.number}`;
 const ItemLink = ({ k, title }: { k: ItemKey; title?: string }) => <ItemRef repo={k.repo} number={k.number} title={title} github={false} className="w-auto flex-none" />;
@@ -31,12 +32,12 @@ export function HomeV2View(_: ViewProps) {
     : connected === 1 ? t("1 Task Runner running {n} calls", { n: calls }) : t("{count} Task Runners running {n} calls", { count: connected, n: calls });
   return (
     <Page narrow title={t("Home")}>
-      {/* The status line opens the Overview; with no Task Runner connected, setting one up keeps its own link to the Runner page. */}
+      {/* The status line opens the Overview; with no Task Runner connected, setting one up keeps its own link to the Connect page. */}
       <div className="relative flex min-h-11 items-center gap-2.5 rounded-xl border border-line bg-raised px-3.5 py-2.5 text-sm hover:bg-ink/[0.04]">
         <span aria-hidden className={cn("size-2.5 shrink-0 rounded-full", connected ? "bg-ok" : "bg-bad")} />
         <span className="min-w-0 flex-1">
           <Link to="/overview" className="rounded before:absolute before:inset-0 before:rounded-xl">{runnerLine}</Link>
-          {connected === 0 && <> · <Link to="/runner" className="relative z-10 rounded font-semibold text-accent-ink hover:underline">{t("Set up a Task Runner")}</Link></>}
+          {connected === 0 && <> · <Link to="/connect" className="relative z-10 rounded font-semibold text-accent-ink hover:underline">{t("Set up a Task Runner")}</Link></>}
         </span>
       </div>
       <Section title={t("Needs your answer")}>
@@ -68,7 +69,7 @@ export function HomeV2View(_: ViewProps) {
         {d.repos.length === 0 ? <Empty text={t("No tracked repositories.")} /> : (
           <Rows>{d.repos.map((r) => (
             <li key={r.repo} className="flex flex-wrap items-center gap-x-4 gap-y-1 px-3 py-2.5 text-sm">
-              <Link className="font-medium underline" to={`/items?q=${encodeURIComponent(r.repo)}`}>{r.repo}</Link>
+              <Link className="font-medium underline" to={`/items?q=${encodeURIComponent(r.repo)}`}>{repoLabel(r.repo)}</Link>
               <span className="text-ink/70">{t("{n} queued", { n: r.queued })} · {t("{n} working", { n: r.working })} · {t("{n} asking", { n: r.asking })} · {t("{n} waiting", { n: r.waiting })}</span>
             </li>
           ))}</Rows>
@@ -100,7 +101,7 @@ export function QueueV2View(_: ViewProps) {
   return (
     <Page narrow title={t("Work queue")}>
       <Section title={t("Tasks")} count={live.length}>{live.length ? <TaskRows tasks={live} /> : <Empty text={t("Nothing is running or waiting.")} />}</Section>
-      {!queue && queueError && <p role="alert" className="text-sm text-bad">{t("Could not read the merge queue: {error}", { error: queueError.message })}</p>}
+      {!queue && queueError && <p role="alert" className="text-sm text-bad">{t("Could not read the merge train: {error}", { error: queueError.message })}</p>}
       {prs > 0 && (
         <p className="text-sm text-ink/70">
           {prs === 1 ? t("1 PR queued to merge") : t("{n} PRs queued to merge", { n: prs })}

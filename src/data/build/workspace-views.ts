@@ -34,12 +34,12 @@ export async function loadWorkspacePage(db: Db, q: WorkspaceQuery, scope: ViewSc
  * `running`, the call ids the page still shows as running): the calls past `after` and those again, for a live refresh. 1 statement.
  */
 export async function loadWorkspaceCalls(db: Db, w: number, q: { before?: number; after?: number; running?: number[]; limit: number; ownTools: readonly string[] }): Promise<CallPage> {
-  const d = queryDb(db);
+  const d = queryDb(db), res = kx.jsonReadable(db, "result");
   let b = d.k.selectFrom("main.workspace_calls")
     .select((eb) => ["id", "n", "tool", "args", "state", "created_at", "started_at", "finished_at", eb.case().when("result", "is not", null).then(1).else(0).end().as("has_result"),
-      kx.jsonBool(db, "result", "$.isError").as("is_error"), kx.jsonNum(db, "result", "$.acct.images").as("images"),
-      kx.jsonType(db, "result", "$.images[0].data").as("image_data"), kx.jsonNum(db, "result", "$.images[0].bytes").as("image_bytes"),
-      kx.jsonText(db, "result", "$.images[0].sha256").as("image_sha"), kx.jsonText(db, "result", "$.images[0].note").as("image_note")] as const)
+      kx.jsonBool(db, res, "$.isError").as("is_error"), kx.jsonNum(db, res, "$.acct.images").as("images"),
+      kx.jsonType(db, res, "$.images[0].data").as("image_data"), kx.jsonNum(db, res, "$.images[0].bytes").as("image_bytes"),
+      kx.jsonText(db, res, "$.images[0].sha256").as("image_sha"), kx.jsonText(db, res, "$.images[0].note").as("image_note")] as const)
     .where("workspace_id", "=", w).where(kx.inList(db, "tool", q.ownTools, "text", true));
   const running = q.running ?? [];
   if (q.after !== undefined) {
@@ -57,8 +57,8 @@ export async function loadWorkspaceCalls(db: Db, w: number, q: { before?: number
 export async function loadCallOutput(db: Db, w: number, id: number, ownTools: readonly string[]): Promise<{ output: string | null } | null> {
   const d = queryDb(db);
   const r = await d.get(d.k.selectFrom("main.workspace_calls")
-    .select((eb) => {
-      const res = eb.case().when(kx.jsonValid(db, "result")).then(eb.ref("result")).end();
+    .select(() => {
+      const res = kx.jsonReadable(db, "result");
       return [kx.jsonText(db, res, "$.text").as("text"), kx.jsonText(db, res, "$.error").as("error")] as const;
     })
     .where("workspace_id", "=", w).where("id", "=", id).where(kx.inList(db, "tool", ownTools, "text", true)), { alone: true });
@@ -69,8 +69,8 @@ export async function loadCallOutput(db: Db, w: number, id: number, ownTools: re
 export async function loadCallImage(db: Db, w: number, id: number): Promise<{ data: string | null; mime: string | null; sha: string | null } | null> {
   const d = queryDb(db);
   const r = await d.get(d.k.selectFrom("main.workspace_calls")
-    .select((eb) => {
-      const res = eb.case().when(kx.jsonValid(db, "result")).then(eb.ref("result")).end();
+    .select(() => {
+      const res = kx.jsonReadable(db, "result");
       return [kx.jsonText(db, res, "$.images[0].data").as("data"), kx.jsonText(db, res, "$.images[0].mimeType").as("mime"), kx.jsonText(db, res, "$.images[0].sha256").as("sha")] as const;
     })
     .where("workspace_id", "=", w).where("id", "=", id), { alone: true });

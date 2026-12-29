@@ -54,7 +54,7 @@ test("a security fix session's workspace is left out of a viewer's list and is 4
   await db.run(db.k.insertInto("workspaces").values({ id: 2, repo: "app", base_sha: "a".repeat(40), env_id: "vault", state: "ready", state_at: at, owner: `${SECURITY_WORKSPACE_OWNER} 2`, created_at: at, updated_at: at }));
   const all = { query: new URLSearchParams("state=all") };
   const as = (role: "viewer" | "maintainer", params: Record<string, string> = {}): Req =>
-    ({ params, query: new URLSearchParams(), user: { login: role, role, canRead: async () => true, canWrite: async () => false } }) as unknown as Req;
+    ({ params, query: new URLSearchParams(), user: { login: role, role, canRead: async () => true, canWrite: async () => role === "maintainer" } }) as unknown as Req;
 
   assert.deepEqual((await list(db, { ...as("viewer"), ...all })).workspaces.map((w) => w.id), [1]);
   await assert.rejects(detail(db, as("viewer", { id: "2" })), /no such workspace/);
@@ -93,6 +93,7 @@ test("an agent workspace's calls, output and screenshots are its starter's; anot
 test("the agent build share answers operators and maintainers, naming other users' workspaces only to operators, and refuses viewers", async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "ws-")), "t.db"));
   const at = "2026-01-01T00:00:00Z";
+  await db.run(db.k.insertInto("tracked_repos").values({ name: "app", added_by: "op", added_at: at, pipeline: 1 }));
   await db.run(db.k.insertInto("workspaces").values({ id: 1, repo: "app", base_sha: "a".repeat(40), env_id: "cluster", state: "ready", state_at: at, owner: "agent:alice", created_at: at, updated_at: at }));
   await db.run(db.k.insertInto("agent_build_slots").values({ workspace_id: 1, n: 2, env_id: "cluster", login: "alice", state: "granted", created_at: at, granted_at: at, seen_at: at }));
   const as = (login: string, role: "operator" | "maintainer" | "viewer"): Req =>

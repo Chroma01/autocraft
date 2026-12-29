@@ -1,22 +1,31 @@
-// After the merge (design 4.5): follow-up issues for listed parts, the post-merge review trigger, and the automatic fix of
+// After the merge (design 4.5): follow-up issues for listed parts, the post-merge review trigger (what the merge landed beyond the
+// head the pre-merge review covered, or all of it where none did), and the automatic fix of
 // a classed blocking post-merge finding on the original approver's runner. Follow-ups never hold a merge, nor pause the
 // repo's merges: they are effects of a merged item, and nothing in next() reads them. T2.12.
+import { createHash } from "node:crypto";
 import { loadMainFixApprovals, loadRepoGuards, loadTrackedRepos, readConfig, SETTINGS } from "../data/control/index.ts";
 import { effectsOf, ensureItemRow, eventApplied, loadItemRow } from "../data/item/index.ts";
+import { followUpCounts } from "../data/effects/index.ts";
 import { tasksOf } from "../data/task/index.ts";
 import type { Db } from "../db/index.ts";
 import { emit } from "../item/events.ts";
-import { AUTO_RULE, itemId, type ItemKey, type ItemRow, type Part } from "../item/contract.ts";
+import { AUTO_RULE, changedSinceApproval, itemId, type ItemKey, type ItemRow, type MergeLanded, type Part } from "../item/contract.ts";
+import { ofLanded } from "../item/riding.ts";
 import { pipelineLogin } from "../github/pipeline-account.ts";
 import { listQuietPrs, loadQuiet } from "../data/security/index.ts";
 import { gateRepo } from "../github/guard.ts";
 import { loadRepos, openIssueTitles } from "../data/mirror/index.ts";
-import { knownOwner } from "../owners.ts";
-import { classless, classTitle, classVariants, issueBody, issueTitle, isNamedClass, refusal } from "./followup-template.ts";
-import { FINDING_CLASSES, type FindingClass, type FollowUp, type TaskResult } from "../task/contract.ts";
-import type { Effect } from "./contract.ts";
+import { knownSlug } from "../owners.ts";
+import { classless, classTitle, classVariants, findingKey, followUpKey, followUpOf, issueBody, issueTitle, isNamedClass, listedPartText, locationOf, refusal, upstreamSource } from "./followup-template.ts";
+export { findingKey } from "./followup-template.ts";
+import { FINDING_CLASSES, severityOf, type FindingClass, type FollowUp, type Severity, type Task, type TaskResult } from "../task/contract.ts";
+import { uncounted } from "../task/review/outside-access.ts";
+import type { Effect, EffectRow } from "./contract.ts";
 
 /** A quiet pull request (a security fix whose advisory is not published): nothing public is said about it, so no follow-up is filed and no post-merge review runs. */
+/** What the follow-ups of a merged item and its post-merge review read of it: whether it is quiet, and all its tasks. */
+export type MergedReads = { quiet: boolean; tasks: readonly Task[] };
+
 const quiet = async (db: Db, item: ItemKey): Promise<boolean> => (await loadQuiet(db, [`${item.repo}#${item.number}`])).size > 0;
 
 /**
@@ -38,37 +47,95 @@ export function uncoveredFollowUp(item: ItemKey, head: string | null, files: rea
   };
 }
 
-/** Words that change no finding's meaning; negations stay. */
-const FILLER = new Set(["a", "an", "the", "is", "are", "was", "be", "it", "its", "of", "by", "in", "on", "to", "for", "and", "from", "with", "at", "this", "that"]);
-
-/**
- * One finding's identity within an item: its title in lower case, punctuation and filler words dropped. Several tries of one
- * step each report the same finding, worded alike; they are filed once.
- */
-export function findingKey(title: string): string {
-  const words = title.normalize("NFKC").toLowerCase().split(/[^\p{L}\p{N}_]+/u).filter(Boolean);
-  const kept = words.filter((w) => !FILLER.has(w));
-  return (kept.length ? kept : words).join(" ");
-}
-
 type IssueEffect = Extract<Effect, { kind: "open-issue" }>;
 
+/** Lines apart within which two findings in one file of one item are the same finding. */
+export const SAME_PLACE_LINES = 20;
+
+/** Where a follow-up points: its file and line, or for an effect stored before they were kept, its body's Location line. */
+export function placeOf(e: IssueEffect): { file: string; line: number | null } | null {
+  return e.file ? { file: e.file, line: e.line ?? null } : locationOf(e.body);
+}
+
+/** Whether two places are one: the same file, and lines at most SAME_PLACE_LINES apart. Without a line nothing shows they are. */
+function samePlace(a: { file: string; line: number | null }, b: { file: string; line: number | null }): boolean {
+  return a.file === b.file && a.line !== null && b.line !== null && Math.abs(a.line - b.line) <= SAME_PLACE_LINES;
+}
+
+const SEVERITY_RANK: Record<Severity, number> = { high: 0, medium: 1, low: 2 };
+
+/** A follow-up's rank, lowest first: a blocking finding as high, one without a severity as medium. */
+export const severityRank = (e: IssueEffect): number => (e.blocking || e.regression ? 0 : SEVERITY_RANK[e.severity ?? "medium"]);
+
+/** A finding or follow-up as the item's history line notes it instead of filing it. */
+const unfiledNote = (title: string, file: string | null, line: number | null): string => `${title}${file ? ` (${file}${line ? `:${line}` : ""})` : ""}`;
+
+/** The issue effects of the item that filed, or still may file, something: a failed write filed nothing. */
+const filedFor = async (db: Db, item: ItemKey): Promise<IssueEffect[]> =>
+  (await effectsOf(db, item)).flatMap((r) => (r.effect.kind === "open-issue" && r.state !== "failed" ? [r.effect] : []));
+
 /**
- * Drops the follow-ups already filed: one whose finding an earlier issue effect of the item has (other than its own key, which
- * the outbox drops anyway; a failed write filed nothing), or whose title an open issue of the repo has.
+ * `effects` without those whose title says they are filed: one whose finding an issue effect of `before` has (other than its own
+ * key, which the outbox drops anyway), or whose title an open issue of the repo has.
  */
-async function notFiled(db: Db, item: ItemKey, effects: IssueEffect[]): Promise<IssueEffect[]> {
-  if (!effects.length) return effects;
+async function newTitles(db: Db, item: ItemKey, effects: IssueEffect[], before: readonly IssueEffect[], titled: IssueEffect[] = []): Promise<IssueEffect[]> {
   const filed = new Map<string, (string | null)[]>();
-  for (const r of await effectsOf(db, item)) {
-    if (r.effect.kind !== "open-issue" || r.state === "failed") continue;
-    const k = findingKey(classless(r.effect.title));
-    (filed.get(k) ?? filed.set(k, []).get(k)!).push(r.effect.key);
+  for (const e of before) {
+    const k = findingKey(classless(e.title));
+    (filed.get(k) ?? filed.set(k, []).get(k)!).push(e.key);
   }
   const open = new Set<string>();
   const byRepo = Map.groupBy(effects, (e) => e.repo ?? item.repo);
   for (const [repo, es] of byRepo) for (const t of await openIssueTitles(db, repo, es.flatMap((e) => classVariants(e.title)))) open.add(`${repo}\u0000${t}`);
-  return effects.filter((e) => !classVariants(e.title).some((t) => open.has(`${e.repo ?? item.repo}\u0000${t}`)) && !(filed.get(findingKey(classless(e.title))) ?? []).some((key) => key !== e.key));
+  return effects.filter((e) => {
+    // An open issue of the repo with the title: it is the follow-up already (noted in `titled`, which the item's history line shows).
+    if (classVariants(e.title).some((t) => open.has(`${e.repo ?? item.repo}\u0000${t}`))) {
+      titled.push(e);
+      return false;
+    }
+    return !(filed.get(findingKey(classless(e.title))) ?? []).some((key) => key !== e.key);
+  });
+}
+
+/**
+ * The notes of the low-severity findings (`low`, by findingKey): none of a finding that is filed after all (`filing`), was filed
+ * for the item before, or has an open issue.
+ */
+async function lowNotes(db: Db, item: ItemKey, low: ReadonlyMap<string, IssueEffect>, filing: ReadonlyMap<string, unknown>): Promise<string[]> {
+  const rest = [...low].flatMap(([k, e]) => (filing.has(k) ? [] : [e]));
+  if (!rest.length) return [];
+  return (await newTitles(db, item, rest, await filedFor(db, item))).map((e) => unfiledNote(e.title, e.file ?? null, e.line ?? null));
+}
+
+/**
+ * Drops the follow-ups already filed (newTitles). Also one that points to the same place (samePlace) as an earlier issue effect
+ * of the item, as one of `filedBeside` (effects filed beside these, which are kept), or as another of `effects` that goes first:
+ * a listed part first, then the higher severity, then the earlier one. Those dropped for their place may be other defects, so
+ * they go to `samePlaces`, which the item's history line notes.
+ */
+async function notFiled(db: Db, item: ItemKey, effects: IssueEffect[], samePlaces: string[], filedBeside: readonly IssueEffect[] = [], unfiled: string[] = []): Promise<IssueEffect[]> {
+  if (!effects.length) return effects;
+  const before = await filedFor(db, item);
+  const places: { key: string | null; at: { file: string; line: number | null } }[] = [];
+  for (const e of [...before, ...filedBeside]) {
+    const at = placeOf(e);
+    if (at) places.push({ key: e.key, at });
+  }
+  const titled: IssueEffect[] = [];
+  const fresh = await newTitles(db, item, effects, before, titled);
+  for (const e of titled) unfiled.push(`${unfiledNote(e.title, e.file ?? null, e.line ?? null)} (an open issue has this title)`);
+  const order = fresh.map((e, i) => ({ e, i })).sort((a, b) => Number(a.e.part === undefined) - Number(b.e.part === undefined) || severityRank(a.e) - severityRank(b.e) || a.i - b.i);
+  const kept = new Set<IssueEffect>();
+  for (const { e } of order) {
+    const at = placeOf(e);
+    if (at && places.some((p) => p.key !== e.key && samePlace(p.at, at))) {
+      samePlaces.push(unfiledNote(e.title, at.file, at.line));
+      continue;
+    }
+    kept.add(e);
+    if (at) places.push({ key: e.key, at });
+  }
+  return fresh.filter((e) => kept.has(e));
 }
 
 /**
@@ -101,52 +168,82 @@ async function placementRepos(db: Db, item: ItemKey, parts: readonly Part[]): Pr
 /**
  * The follow-up issues to file for an item that merged: its listed parts (not yet filed) and its tasks' follow-ups. Each
  * effect has a key from the part or the task, so asking again adds nothing. A finding several tasks reported is filed once,
- * with the latest task's text; one a listed part has is filed as the part. Text that names the product or the pipeline's
- * account is not filed (the same refusal as the post-merge filing).
+ * with the latest task's text; one a listed part has is filed as the part, and so is one at the same place (notFiled). Text
+ * that names the product or the pipeline's account is not filed (the same refusal as the post-merge filing). A low-severity
+ * part or follow-up is not filed: it goes to `lows` (lowNotes), and one dropped for its place to `samePlaces`; the item's
+ * history line notes both. `given`: what the caller holds of the item already. `given.landed`: only this version of the PR landed: its
+ * own approval, listed parts and tasks count (ofLanded), as the others are about code that did not land.
  */
-export async function followUpEffects(db: Db, item: ItemKey, at: string): Promise<Effect[]> {
-  const row = await loadItemRow(db, item);
-  if (!row || await quiet(db, item)) return [];
-  const login = await pipelineLogin(db);
+export async function followUpEffects(db: Db, item: ItemKey, at: string, lows: string[] = [], samePlaces: string[] = [], unfiled: string[] = [], given: Partial<MergedReads> & { row?: ItemRow; landed?: MergeLanded } = {}): Promise<Effect[]> {
+  const { landed } = given;
+  const [read, hush, login, all] = await Promise.all([given.row ?? loadItemRow(db, item), given.quiet ?? quiet(db, item), pipelineLogin(db), given.tasks ?? tasksOf(db, item)]);
+  if (!read || hush) return [];
+  const row = landed ? { ...read, approved: landed.approved, parts: landed.listed } : read;
+  const tasks = landed ? all.filter((t) => ofLanded(landed, t)) : all;
   const byFinding = new Map<string, IssueEffect>();
-  const add = (key: string, title: string, bodyText: string, file: string | null, line: number | null, part?: number, repo?: string): void => {
-    const t = issueTitle(title);
-    const owner = repo ? knownOwner(item.repo) : null;
-    const from = repo ? (owner ? `${owner}/${item.repo}#${item.number}` : `pull request ${item.number} of ${item.repo}`) : undefined;
-    const body = issueBody({ number: item.number, body: bodyText, file, line, ...(from && { from }) });
-    if (!t || refusal([title, bodyText, t, body], login)) return;
-    const k = findingKey(t);
+  const low = new Map<string, IssueEffect>();
+  // `cls`: a listed part's class, which its issue names as a post-merge finding's is (a security or data-loss one in its title and its
+  // first line). A regression part's issue is `regression` as a post-merge one is: its automatic fix starts and the daily cap does not
+  // hold it back (only one filed in the item's own repo: the fix targets that repo's issue number). Other classes are not, so no automatic fix starts for them.
+  // `source`: the address of the outside review thread or review a follow-up came from, linked after the cleaned text (which keeps no
+  // address of its own).
+  const add = (key: string, title: string, bodyText: string, file: string | null, line: number | null, severity: Severity | undefined, part?: number, repo?: string, cls?: FindingClass, source?: string): void => {
+    const from = repo ? upstreamSource(item.repo, item.number, knownSlug(item.repo)) : undefined;
+    const f = followUpOf({ number: item.number, title, text: bodyText, file, line, login, ...(from && { from }), ...(cls && { cls }) });
+    const t = f.title, body = source ? `${f.body.trimEnd()}\n\nRaised in a review of the pull request: ${source}\n` : f.body;
+    if (f.refused) {
+      // A listed part that is not filed is said, not dropped silently: the item's history line notes it (as the post-merge path logs).
+      if (part !== undefined) {
+        console.log(`core: listed part ${part} of ${itemId(item)} is not filed: ${f.refused}`);
+        unfiled.push(`${unfiledNote(f.title || "(no title)", file, line)} (${f.refused})`);
+      }
+      return;
+    }
+    const k = followUpKey(title);
     if (byFinding.get(k)?.part !== undefined) return;
-    byFinding.set(k, { item, as: null, key, kind: "open-issue", title: t, body, ...(part === undefined ? {} : { part }), ...(repo && { repo }) });
+    const e: IssueEffect = {
+      item, as: null, key, kind: "open-issue", title: t, body, ...(part === undefined ? {} : { part }), ...(repo && { repo }),
+      ...(cls && { class: cls }), ...(cls === "regression" && (!repo || repo === item.repo) && { regression: true as const }),
+      ...(file && { file }), ...(file && line && { line }), ...(severity && { severity }),
+    };
+    if (severity !== "low") byFinding.set(k, e);
+    else if (!low.has(k)) low.set(k, e);
   };
   // Listed parts are filed only for items a person approved (design 2.1); a goal review's PR merged by hand files none.
   if (row.approved) {
-    const listed = row.parts.filter((p) => p.state === "listed" && p.filedAs === undefined);
+    // A blocker the item's repair batch took over (Part.inBatch) is the batch's to make while the item is still its member.
+    const batchMade = (p: Part): boolean => p.inBatch !== undefined && read.repair?.kind === "member" && read.repair.batch === p.inBatch;
+    const listed = row.parts.filter((p) => p.state === "listed" && p.filedAs === undefined && !uncounted(p) && !batchMade(p));
     const { filed, named } = await placementRepos(db, item, listed);
     for (const p of listed) {
-      const text = p.detail || p.title;
       const up = p.placement?.upstream;
-      const body = up ? `${text}\n\nThis code belongs ${named.has(up) ? `in ${up}` : "in an upstream repository"}, following the guidance of ${item.repo}.` : text;
-      add(`followup:${itemId(item)}:part:${p.n}`, p.title, body, p.file ?? null, p.line ?? null, p.n, filed.get(p.n));
+      const body = listedPartText(p.detail || p.title, { ...(up && { upstream: up }), named: !!up && named.has(up), repo: item.repo });
+      // A blocking part left listed (a merge a person made without its fix) is filed whatever its severity.
+      // An outside part's title and detail are the fix-up's own words; the other reviewer's text is never filed, only linked.
+      const source = p.outside?.url && /^https:\/\/[^\s<>()[\]]+$/.test(p.outside.url) ? p.outside.url : undefined;
+      add(`followup:${itemId(item)}:part:${p.n}`, p.title, body, p.file ?? null, p.line ?? null, p.blocking ? "high" : p.severity, p.n, filed.get(p.n), p.class, source);
     }
   }
-  const tasks = await tasksOf(db, item);
   for (const t of tasks) {
     if (t.state !== "done") continue;
     // A stored result may hold follow-ups no reader checked (an older kind's raw report): only titled ones are filed.
     (t.result?.followUps ?? []).forEach((f: unknown, i) => {
       const x = f as Partial<FollowUp> | null;
-      if (typeof x?.title === "string") add(`followup:${itemId(item)}:task:${t.id}:${i}`, x.title, typeof x.body === "string" ? x.body : "", null, null);
+      if (typeof x?.title !== "string") return;
+      const file = typeof x.file === "string" && x.file.trim() ? x.file.trim() : null;
+      const line = file && typeof x.line === "number" && Number.isInteger(x.line) && x.line > 0 ? x.line : null;
+      add(`followup:${itemId(item)}:task:${t.id}:${i}`, x.title, typeof x.body === "string" ? x.body : "", file, line, severityOf(x.severity));
     });
   }
   // The files the newest review before the merge did not read, which a person's approval merged as they were.
-  const review = tasks.filter((t) => t.kind === "review" && t.state === "done" && t.outcome !== "failed" && t.scope !== "post-merge" && t.scope !== "issue" && t.scope !== "investigate").sort((a, b) => b.id - a.id)[0];
+  const review = tasks.filter((t) => t.kind === "review" && t.state === "done" && t.outcome !== "failed" && t.scope !== "post-merge" && t.scope !== "fix-check" && t.scope !== "issue" && t.scope !== "investigate").sort((a, b) => b.id - a.id)[0];
   if (review?.result?.uncovered?.length) {
     const u = uncoveredFollowUp(item, review.headAtStart, review.result.uncovered);
-    add(`followup:${itemId(item)}:uncovered:${review.id}`, u.title, u.body, null, null);
+    add(`followup:${itemId(item)}:uncovered:${review.id}`, u.title, u.body, null, null, "medium");
   }
   void at;
-  return await notFiled(db, item, [...byFinding.values()]);
+  lows.push(...await lowNotes(db, item, low, byFinding));
+  return await notFiled(db, item, [...byFinding.values()], samePlaces, [], unfiled);
 }
 
 /**
@@ -155,14 +252,17 @@ export async function followUpEffects(db: Db, item: ItemKey, at: string): Promis
  * with its `class`, so its issue is implemented at once (onPostMergeFinding); a security or data-loss one names its class in
  * the title and the body's first line. A blocking finding with no class is filed only. Keys come from the task, so a second
  * run-ended event adds nothing. Every blocking finding is filed under its own key, which the automatic fix follows; a
- * non-blocking finding or follow-up the result repeats, or one already filed for the item, is not filed again. A quiet PR files none.
+ * non-blocking finding or follow-up the result repeats, one already filed for the item, or one at the place of a blocking
+ * finding or of an earlier follow-up, is not filed again. A low-severity non-blocking finding or follow-up is not filed: it goes
+ * to `lows` (lowNotes), and one dropped for its place to `samePlaces`; the item's history line notes both. A quiet PR files none.
  */
-export async function postMergeEffects(db: Db, item: ItemKey, taskId: number, result: TaskResult): Promise<Effect[]> {
+export async function postMergeEffects(db: Db, item: ItemKey, taskId: number, result: TaskResult, lows: string[] = [], samePlaces: string[] = []): Promise<Effect[]> {
   if (await quiet(db, item)) return [];
   const login = await pipelineLogin(db);
   const blocking: IssueEffect[] = [];
   const byFinding = new Map<string, IssueEffect | null>();
-  const add = (key: string, title: string, bodyText: string, file: string | null, line: number | null, block: boolean, cls?: FindingClass): void => {
+  const low = new Map<string, IssueEffect>();
+  const add = (key: string, title: string, bodyText: string, file: string | null, line: number | null, block: boolean, severity: Severity | undefined, cls?: FindingClass): void => {
     const t = issueTitle(title);
     const named = isNamedClass(cls) ? cls : undefined;
     const shown = named && t ? classTitle(named, t) : t;
@@ -173,37 +273,111 @@ export async function postMergeEffects(db: Db, item: ItemKey, taskId: number, re
       if (block) console.log(`core: a blocking post-merge finding of ${itemId(item)} (task ${taskId}) is not filed: ${refused}`);
       return;
     }
-    const e: IssueEffect = { item, as: null, key, kind: "open-issue", title: shown, body, ...(cls ? { regression: true, class: cls } : {}) };
+    const e: IssueEffect = {
+      item, as: null, key, kind: "open-issue", title: shown, body, ...(cls ? { regression: true, class: cls } : {}),
+      ...(file && { file }), ...(file && line && { line }), ...(block ? { blocking: true } : severity ? { severity } : {}),
+    };
     const k = findingKey(t);
     if (block) {
       blocking.push(e);
       byFinding.set(k, null);
+    } else if (severity === "low") {
+      if (!low.has(k)) low.set(k, e);
     } else if (!byFinding.has(k)) byFinding.set(k, e);
   };
-  (result.findings ?? []).forEach((f, i) => add(`followup:${itemId(item)}:postmerge:${taskId}:finding:${i}`, f.title, f.detail, f.file ?? null, f.line ?? null, f.blocking,
+  (result.findings ?? []).forEach((f, i) => add(`followup:${itemId(item)}:postmerge:${taskId}:finding:${i}`, f.title, f.detail, f.file ?? null, f.line ?? null, f.blocking, f.severity,
     f.blocking && f.class !== undefined && FIXED_BY_AUTOCRAFT.has(f.class) ? f.class : undefined));
-  (result.followUps ?? []).forEach((f, i) => add(`followup:${itemId(item)}:postmerge:${taskId}:followup:${i}`, f.title, f.body, null, null, false));
+  (result.followUps ?? []).forEach((f, i) => add(`followup:${itemId(item)}:postmerge:${taskId}:followup:${i}`, f.title, f.body, f.file ?? null, f.file ? f.line ?? null : null, false, f.severity));
   if (result.uncovered?.length) {
     const u = uncoveredFollowUp(item, null, result.uncovered);
-    add(`followup:${itemId(item)}:postmerge:${taskId}:uncovered`, u.title, u.body, null, null, false);
+    add(`followup:${itemId(item)}:postmerge:${taskId}:uncovered`, u.title, u.body, null, null, false, "medium");
   }
   const rest = [...byFinding.values()].filter((e): e is IssueEffect => e !== null);
-  return [...blocking, ...await notFiled(db, item, rest)];
+  lows.push(...await lowNotes(db, item, low, byFinding));
+  return [...blocking, ...await notFiled(db, item, rest, samePlaces, blocking)];
+}
+
+/** How soon a follow-up held only behind pending ones is checked again: any of them may end as a comment, or fail, and file nothing. */
+export const FOLLOW_UP_RECHECK_MS = 5 * 60_000;
+
+/** An open issue already compared against a pending follow-up and read as a different defect: its number and a digest of the title and body it was read with. */
+export type ComparedIssue = { number: number; digest: string };
+
+/** The digest a compared issue is kept with (ComparedIssue): an edit to its title or body changes it, so the issue is compared again. */
+export const comparedDigest = (issue: { title: string; body: string }): string =>
+  createHash("sha256").update(issue.title).update("\0").update(issue.body).digest("hex").slice(0, 32);
+
+/**
+ * Thrown by the `open-issue` writer when the follow-up is not a duplicate of an open issue and the repo's daily cap holds
+ * back filing a new issue until `until`. The outbox settles it pending with no try counted and keeps `compared`, the open
+ * issues already read as a different defect, so a later pass does not ask the model about them again while they are unchanged.
+ */
+export class FollowUpCapError extends Error {
+  readonly until: string;
+  readonly compared: readonly ComparedIssue[];
+  constructor(until: string, compared: readonly ComparedIssue[] = []) {
+    super("over the daily follow-up cap");
+    this.name = "FollowUpCapError";
+    this.until = until;
+    this.compared = compared;
+  }
+}
+
+/** Open issues already read as a different defect than a pending follow-up, by number (stored on its row's result while the daily cap holds it). */
+export function comparedIssuesOf(result: unknown): Map<number, string> {
+  const c = (result as { compared?: unknown } | null)?.compared;
+  const out = new Map<number, string>();
+  if (!Array.isArray(c)) return out;
+  for (const x of c as unknown[]) {
+    const { number, digest } = (x ?? {}) as { number?: unknown; digest?: unknown };
+    if (typeof number === "number" && Number.isInteger(number) && typeof digest === "string") out.set(number, digest);
+  }
+  return out;
 }
 
 /**
- * A post-merge review is due only when AutoCraft changed code after the approval (a pushing task ended with a push at or
- * after it, or a merge train car landed the PR with AutoCraft's CI fix of the car: `carFixed`), or the automatic merge rule merged. Not due when one was already started, or the item was never approved.
+ * When the daily cap (`followup_daily_max`, per target repo and UTC day) holds back follow-up row `row` at `now`. The next 00:00
+ * UTC when the repo's issues filed today reach the cap. When they reach it only with its pending follow-ups that go before this
+ * one (higher severity first, a blocking finding as high and none as medium, then the older), FOLLOW_UP_RECHECK_MS from now: not
+ * all of those become issues. Null when it may be sent now, and always for a classed blocking post-merge finding (`regression`),
+ * whose automatic fix never waits. A comment on an open issue it duplicates is no filing.
  */
-export async function postMergeReviewDue(db: Db, row: ItemRow, mergedSha: string, o: { carFixed?: boolean } = {}): Promise<boolean> {
+export async function followUpCapHold(db: Db, row: EffectRow, now: string): Promise<string | null> {
+  const e = row.effect;
+  if (e.kind !== "open-issue" || e.regression) return null;
+  const max = (await readConfig(db, [SETTINGS.followupDailyMax.name])).followupDailyMax;
+  const day = `${now.slice(0, 10)}T00:00:00.000Z`;
+  // The repo the row files in: its own (a placement's upstream), else its item's.
+  const { filed, ahead } = await followUpCounts(db, { repo: e.repo ?? e.item.repo, since: day, id: row.id, rank: severityRank(e) });
+  if (filed >= max) return new Date(Date.parse(day) + 24 * 60 * 60_000).toISOString();
+  return filed + ahead < max ? null : new Date(Date.parse(now) + FOLLOW_UP_RECHECK_MS).toISOString();
+}
+
+/**
+ * Whether a post-merge review is due for `row` merged at `mergedSha`, and what it reads. Never for an item that was never approved,
+ * a quiet one, or one whose post-merge review was already started. When a pre-merge review covered the head that merged
+ * (`reviewed`), it is due only when the merge landed more than that head: AutoCraft's CI fix of the merge car (`carFixed`) or a
+ * conflict resolution made on AutoCraft's side (`combined`); it then carries `reviewed` and reads only that difference. Without
+ * one (a merge by hand, or a head no pre-merge review covered) the rule from before the pre-merge review holds: AutoCraft changed
+ * code after the approval (changedSinceApproval), the automatic rule approved it, or a car fix landed with it. A review part still
+ * planned at the merge (a finding no fix-up made before a hand merge) also makes it due, and it then reads the whole change.
+ * `landed`: only this version of the PR landed, exactly as it was, and the PR closed with newer commits: its own approval and tasks
+ * count (ofLanded), and none is due when a pre-merge review read that head. Null: not due. `given`: the item's reads, when the caller made them.
+ */
+export async function postMergeReviewDue(db: Db, row: ItemRow, mergedSha: string, o: { carFixed?: boolean; reviewed?: string | null; combined?: boolean; landed?: MergeLanded } = {}, given?: MergedReads): Promise<{ reviewed?: string } | null> {
   void mergedSha;
-  if (!row.approved || await quiet(db, row.item)) return false;
-  const tasks = await tasksOf(db, row.item);
-  if (tasks.some((t) => t.kind === "review" && t.scope === "post-merge" && t.state !== "cancelled")) return false;
-  if (row.approved.login === AUTO_RULE || o.carFixed) return true;
-  const since = Date.parse(row.approved.at);
-  // An `update` (a merge of the default branch) and a `conflict` merge change nothing of the PR's own diff: the gate refuses a conflict push whose own change differs (task/contract.ts scope sentence).
-  return tasks.some((t) => t.pushes && t.kind !== "update" && t.kind !== "conflict" && t.state === "done" && t.pushedHead !== null && Date.parse(t.endedAt ?? t.createdAt) >= since);
+  const { landed } = o;
+  const approved = landed ? landed.approved : row.approved;
+  if (!approved) return null;
+  const [hush, tasks] = given ? [given.quiet, given.tasks] : await Promise.all([quiet(db, row.item), tasksOf(db, row.item)]);
+  if (hush) return null;
+  if (tasks.some((t) => t.kind === "review" && t.scope === "post-merge" && t.state !== "cancelled")) return null;
+  if (landed && tasks.some((t) => t.kind === "review" && t.scope === "pre-merge" && t.state === "done" && t.outcome === "replied" && (t.result?.steeredTo ?? t.headAtStart) === landed.head)) return null;
+  // A review part still planned at the merge (a pre-merge finding no fix-up made yet) is not filed by followUpEffects: the
+  // post-merge review reads the whole change then, so that finding is filed or fixed from its result.
+  const unfixed = !!o.reviewed && row.parts.some((p) => p.state === "planned" && p.source === "review");
+  if (o.reviewed && !unfixed) return o.carFixed || o.combined ? { reviewed: o.reviewed } : null;
+  return o.carFixed || unfixed || changedSinceApproval({ approved }, landed ? tasks.filter((t) => ofLanded(landed, t)) : tasks) ? {} : null;
 }
 
 /** What happened to a post-merge finding's automatic fix: started, or why not. Stored in the filing effect's result, which the cap counts. */
@@ -224,7 +398,8 @@ export async function onPostMergeFinding(db: Db, merged: ItemKey, issue: number,
   const cfg = await readConfig(db, [SETTINGS.postmergeFollowupImplement.name, SETTINGS.postmergeFollowupImplementMax.name]);
   if (!cfg.postmergeFollowupImplement) return { started: false, why: "automatic follow-up fixes are switched off" };
   const row = await loadItemRow(db, merged);
-  let login = row?.approved && row.approved.login !== AUTO_RULE ? row.approved.login : null;
+  const approved = row?.mergeLanded ? row.mergeLanded.approved : row?.approved;
+  let login = approved && approved.login !== AUTO_RULE ? approved.login : null;
   if (!login) login = (await loadMainFixApprovals(db, [merged.repo])).get(merged.repo)?.by ?? null;
   if (!login) return { started: false, why: "nobody approved the merge or Fix red main to run it as" };
   const target = { repo: merged.repo, number: issue };
