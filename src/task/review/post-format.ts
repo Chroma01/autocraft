@@ -4,7 +4,7 @@
 import { dropMarkup, outsideCode, scrubMarkdown, type ScrubOptions } from "./public-text.ts";
 
 export { outsideCode };
-export { modelLabel } from "../../../web/src/lib/modelLabel.ts";
+export { modelLabel, publicModelName } from "../../../web/src/lib/modelLabel.ts";
 
 /**
  * One line of plain text: no mentions (nobody gets pinged), no raw HTML tags outside code. Cut to `max` characters only when a

@@ -2147,22 +2147,23 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
     throw e;
   }
   if (out.state === "unclaimed") throw new InfraError("runner", `${NO_ROOM} call ${id} was not taken by the session's Task Runner`);
+  // The prompt's own name for a model of its family, else the model that ran (a Codex Task Runner's).
+  const ran = (model: string | null | undefined): string => (model && familyOf(model, [p.model]) === null ? model : p.model);
   // A turn its helper ended at a progress limit or a cut is the session's stop or cut, not the call's failure: the task goes on
   // from the workspace. Its run ends here, so its cost stays whatever the run does next; a done call's reply, which the wait left,
   // is taken and its run ended by the turn's record (turnRecorded).
   if (out.state === "failed" && out.stop) {
     await finishCallRun(db, out);
     const limit: TurnStopLimit = out.stop.limit;
-    return { callId: String(id), cost: null, model: p.model, report: null, stopped: { limit, error: out.error.slice(0, 300), lastText: out.stop.lastText ?? null } };
+    return { callId: String(id), cost: null, model: ran(out.model), report: null, stopped: { limit, error: out.error.slice(0, 300), lastText: out.stop.lastText ?? null } };
   }
   if (out.state === "failed") {
     await finishCallRun(db, out);
     throw new InfraError("call", `call ${id} failed: ${out.error.slice(0, 300)}`);
   }
   const parsed = parseReport(out.text);
-  // The prompt's own name for a model of its family, else the model that ran (a Codex Task Runner's); a harness that reports no cost leaves it unreported.
-  const model = out.model && familyOf(out.model, [p.model]) === null ? out.model : p.model;
-  return { callId: String(id), cost: out.costUsd, model, ...("report" in parsed ? { report: parsed.report } : { report: null, error: parsed.error }), ended: out };
+  // A harness that reports no cost leaves it unreported.
+  return { callId: String(id), cost: out.costUsd, model: ran(out.model), ...("report" in parsed ? { report: parsed.report } : { report: null, error: parsed.error }), ended: out };
 }
 
 export const sessionDeps: SessionDeps = { turn: async (o) => await turnCall(o.db, await itemSessionPrompt(o.db, o.task, o.as, o.toolchains, o.toolchain), o), turnChecksTask: true };
