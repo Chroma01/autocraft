@@ -869,7 +869,9 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
     }
     case "repair-left": {
       const r = row.repair;
-      if (r?.kind === "batch" && !r.left?.includes(event.member)) row.repair = { ...r, left: [...(r.left ?? []), event.member] };
+      if (r?.kind !== "batch") break;
+      // `abandoned`: the batch's end could not be carried out (src/repair/step.ts repairPass), so nothing closes this pull request any more.
+      row.repair = { ...r, ...(r.left?.includes(event.member) ? {} : { left: [...(r.left ?? []), event.member] }), ...(event.abandoned !== undefined && r.abandoned === undefined ? { abandoned: event.abandoned } : {}) };
       break;
     }
     case "permissions-granted":

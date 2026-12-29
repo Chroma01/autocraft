@@ -511,8 +511,10 @@ export async function repairPass(db: Db, now: string, d: RepairDeps): Promise<{ 
     const over = Date.parse(now) - Date.parse(b.updatedAt) > (soft ? GIVE_UP_MS : REFUSED_MS);
     if (b.state === "ending" && over) {
       // The plan could not be carried out (its pull request is not closed, say): every member is given back with that, and the pull
-      // request, if it is still open, is stopped from merging (`repair-left`), as it is when a member leaves.
-      const stop = (m: BatchMember): ItemEvent[] => (b.pr === null ? [] : [{ kind: "repair-left", item: { repo: b.repo, number: b.pr }, at: now, key: `repair-left:${b.repo}#${m.number}:${b.id}`, member: m.number }]);
+      // request, if it is still open, is stopped from merging (`repair-left`), as it is when a member leaves. The event says the stop is
+      // final (`abandoned`): nothing closes it any more, so its status asks a maintainer to, and does not say AutoCraft does. It has a key of
+      // its own, for a member's earlier `repair-left` was applied without the reason.
+      const stop = (m: BatchMember): ItemEvent[] => (b.pr === null ? [] : [{ kind: "repair-left", item: { repo: b.repo, number: b.pr }, at: now, key: `repair-left:${b.repo}#${m.number}:${b.id}:abandoned`, member: m.number, abandoned: why }]);
       const events = b.members.flatMap((m) => [...stop(m), gaveBack(b.repo, m, b.id, `the batch could not be ended: ${why}`, now, String(b.id))]);
       await db.write(async () => {
         await saveBatch(db, b.id, { state: "ended", why: `AutoCraft could not end it: ${why}` }, now);

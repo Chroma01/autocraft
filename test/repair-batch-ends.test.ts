@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { InfraError } from "../src/effects/infra.ts";
+import { waitLine } from "../src/item/line.ts";
 import { loadItemRow, writeItemRow } from "../src/data/item/index.ts";
 import type { LinkFacts } from "../src/item/contract.ts";
 import { at, DIED, live, repairWorld, sound, stateOf, stuck, told, WHO } from "./helpers/repair-world.ts";
@@ -128,6 +129,12 @@ test("a batch whose close GitHub keeps refusing gives every member back, and its
     const batch = w.opened[0]!.number;
     assert.equal(stateOf(r, batch), "waiting", told(r));
     assert.ok(!(await w.row(batch)).mergeQueued, "the pull request is not in the merge queue");
+    const wait = (await w.row(batch)).wait?.detail as { what?: string; abandoned?: true; reason?: string } | undefined;
+    assert.ok(wait?.what === "repair" && wait.abandoned && wait.reason, `its wait says AutoCraft gave up closing it: ${JSON.stringify(wait)}`);
+    const said = waitLine((await w.row(batch)).wait!);
+    assert.match(said, /could not close this repair batch's pull request/);
+    assert.match(said, /A maintainer closes it/);
+    assert.doesNotMatch(said, /AutoCraft closes this pull request/);
   });
 });
 

@@ -448,7 +448,7 @@ function what(event: ItemEvent): string {
     case "repair-held": return event.pr === null ? `Taken into repair batch ${event.batch}` : `Being fixed in #${event.pr} (repair batch ${event.batch})`;
     case "repair-resolve": return `Its conflict with repair batch ${event.batch} is resolved onto ${short(event.base)}`;
     case "repair-ended": return `Left the repair batch: ${event.why}`;
-    case "repair-left": return `#${event.member} left the repair batch: this pull request does not merge`;
+    case "repair-left": return event.abandoned !== undefined ? `The repair batch could not be ended (${event.abandoned}): #${event.member} went back and this pull request does not merge` : `#${event.member} left the repair batch: this pull request does not merge`;
     case "repair-opened": return `Opened for repair batch ${event.batch}: it holds ${event.members.map((n) => `#${n}`).join(", ")}`;
     case "links-changed": return event.from.repo === event.item.repo && event.from.number === event.item.number ? "Its dependency links changed" : `${event.from.repo}#${event.from.number} changed its dependency links or its work`;
     case "run-claimed": return event.runner ? `Task ${event.taskId} claimed by ${event.runner}'s Task Runner` : `Task ${event.taskId} started`;

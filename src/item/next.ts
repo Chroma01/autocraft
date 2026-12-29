@@ -426,6 +426,8 @@ function noChangeFix(f: PrFacts, change: NonNullable<PrFacts["redMainChange"]>):
 function repairNext(f: PrFacts): Next | null {
   const own = f.row.repair;
   if (own?.kind === "batch" && own.left?.length && !f.row.parked) {
+    // The batch gave up ending: no job closes this pull request, and every member went back to its own.
+    if (own.abandoned !== undefined) return githubWait(f, { what: "repair", left: own.left, abandoned: true, reason: own.abandoned }, `AutoCraft could not close this repair batch's pull request (${own.abandoned}): its members went back to their own pull requests`);
     return githubWait(f, { what: "repair", left: own.left }, `${own.left.map((n) => `#${n}`).join(", ")} left the repair batch: the others go on in a new pull request`);
   }
   const m = repairMember(f.row, f.github.head);

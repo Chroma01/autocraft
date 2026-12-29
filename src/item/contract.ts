@@ -346,7 +346,7 @@ export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId
  * `cannot` (ci-unread). `until` is in the detail, as an infra wait's is. A `what: "mirror"` wait with `until` stored before
  * "ci-read" existed is read the same way.
  */
-export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "ci-read" | "upstream" | "deps" | "sensitive" | "dep-default" | "dep-check" | "carry" | "repair"; pr?: number; left?: number[]; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; takeoverAt?: string; proof?: true; until?: string; item?: ItemKey; branch?: string; head?: string; pin?: PinRef; hidden?: true; unchecked?: true; branches?: string[] }>;
+export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "ci-read" | "upstream" | "deps" | "sensitive" | "dep-default" | "dep-check" | "carry" | "repair"; pr?: number; left?: number[]; abandoned?: true; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; takeoverAt?: string; proof?: true; until?: string; item?: ItemKey; branch?: string; head?: string; pin?: PinRef; hidden?: true; unchecked?: true; branches?: string[] }>;
 /** A commit of tracked repo `repo` (its name) that a PR head pins. */
 export type PinRef = { repo: string; commit: string };
 export type AuthorWait = WaitBase<"author", { what: "push" | "reply" | "ready"; asked?: string; askedBy?: string }>;
@@ -863,7 +863,7 @@ export type RepairMember = {
   kind: "member"; head: string; at: string; by: By; batch: number | null; pr: number | null; asked: Ask | null;
   resolve?: { base: string; failed?: string };
 };
-export type Repair = RepairMember | { kind: "batch"; id: number; members: number[]; left?: number[] };
+export type Repair = RepairMember | { kind: "batch"; id: number; members: number[]; left?: number[]; abandoned?: string };
 /**
  * Whether a listed part still holds its item's merge though it is not planned: a fresh check of it (Part.verify), or a regression no
  * person accepted (Part.stop). A repair batch carries such a part to its own pull request as a planned one (src/repair/step.ts partsOf).
@@ -1982,7 +1982,7 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
   /** AutoCraft opened this pull request for repair batch `batch`: it holds `members`' commits at `head`, approved for merge by `by`. */
   | { kind: "repair-opened"; batch: number; head: string; members: number[]; by: By; fullReview: boolean; weight: number; parts: Part[] }
   /** Member `member` left the batch whose pull request this is: it may not merge with that member's commits. */
-  | { kind: "repair-left"; member: number }
+  | { kind: "repair-left"; member: number; abandoned?: string }
   | { kind: "run-claimed"; taskId: number; runId: number; runner: string | null }
   /** `cancelled`: the run ended because its task was cancelled while it ran (CancelledEnd), which its history line says. */
   | { kind: "run-ended"; taskId: number; runId: number; cancelled?: true }
