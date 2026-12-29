@@ -108,7 +108,7 @@ const [
   { connectDb }, { queryDb }, { reloadRepoOwners }, { Client, ONE_QUERY, writeItemNode }, { writeSetting }, { createEnv }, { createWorkspace, execWs, moveWorkspace },
   { sourceArchive }, { workspaceEnv }, { POD_UID }, { WS_POD_PATH }, { WorkspaceSession, WORKSPACE_SERVER }, { addWorkspaceCalls }, { callTaskTool, TASK_TOOLS },
   { mcpReply }, { acceptsEvents, progressTokenOf, toolWaiter }, { writeSnapshot, snapshotFile }, { updateSession }, session, { workspaceCallBundle },
-  { reviewKind }, { reviewContext, reviewContextDeps }, { placeInputs, PR_DIFF_PATH }, { InfraError }, { cachedDiff }, helperModule, { variantOf },
+  { reviewKind }, { reviewContext, reviewContextDeps }, { placeInputs, PR_DIFF_PATH }, { InfraError }, { cachedDiff }, helper, { variantOf },
 ] = await Promise.all([
   import("../src/db/open.ts"), import("../src/db/query-db.ts"), import("../src/repos.ts"), import("../src/mirror.ts"), import("../src/data/control/index.ts"),
   import("../src/build/envs.ts"), import("../src/build/workspaces.ts"), import("../src/build/workspace-launch.ts"), import("../src/build/workspace-pods.ts"),
@@ -137,23 +137,8 @@ type ExecResult = import("../src/build/kube-api.ts").ExecResult;
 type KPod = import("../src/build/kube-api.ts").KPod;
 type WorkspaceToolResult = import("../src/build/workspace-tools.ts").WorkspaceToolResult;
 
-/** The Task Runner helper's parts the replay runs, as the helper's JSDoc declares them loosely. */
+/** The bundle fields the turns below read. */
 type Bundle = { callId: number; tier: string; mcpServers: string[]; keepSession: boolean; resume?: { parentCallId: number }; timeoutSeconds: number; capSeconds?: number };
-type Reply = { ok: boolean; text: string; error?: string; subtype?: string; costUsd?: number; usage?: unknown; turns?: number; sessionId?: string; model?: string };
-type Harnessed = { code: number | null; stdout: string; stamps: string[]; stderr: string; timedOut: boolean; unexpected?: string; limit?: "idle" | "cap"; lastText?: string };
-type Adapter = {
-  defaultTiers: Record<string, string>;
-  detect(cfg: unknown): { bin: string | null; version: string | null };
-  tokenFor(cfg: unknown, timeoutSeconds: number): { token: string } | { problem: string };
-  command(t: object): { cmd: string; args: string[]; env: Record<string, string> };
-  parse(stdout: string, model: string): Reply;
-  tools(stdout: string, stamps: string[]): unknown[];
-};
-const helper = helperModule as unknown as {
-  loadConfig(): { tiers?: Record<string, string> } & Record<string, unknown>; claudeAdapter: Adapter; HELPER_VERSION: string; capOf(b: Bundle): number;
-  harness(c: object, b: object, beat: null, signal: AbortSignal | undefined, adapter: Adapter, root: string, live: null): Promise<Harnessed>;
-  mcpConfig(server: string, names: string[], secret: string): object;
-};
 
 // ---- facts -------------------------------------------------------------------------------------------------------------
 
@@ -345,8 +330,9 @@ const mcpUrl = `http://127.0.0.1:${(mcp.address() as { port: number }).port}`;
 
 const cfg = helper.loadConfig();
 const adapter = helper.claudeAdapter;
-const bin = adapter.detect(cfg).bin;
-if (!bin) throw new Error("claude is not installed where the Task Runner finds it");
+const need = <T>(v: T | null | undefined, problem: string): T => { if (v === null || v === undefined) throw new Error(problem); return v; };
+const bin = need(adapter.detect(cfg).bin, "claude is not installed where the Task Runner finds it");
+const tokenFor = need(adapter.tokenFor, "the Claude adapter reads no login"), toolsOf = need(adapter.tools, "the Claude adapter reads no tool uses");
 const harnessSessions = new Map<number, { dir: string; sessionId: string }>();
 type TurnRecord = {
   callId: number; prompt: string; resumed: boolean; model: string; startedAt: string; ms: number; ok: boolean; text: string; error?: string;
@@ -361,17 +347,18 @@ async function turn(o: TurnRequest): Promise<TurnReply> {
   const p = await session.itemSessionPrompt(o.db, o.task, o.as);
   const { bundle } = workspaceCallBundle(await session.turnCallRequest(o.db, p, o, o.resume));
   const b = { ...bundle, callId: ++callsMade } as Bundle & typeof bundle;
-  const model = ({ ...adapter.defaultTiers, ...cfg.tiers } as Record<string, string>)[b.tier]!;
+  const model = adapter.models(cfg)[b.tier];
+  if (!model) throw new Error(`no model for the ${b.tier} tier`);
   system ??= p.system;
   callArgs = (bundle.hints.claude?.args ?? []) as string[];
   callMeta = { promptId: p.id, promptVersion: p.version, askedModel: p.model, model, effort: p.effort, tier: b.tier, servers: b.mcpServers, capSeconds: b.capSeconds, idleSeconds: (bundle as { idleSeconds?: number }).idleSeconds, maxTurns: (bundle as { maxTurns?: number }).maxTurns };
   // The helper takes no call that would outlast its login. The replay shortens the cap down to 30 min; a login with less room
   // than that waits up to 40 min for its refresh (claude refreshes it in its last minutes).
-  for (const until = Date.now() + 40 * 60_000; "problem" in adapter.tokenFor(cfg, 1800) && Date.now() < until;) await new Promise((r) => setTimeout(r, 30_000));
-  let tok = adapter.tokenFor(cfg, helper.capOf(b));
+  for (const until = Date.now() + 40 * 60_000; "problem" in tokenFor(cfg, 1800) && Date.now() < until;) await new Promise((r) => setTimeout(r, 30_000));
+  let tok = tokenFor(cfg, helper.capOf(b));
   for (const cap of [3600, 2700, 1800]) {
     if (!("problem" in tok) || cap >= helper.capOf(b)) continue;
-    const shorter = adapter.tokenFor(cfg, cap);
+    const shorter = tokenFor(cfg, cap);
     if ("problem" in shorter) continue;
     gaps.push(`Turn ${b.callId} ran with a ${cap / 60} min cap instead of ${helper.capOf(b) / 60} min: the Task Runner's Claude login expires before the longer cap.`);
     b.capSeconds = cap;
@@ -398,7 +385,7 @@ async function turn(o: TurnRequest): Promise<TurnReply> {
   const stopped = r.limit ?? (reply.subtype === "error_max_turns" ? "turns" : undefined);
   turnsDone.push({
     callId: b.callId, prompt: o.prompt, resumed: !!parent, model: reply.model ?? model, startedAt: new Date(started).toISOString(), ms: Date.now() - started, ok: reply.ok, text: reply.text,
-    ...(reply.error && { error: reply.error }), costUsd: reply.costUsd ?? null, usage: reply.usage, harnessTurns: reply.turns, ...(stopped && { stopped }), tools: adapter.tools(r.stdout, r.stamps), transcript,
+    ...(reply.error && { error: reply.error }), costUsd: reply.costUsd ?? null, usage: reply.usage, harnessTurns: reply.turns, ...(stopped && { stopped }), tools: toolsOf(r.stdout, r.stamps), transcript,
   });
   log(`turn ${b.callId}: ${reply.ok ? "replied" : `failed (${stopped ?? reply.error ?? r.unexpected ?? "no result"})`} after ${Math.round((Date.now() - started) / 1000)} s, $${(reply.costUsd ?? 0).toFixed(2)}`);
   if (r.unexpected) throw new InfraError("call", `call ${b.callId} failed: ${r.unexpected}`);
