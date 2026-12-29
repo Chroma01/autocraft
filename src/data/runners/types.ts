@@ -34,10 +34,14 @@ export type NewCall = {
   restricted?: boolean;
 };
 /**
- * What a follow-up turn's resume reads of its parent call: its end, its harness session id, the Task Runner login and credential
- * that ran it, and `tokenLive`: that credential still exists and has not expired.
+ * What a follow-up turn's resume reads of its parent call: its end, its harness session id, the harness and the Task Runner login and
+ * credential that ran it, `tokenLive`: that credential still exists and has not expired, and `runner`: what that Task Runner last
+ * reported as its harness and version (null before its first report).
  */
-export type SessionParent = { id: number; state: CallState; sessionId: string | null; userLogin: string | null; tokenId: number | null; endedAt: number | null; tokenLive: boolean };
+export type SessionParent = {
+  id: number; state: CallState; sessionId: string | null; harness: string | null; userLogin: string | null; tokenId: number | null; endedAt: number | null; tokenLive: boolean;
+  runner: { harness: string; helperVersion: string | null } | null;
+};
 export type CallSummary = {
   id: number; state: CallState; error: string | null; promptId: string; items: ItemRef[]; userLogin: string | null; ownLane: boolean;
   runId: number | null; since: number; consumedAt: number | null; jobId: number | null;
@@ -56,7 +60,7 @@ export type QueuedCall = {
   askedModel: string; queuedMs: number; queuedSince: number | null; error: string | null; level: number; jobId: number | null; since: number;
   /** Queue class and the call's repo: the inputs of the pure queue order. */
   cls: number; repo: string | null;
-  /** A workspace session's call, which only the claude harness takes (src/remote/calls.ts leaseOne); absent where it was not read. */
+  /** A workspace session's call, which only runners that take workspace calls take (src/remote/view.ts workspaceGap); absent where it was not read. */
   workspace?: boolean;
   /** A turn of an item session (`remote_calls.item_session`), which the no-taker sweep keeps for its runner's known hold; absent where it was not read. */
   itemSession?: boolean;
@@ -141,6 +145,8 @@ export type RunnerSnapshot = {
    * them; absent: none read. `reviewMarks`: the review-channel mark of each item whose review a review channel started, by `repo#number`.
    */
   restricted?: RunnerRow[]; reviewMarks?: ReadonlyMap<string, ReviewChannelMark>;
+  /** The setting `codex_workspaces`: whether Codex Task Runners take workspace calls (src/remote/view.ts workspaceGap). */
+  codexWorkspaces: boolean;
 };
 /**
  * An item's review-channel mark (data/discord reviewChannelMarks): who started its review there, and when. `counted`: whether that start
@@ -182,7 +188,8 @@ export type ClaimFacts = {
   lost: number[]; gone: number[];
 };
 export type LeaseSource = {
-  bundle: string; baseStdin: string | null; jobId: number | null; step: string; stage: number; promptId: string; promptVersion: string; askedModel: string; items: ItemRef[];
+  /** `parentHarness`: the harness that holds the session a follow-up continues; null for another call. */
+  bundle: string; baseStdin: string | null; parentHarness: string | null; jobId: number | null; step: string; stage: number; promptId: string; promptVersion: string; askedModel: string; items: ItemRef[];
 };
 /** What a lease records of the claim. */
 export type LeaseClaim = { harness: string; harnessVersion: string; root?: string | null; requestId?: string | null; ownLane?: boolean; /** The lease can be steered (remote_calls.steer). */ steer?: boolean };

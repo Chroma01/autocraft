@@ -5,6 +5,8 @@
 // src/task/review/plan.ts reads from the diff as a suggestion; the session decides how to split the work. Past the small tier it
 // must start at least a correctness and an edges reviewer per area: compared with specialist passes on the same pull requests, a
 // session that started none missed second-tier defects (a sibling event variant, a flat input, an early return skipping a reset).
+// A harness that starts no subagents (Codex) reads soloSection in place of the session's section: the same plan and instructions, each
+// reviewer's pass done by the session itself, one after the other (TaskBundle.withoutSubagents).
 import type { ItemKey } from "../../item/contract.ts";
 import { LENS_TEXT, REVIEW_LENSES } from "../../prompts/tasks.ts";
 import type { SubagentDef } from "../../build/workspace-call.ts";
@@ -55,16 +57,50 @@ const lensName = (l: string): string => (LENS_TEXT as Record<string, string>)[l]
 const EDGES = "edges";
 
 /** The plan the diff suggests, for the session: the change's size and, past the small tier, each area with its diff file and lenses (edges after correctness). */
-function planText(plan: ReviewPlan, areaPaths: readonly string[]): string {
+function planText(plan: ReviewPlan, areaPaths: readonly string[], who: "reviewers" | "passes" = "reviewers"): string {
   const size = `${plan.lines} changed lines in ${plan.files} files (lockfiles, generated and vendored files not counted)`;
   if (plan.tier === "small") return `This change is small: ${size}. Review it yourself.`;
   const lenses = (ls: readonly string[]): string => {
     const n = ls.filter((l) => l === "correctness").length;
-    return [...new Set(ls)].flatMap((l) => (l === "correctness" ? [n > 1 ? `correctness (${n} reviewers)` : l, EDGES] : [l])).join(", ");
+    return [...new Set(ls)].flatMap((l) => (l === "correctness" ? [n > 1 ? `correctness (${n} ${who})` : l, EDGES] : [l])).join(", ");
   };
   const areas = plan.areas.map((a, k) => `${k + 1}. ${data(a.name)}: ${a.lines} lines in ${a.files.length} files${areaPaths[k] ? `, diff at ${areaPaths[k]}` : `, diff at ${PR_DIFF_PATH}`}; lenses: ${lenses(a.lenses)}.`);
-  const capped = plan.capped ? ` To stay within about ${SESSION_REVIEWERS_MAX} reviewers it ${plan.capped === "areas" ? "dropped lenses and grew areas past the usual size" : "dropped the lenses that found least"}.` : "";
-  return [`${size}. Reviewers are required. The plan this diff suggests, ${plan.areas.length > 1 ? `in ${plan.areas.length} areas` : "as one area"}:${capped}`, ...areas].join("\n");
+  const capped = plan.capped ? ` To stay within about ${SESSION_REVIEWERS_MAX} ${who} it ${plan.capped === "areas" ? "dropped lenses and grew areas past the usual size" : "dropped the lenses that found least"}.` : "";
+  return [`${size}. ${who === "passes" ? "Passes" : "Reviewers"} are required. The plan this diff suggests, ${plan.areas.length > 1 ? `in ${plan.areas.length} areas` : "as one area"}:${capped}`, ...areas].join("\n");
+}
+
+const lensNames = (): string => [...REVIEW_LENSES.map((l) => `${l} (${lensName(l)})`), `${EDGES} (Edge cases)`].join(", ");
+
+/** The specialist pass's instructions as they run now (maintainers' edits included), up to its report format: a session that does the passes itself reports once, as a review. */
+function passRules(item: ItemKey): string {
+  const text = turnText("task.review.find", item, ""), end = text.indexOf("\n## Report");
+  return (end < 0 ? text : text.slice(0, end)).trim();
+}
+
+/**
+ * The session's section in a harness that starts no subagents (sessionSection's place): the same plan, with each reviewer's pass done
+ * by the session itself under the pass's own instructions.
+ */
+export function soloSection(item: ItemKey, plan: ReviewPlan, areaPaths: readonly string[]): string {
+  if (plan.tier === "small") return `## The plan from the diff\n\n${planText(plan, areaPaths, "passes")}`;
+  return [
+    "## Your review passes",
+    `Review the change in passes, one after the other, all of them yourself in this session. A pass is one full reading of one area of the change through one lens of the review checklist (${lensNames()}), done as a separate reviewer would do it who has only that lens. The pull request's title and body are also at ${ITEM_PATH}.`,
+    [
+      "How to do them, from what the review evaluation found:",
+      `- One reading misses much past about ${SMALL_LINES} changed lines. Split the change into areas of up to about ${AREA_LINES} changed lines (directories that change together); the plan below suggests areas, and you may choose others. Each area requires at least one pass on the correctness lens and one on the ${EDGES} lens. Add a pass on each other lens that has something to read there. A second correctness pass on an area, reading its files in another order, finds defects the first misses.`,
+      "- Run a lens only where it has something to read: build only where build or CI files changed; specs only where documents or doc comments changed or the body makes claims to check.",
+      `- Do at most about ${SESSION_REVIEWERS_MAX} passes. Past that, drop the lenses that found least first: the second correctness pass, then contracts, build, errors, specs, rules and lifecycle. Never drop an area's required correctness and ${EDGES} passes.`,
+      "- In each pass, read the area's diff file again from start to end with only that lens in mind, and open the code it depends on. Do not cut a pass short because an earlier pass read the same files or found defects there.",
+      "- Keep the results of each pass as notes for yourself: every candidate defect with its file, line, evidence and what triggers it, the code you cleared with the file:line that shows it, and the files you did not read. Send no message between passes: a message without a tool call ends the session. Your one reply is the review's report, after the last pass.",
+      "- After the last pass, check every candidate again before you report it: open the cited file and line and read the code it depends on. Report only what the code shows, and merge duplicates. Leave out candidates that are style only (naming, wording, formatting or tidiness) unless the code shows an effect on behaviour; a comment, document or spec that says something the code does not do is a defect, not style.",
+      "- Then review what the passes did not cover: a lens or area you left out, and files you did not read.",
+    ].join("\n"),
+    "## The instructions of each pass",
+    "These are the instructions a separate reviewer gets for one pass. In each pass you are that reviewer: the plan names your lens and area, and the later step they speak of is your own check after the last pass.",
+    `<pass_instructions>\n${passRules(item)}\n</pass_instructions>`,
+    `## The plan from the diff\n\n${planText(plan, areaPaths, "passes")}`,
+  ].join("\n\n");
 }
 
 /**
@@ -72,7 +108,7 @@ function planText(plan: ReviewPlan, areaPaths: readonly string[]): string {
  * suggests. `areaPaths`: each area's diff file, none with one area.
  */
 export function sessionSection(plan: ReviewPlan, areaPaths: readonly string[]): string {
-  const lensList = [...REVIEW_LENSES.map((l) => `${l} (${lensName(l)})`), `${EDGES} (Edge cases)`].join(", ");
+  const lensList = lensNames();
   return [
     "## Your reviewers",
     `You can start reviewers with the Agent tool: subagent_type reviewer-sonnet or reviewer-haiku. Each checks the change through one lens of the review checklist (${lensList}) with the same read-only tools as you, and replies with candidate defects (file, line, evidence; "minor": true marks a style-only one) and the code it cleared as correct. A reviewer knows only what you tell it: give it its lens, its area (the files and the area's diff file) and the order to read the files in. It finds the pull request's title and body at ${ITEM_PATH}. Start no other subagent.`,

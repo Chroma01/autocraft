@@ -38,10 +38,11 @@ export async function loadSessionParents(db: Db, ids: number[], nowMs: number): 
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("main.remote_calls as c")
     .leftJoin("main.mcp_tokens as t", (j) => j.onRef("t.id", "=", "c.token_id").on("t.expires_at", ">", new Date(nowMs).toISOString()))
-    .select(["c.id", "c.state", "c.session_id", "c.user_login", "c.token_id", "c.ended_at", "t.id as live_token"]).where(inList(db, "c.id", ids, "bigint")));
+    .leftJoin("main.remote_helpers as h", (j) => j.onRef("h.token_id", "=", "c.token_id").on("h.reported_at", ">", 0))
+    .select(["c.id", "c.state", "c.session_id", "c.harness", "h.harness as runner_harness", "h.helper_version", "c.user_login", "c.token_id", "c.ended_at", "t.id as live_token"]).where(inList(db, "c.id", ids, "bigint")));
   return new Map(rows.map((r) => [Number(r.id), {
-    id: Number(r.id), state: r.state as CallState, sessionId: r.session_id, userLogin: r.user_login, tokenId: r.token_id === null ? null : Number(r.token_id),
-    endedAt: r.ended_at === null ? null : Number(r.ended_at), tokenLive: r.live_token !== null,
+    id: Number(r.id), state: r.state as CallState, sessionId: r.session_id, harness: r.harness, userLogin: r.user_login, tokenId: r.token_id === null ? null : Number(r.token_id),
+    endedAt: r.ended_at === null ? null : Number(r.ended_at), tokenLive: r.live_token !== null, runner: r.runner_harness === null ? null : { harness: r.runner_harness, helperVersion: r.helper_version },
   }]));
 }
 

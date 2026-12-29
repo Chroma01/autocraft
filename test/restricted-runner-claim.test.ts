@@ -10,7 +10,7 @@ import { REVIEW_WINDOW_MS, addReviewStart, countReviewStart, pruneReviewStarts }
 import { loadRunnerSnapshot } from "../src/data/runners/index.ts";
 import { randomToken, sha256hex } from "../src/dash/server/crypto.ts";
 import type { RestrictedCaller } from "../src/dash/mcp/tokens.ts";
-import { enqueueCall, parseClaim, REQUIRED_HELPER } from "../src/remote/calls.ts";
+import { enqueueCall, parseClaim } from "../src/remote/calls.ts";
 import { approveRestrictedLogin, startLogin } from "../src/remote/device-login.ts";
 import { parseStatus, storeStatus } from "../src/remote/helpers.ts";
 import { PROTOCOL_VERSION } from "../src/remote/protocol.ts";
@@ -32,7 +32,7 @@ const queue = async (number: number, forLogin: string | null): Promise<number> =
     promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", items: [{ repo: "photocraft", number }], level: 0, maxAttempts: 1, bundle,
     ...(forLogin !== null && { forLogin, boundSlot: true, restricted: true }),
   }, Date.now());
-const claim = async () => await claimRestricted(db, olli, parseClaim({ requestId: `req-${randomToken(8)}`, protocol: PROTOCOL_VERSION, helperVersion: REQUIRED_HELPER, harness: "claude", harnessVersion: "2.1", tiers: { top: "opus" } }), Date.now());
+const claim = async (harness: "claude" | "codex" = "claude") => await claimRestricted(db, olli, parseClaim({ requestId: `req-${randomToken(8)}`, protocol: PROTOCOL_VERSION, helperVersion: "1.17.0", harness, harnessVersion: "2.1", tiers: { top: harness === "codex" ? "gpt-6.3-astra" : "opus" } }), Date.now());
 const stateOf = async (id: number) => (await db.get(db.k.selectFrom("remote_calls").select(["state", "token_id"]).where("id", "=", id)))!;
 
 before(async () => {
@@ -57,18 +57,19 @@ before(async () => {
   olli = { kind: "restricted", tokenId, login: "olli", discordUser: "hash-olli", expiresAt: new Date(t0 + 86_400_000).toISOString() };
 });
 
-test("a restricted runner leases its owner's review-channel review, not another user's review or a pipeline call", async () => {
+for (const harness of ["claude", "codex"] as const) test(`a restricted ${harness} runner leases its owner's review-channel review, not another user's review or a pipeline call`, async () => {
   const pias = await queue(5, "pia");
   const pipeline = await queue(4, null);
   const own = await queue(4, "olli");
 
-  const first = await claim();
+  const first = await claim(harness);
   assert.ok(first.lease, `leased nothing: ${"reason" in first ? first.reason : ""}`);
   assert.deepEqual({ ...await stateOf(own) }, { state: "leased", token_id: olli.tokenId });
 
-  const second = await claim();
+  const second = await claim(harness);
   assert.equal(second.lease, null);
   for (const id of [pias, pipeline]) assert.equal((await stateOf(id)).state, "queued", `call ${id} stays queued for others`);
+  await db.run(db.k.updateTable("remote_calls").set({ state: "failed" }).where("state", "in", ["queued", "leased"]));
 });
 
 test("once a maintainer approves the item, its owner's restricted runner no longer leases its review", async () => {

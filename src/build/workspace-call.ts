@@ -1,4 +1,4 @@
-// A remote call whose session works in a workspace: Claude Code with its own tools off and the `work` MCP server
+// A remote call whose session works in a workspace: a harness with its own tools off and the `work` MCP server
 // (src/build/workspace-relay.ts) beside any other per-lease servers, bound to the workspace so the dashboard routes the
 // session's tool calls to it and the job that waits for the call (awaitCall) serves them.
 import type { CallLane } from "../data/runners/index.ts";
@@ -30,7 +30,7 @@ export type WorkspaceCallRequest = {
   tier: Tier;
   effort: TaskBundle["effort"];
   stdin: string;
-  /** Replaces Claude Code's system prompt when given. */
+  /** Replaces the harness's own system prompt when given. */
   system?: string | null;
   timeoutSeconds: number;
   /** The progress limits (TaskBundle.capSeconds, idleSeconds): helpers from 1.6.0 run to `cap` while the session progresses; older ones keep `timeoutSeconds`. */
@@ -74,6 +74,8 @@ export type WorkspaceCallRequest = {
    * (`tools`), and in the foreground: the session waits for its reply, so its work and cost stay inside the call.
    */
   agents?: Record<string, SubagentDef>;
+  /** With `agents`: the part of `stdin` about them, and what a harness that starts no subagents reads in its place (TaskBundle.withoutSubagents). */
+  withoutSubagents?: { section: string; text: string };
 };
 
 /**
@@ -132,7 +134,7 @@ export function workspaceCallBundle(r: WorkspaceCallRequest): { bundle: Omit<Tas
     referenceRepo: r.referenceRepo && extra.includes(REFERENCE_SERVER) ? r.referenceRepo : null,
     bundle: {
       promptId: r.promptId, promptVersion: r.promptVersion, tier: r.tier, effort: r.effort, timeoutSeconds: r.timeoutSeconds, ...(r.limits && { capSeconds: r.limits.capSeconds, idleSeconds: r.limits.idleSeconds }), ...(r.itemSession && { itemSession: true }), maxTurns: r.maxTurns,
-      stdin: r.stdin, system: r.system ?? null, mounts: [], mcpServers: servers, keepSession: r.keepSession === true, ...(r.tools && { workspaceTools: [...r.tools] }), ...(r.writersOnly && { writersOnly: true as const }),
+      stdin: r.stdin, system: r.system ?? null, mounts: [], mcpServers: servers, keepSession: r.keepSession === true, ...(r.tools && { workspaceTools: [...r.tools] }), ...(r.writersOnly && { writersOnly: true as const }), ...(r.withoutSubagents && { withoutSubagents: r.withoutSubagents }),
       ...(r.parentId !== undefined && { resume: { parentCallId: r.parentId } }),
       hints: { claude: { args: workspaceClaudeArgs(r, servers), ...(agents !== undefined && { agents }) } },
     },

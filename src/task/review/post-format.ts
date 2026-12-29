@@ -4,24 +4,7 @@
 import { dropMarkup, outsideCode, scrubMarkdown, type ScrubOptions } from "./public-text.ts";
 
 export { outsideCode };
-
-/**
- * The display name of a model id. A prompt's alias names the family ("opus" -> "Opus"); a full id names the product and
- * version ("claude-opus-5-5" -> "Claude Opus 5.5", "claude-opus-4-1-20250805" -> "Claude Opus 4.1", "gpt-6.2-astra" ->
- * "Codex Astra 6.2"). Other ids are returned as they are.
- */
-export function modelLabel(id: string | null | undefined): string {
-  const t = (id ?? "").trim();
-  const m = /^(claude-)?(opus|sonnet|haiku)(?:-(\d+)(?:-(\d{1,2}))?)?(?:-\d{8})?(?:\[[^\]]*\])?$/i.exec(t);
-  if (m) {
-    const name = m[2]!.charAt(0).toUpperCase() + m[2]!.slice(1).toLowerCase();
-    const version = m[3] ? ` ${m[3]}${m[4] ? `.${m[4]}` : ""}` : "";
-    return `${m[1] ? "Claude " : ""}${name}${version}`;
-  }
-  const a = /^(?:gpt-(\d+(?:\.\d+)?)-)?astra$/i.exec(t);
-  if (a) return `Codex Astra${a[1] ? ` ${a[1]}` : ""}`;
-  return t || "unknown model";
-}
+export { modelLabel } from "../../../web/src/lib/modelLabel.ts";
 
 /**
  * One line of plain text: no mentions (nobody gets pinged), no raw HTML tags outside code. Cut to `max` characters only when a

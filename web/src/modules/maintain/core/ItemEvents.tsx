@@ -7,6 +7,7 @@ import { CaretDownIcon, CaretRightIcon, GearSixIcon, GithubLogoIcon, UserIcon, t
 import { t } from "../../../../../src/i18n/index.ts";
 import type { EventGroup, ItemEntry } from "../../../api/v2";
 import { clock, span } from "../../../lib/format";
+import { modelLabel } from "../../../lib/modelLabel";
 import { Button } from "../../../ui/atoms/Button";
 import { TextButton } from "../../../ui/atoms/TextButton";
 import { Th } from "../../../ui/atoms/Th";
@@ -131,7 +132,7 @@ function EventLine({ e, open, focused, onToggle }: { e: ItemEntry; open: boolean
                   <tr className="align-top text-ink/80">
                     <td className="num">{r.try}</td>
                     <td>{r.runner ?? "–"}</td>
-                    <td>{r.model ?? "–"}</td>
+                    <td>{r.model ? modelLabel(r.model) : "–"}</td>
                     <td className="num">{r.turns}{r.toolCalls !== undefined && r.durationMs === null && t(" · {n} tool calls", { n: r.toolCalls })}</td>
                     <td>
                       {r.durationMs !== null ? span(r.durationMs) : t("running")}

@@ -80,7 +80,7 @@ export function setupSteps(baseUrl: string | null, platform: string | undefined)
   const dir = mac ? "~/Library/Application Support/autocraft" : "~/.local/share/autocraft";
   return [
     t("**Connect your own Task Runner** ({platform})", { platform: mac ? "macOS" : "Linux" }),
-    t("It reviews only the pull requests and issues you post in a review channel, with AutoCraft's prompts and steps, on your own Claude subscription."),
+    t("It reviews only the pull requests and issues you post in a review channel, with AutoCraft's prompts and steps, on your own Claude or Codex subscription."),
     t("1. Download it: `mkdir -p \"{dir}\" && curl -fsSL -o \"{dir}/autocraft.mjs\" {url}`", { dir, url: `${base}${ROUTES.helperMcp}` }),
     t("2. Set it up (it installs what is missing, asking first): `node \"{dir}/autocraft.mjs\" setup`", { dir }),
     t("3. Send `/autocraft runner connect` here: it replies, to you only, with a command that stores your Task Runner's credential. Run it on the same computer."),

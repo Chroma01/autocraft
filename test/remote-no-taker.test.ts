@@ -345,7 +345,7 @@ test("a ready non-claude runner is no taker for a bound workspace call, so the s
   assert.equal(await sweep(t0 + NO_TAKER_MS), 1);
   const gone = await row(wsCall);
   assert.equal(gone.state, "failed");
-  assert.match(gone.error ?? "", /for dave: none of their ready Task Runners runs the claude harness/);
+  assert.match(gone.error ?? "", /for dave: none of their ready Task Runners takes pull request or issue work \(one needs Task Runner 1\.17\.0 or newer\)/);
   assert.equal((await row(plainCall)).state, "queued");
 
   // A ready claude runner of dave's offering the tier is a taker for the bound workspace call.

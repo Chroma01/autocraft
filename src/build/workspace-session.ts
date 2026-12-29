@@ -6,7 +6,7 @@
 import { createHash } from "node:crypto";
 import type { Db } from "../db/index.ts";
 import { tierOfModel } from "../remote/mode.ts";
-import { noOwnRunnerReason, ownTaker } from "../remote/takers.ts";
+import { noOwnTaker } from "../remote/takers.ts";
 import { awaitCall, type Outcome } from "../remote/calls.ts";
 import { finishCallRun } from "../agents/runs.ts";
 import { addSession, claimSession, loadSessions, loadWorkspaceCallSince, moveWorkspaces, patchSessions, sweepSessions as sweepRows } from "../data/build/index.ts";
@@ -79,8 +79,8 @@ export async function requestTrySession(db: Db, r: TryRequest): Promise<number> 
   if (!(await loadItems(db, [{ repo: r.repo, number: r.item }], "ref")).size) throw new BuildError(404, `${r.repo}#${r.item} is not in the mirror`);
   // Checked at the request: a call bound to this user that none of their runners may take would wait queued for ever.
   // Only their runners count, whatever their My repos say (the call is bound to them).
-  if (!await ownTaker(db, r.forLogin, { prompt_id: TRY_PROMPT_ID, repos: [r.repo], tier: IMPLEMENT_TIER }))
-    throw new BuildError(409, noOwnRunnerReason(r.forLogin));
+  const noTaker = await noOwnTaker(db, r.forLogin, { prompt_id: TRY_PROMPT_ID, repos: [r.repo], tier: IMPLEMENT_TIER, workspace: true });
+  if (noTaker !== null) throw new BuildError(409, noTaker);
   const bytes = Buffer.byteLength(r.prompt, "utf8");
   if (!r.prompt.trim()) throw new BuildError(400, "the prompt is empty");
   if (bytes > TRY_PROMPT_MAX_BYTES) throw new BuildError(400, `the prompt is ${bytes} bytes; at most ${TRY_PROMPT_MAX_BYTES}`);

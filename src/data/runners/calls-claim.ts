@@ -65,8 +65,9 @@ export async function loadClaim(db: Db, caller: ClaimCaller, opts: { requestId?:
 /** The queued call about to be leased, with its bundle (not in the queue read). */
 export async function loadLeaseSource(db: Db, id: number): Promise<LeaseSource | null> {
   const q = queryDb(db);
-  const r = await q.get(q.k.selectFrom("main.remote_calls").select(["bundle", "base_stdin", "job_id", "step", "stage", "prompt_id", "prompt_version", "asked_model", "items"]).where("id", "=", id).where("state", "=", "queued"));
-  return r ? { bundle: r.bundle, baseStdin: r.base_stdin, jobId: r.job_id, step: r.step, stage: Number(r.stage), promptId: r.prompt_id, promptVersion: r.prompt_version, askedModel: r.asked_model, items: JSON.parse(r.items) as ItemRef[] } : null;
+  const r = await q.get(q.k.selectFrom("main.remote_calls as c").leftJoin("main.remote_calls as p", "p.id", "c.parent_id")
+    .select(["c.bundle", "c.base_stdin", "p.harness as parent_harness", "c.job_id", "c.step", "c.stage", "c.prompt_id", "c.prompt_version", "c.asked_model", "c.items"]).where("c.id", "=", id).where("c.state", "=", "queued"));
+  return r ? { bundle: r.bundle, baseStdin: r.base_stdin, parentHarness: r.parent_harness, jobId: r.job_id, step: r.step, stage: Number(r.stage), promptId: r.prompt_id, promptVersion: r.prompt_version, askedModel: r.asked_model, items: JSON.parse(r.items) as ItemRef[] } : null;
 }
 
 /**

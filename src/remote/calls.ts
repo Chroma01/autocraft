@@ -17,7 +17,7 @@ import { joinParts, TASK_BUDGET_CLAUDE, taskBudgetOf, withoutTaskBudget, withTas
 import { TURN_LIMIT_SUBTYPE } from "./turn-limit.ts";
 import { scrub } from "../runner/scrub.ts";
 import { remoteToolRows } from "../agents/tools.ts";
-import { setting, SETTINGS, snapshotTrackedRepos } from "../data/control/index.ts";
+import { readConfig, setting, SETTINGS, snapshotTrackedRepos } from "../data/control/index.ts";
 import { loadPublicNamesOf, pruneReviewStarts } from "../data/discord/index.ts";
 import { CALL_WAIT_LIMIT, onWake, wakeKey, wakeListening } from "../data/jobs/index.ts";
 import * as runners from "../data/runners/index.ts";
@@ -48,7 +48,7 @@ import { DISCORD_SHARED_FIRST_MS, POOL_ROOM_WAIT_MS } from "../stages/registry.t
 import { orderedOf, releaseSkip, skipsRunner, type Cand } from "./cands.ts";
 import { pickCounts } from "./picks-rules.ts";
 import { fastLaneFits, judges, roleFits, runnerTakes, sameLogin } from "./rules.ts";
-import { itemFilterIn, LOGIN_CUT_MIN_MS, LOGIN_ROOM_SLACK_MS, olderVersion, settingsOf, WORKSPACE_HELPER, type RemoteView } from "./view.ts";
+import { itemFilterIn, LOGIN_CUT_MIN_MS, LOGIN_ROOM_SLACK_MS, olderVersion, settingsOf, WORKSPACE_HELPER, workspaceGap, workspaceNeeds, type RemoteView } from "./view.ts";
 import { runnerChanged } from "./core-events.ts";
 import type { Db } from "../db/index.ts";
 import { currentScope, outsideJob } from "../runner/job-scope.ts";
@@ -81,16 +81,25 @@ const CLAIM_SESSIONS_MARGIN_MS = 60_000;
  * Why a follow-up turn on the session of `parent` (runners.loadSessionParents) should not be queued for `login`'s Task Runner, which
  * could never take it, so the turn starts a fresh session at once; null when it may be. Its parent must have ended done with a harness
  * session, on a runner of `login` whose credential still lives, and recently enough that the runner still keeps the session
- * (HELPER_SESSION_TTL_MS). Pure.
+ * (HELPER_SESSION_TTL_MS). That runner must still run the harness that holds the session and take workspace calls (view.ts
+ * workspaceGap with `codexWorkspaces`, the setting `codex_workspaces`). Pure.
  */
-export function resumeRefusal(parent: runners.SessionParent | undefined, login: string, nowMs: number): string | null {
+export function resumeRefusal(parent: runners.SessionParent | undefined, login: string, nowMs: number, codexWorkspaces: boolean): string | null {
   if (!parent) return "its call is gone";
   if (parent.state !== "done") return `call ${parent.id} did not end with a reply`;
   if (parent.sessionId === null) return `call ${parent.id} kept no harness session`;
   if (parent.userLogin === null || !sameLogin(parent.userLogin, login)) return `call ${parent.id} ran on another login's Task Runner than ${login}`;
   if (parent.tokenId === null || !parent.tokenLive) return `the Task Runner credential that ran call ${parent.id} was removed or expired`;
   if (parent.endedAt === null || nowMs - parent.endedAt > HELPER_SESSION_TTL_MS - RESUME_TTL_MARGIN_MS) return `call ${parent.id} ended too long ago for its Task Runner to keep the session`;
+  if (parent.runner) return sessionGap(parent.id, parent.harness, parent.runner, codexWorkspaces);
   return null;
+}
+
+/** Why a runner cannot go on with the workspace session of call `parentId`, which `held` (its harness) holds; null when it can. Pure. */
+function sessionGap(parentId: number, held: string | null, r: { harness: string; helperVersion: string | null }, codexWorkspaces: boolean): string | null {
+  if (held !== null && held !== r.harness) return `call ${parentId} ran in the ${held} harness and its Task Runner now runs ${r.harness}`;
+  const gap = workspaceGap(r, codexWorkspaces);
+  return gap && `the Task Runner of call ${parentId} ${workspaceNeeds(gap, r)}`;
 }
 /** Seconds a helper waits before claiming again when nothing could be taken. */
 export const CLAIM_RETRY_S = scaledS(15);
@@ -619,8 +628,8 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
   // Calls the latest try could have taken but for their time limit (Claim.maxTimeoutSeconds): the claim then counts as no
   // idle helper's, so other runners do not pass over those calls for it, and its empty reply says why.
   let tooLong = 0;
-  // Workspace calls the latest try left because the helper is older than WORKSPACE_HELPER; they stay queued for other runners.
-  let oldHelper = 0;
+  // Workspace calls the latest try left because this runner takes none (view.ts workspaceGap), and what it needs; they stay queued for other runners.
+  let unable = 0, needs = "";
   const attempt: ClaimTry = async (now, { quick, live }) => {
     // A quick try with nothing to take changes nothing; the full tries, at least every RETRY_MS, check the credential as well.
     if (quick && accepted) {
@@ -629,7 +638,7 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
       if (!claimOrder(orderedOf(queue, now), orderReadsOf(v, login), caller, tiers, repos, claim.sessions ?? [], now, { fastLane: fast, bound, lane: mode }).length) return null;
     }
     tooLong = 0;
-    oldHelper = 0;
+    unable = 0;
     const x = (now === nowMs && pending) || await claimReads(db, caller, now);
     pending = null;
     const f = x.facts, set = f.settings;
@@ -689,7 +698,7 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
         }, started, started || took ? tierTokens(w.view, r.tier) : null, !fast && !own && !lane && f.idle, live);
         // The client left, or shutdown answered the claim: nothing is leased to nobody.
         if (got === "gone") return null;
-        if (got === "old") { oldHelper++; continue; }
+        if (typeof got === "object" && got && "needs" in got) { unable++; needs = got.needs; continue; }
         if (got === "limit") {
           limited = true;
           continue;
@@ -713,10 +722,10 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
     // nothing about the helper's other slots.
     // A claim that left calls for want of login room is no idle helper's (its renewal is recorded by noteLoginRoom).
     idle: async (now) => {
-      if (!tooLong && !fast && !own && !oldHelper) await runners.markHelperIdle(db, caller, { now, tiers: [...tiers] });
+      if (!tooLong && !fast && !own) await runners.markHelperIdle(db, caller, { now, tiers: [...tiers] });
     },
     empty: async (now, held) => ({ lease: null, retryAfter: held ? scaledS(1) : CLAIM_RETRY_S, reserve: last?.at === now ? last.reserve : settingsOf(await runners.loadRunnerSnapshot(db, now), login).reserve,
-      ...(!tooLong && oldHelper && { reason: `${oldHelper} queued workspace call${oldHelper === 1 ? "" : "s"} need a helper of ${WORKSPACE_HELPER} or newer, this one is ${claim.helperVersion}: update the Task Runner` }),
+      ...(!tooLong && unable && { reason: `${unable} queued workspace call${unable === 1 ? "" : "s"} not taken: this Task Runner (${claim.helperVersion}) ${needs}` }),
       ...(tooLong && { reason: `${tooLong} queued call${tooLong === 1 ? " needs" : "s need"} more time than the ${Math.max(0, Math.floor((claim.maxTimeoutSeconds! * 1000 - (now - nowMs)) / 60_000))} min this Task Runner's harness login has before its refresh` }) }),
     slots: () => last?.slots ?? 0,
     maxCalls: async (now) => last?.maxCalls ?? (await runners.loadClaimFacts(db, caller, { now })).maxCalls,
@@ -767,18 +776,26 @@ const RENEWAL_SAME_MS = 60_000;
 /**
  * Leases call `r` to the caller (runners.leaseCall: one transaction under the login's lease lock, every condition in its
  * compare-and-set). The run's stored prompt is built before: scrubbing and compressing a large prompt takes milliseconds. A
- * call whose bundle lists the workspace server goes only to the claude harness, with the resume note of its workspace. `started`: work
+ * call whose bundle lists the workspace server goes only to a runner that takes workspace calls (view.ts workspaceGap, with the
+ * setting as it is now), with the resume note of its workspace; another gets what it `needs` to take one. A follow-up goes only to the
+ * harness that holds its session: one this runner cannot go on with is withdrawn for a fresh session. `started`: work
  * the caller started, approved or took (started.ts); `tiered`: for that work or a call bound to another person, the credentials that
  * serve its tier (started.ts tierTokens); null for other work.
  */
-async function leaseOne(db: Db, caller: Caller, claim: Claim, r: Cand, timeoutMs: number | null, caps: { perRunner: number | null; interactive: number | null }, started: boolean, tiered: readonly number[] | null, clearIdle: boolean, live: () => boolean, restricted = false): Promise<Extract<ClaimReply, { lease: object }>["lease"] | "limit" | "gone" | "old" | null> {
+async function leaseOne(db: Db, caller: Caller, claim: Claim, r: Cand, timeoutMs: number | null, caps: { perRunner: number | null; interactive: number | null }, started: boolean, tiered: readonly number[] | null, clearIdle: boolean, live: () => boolean, restricted = false): Promise<Extract<ClaimReply, { lease: object }>["lease"] | "limit" | "gone" | { needs: string } | null> {
   const source = await runners.loadLeaseSource(db, r.id);
   if (!source) return null;
   const bundle = JSON.parse(source.bundle) as Omit<TaskBundle, "callId">;
-  // A workspace session runs only in Claude Code with its own tools off; another harness would keep a shell of its own.
   const workspace = bundle.mcpServers.includes(WORKSPACE_SERVER);
-  if (workspace && claim.harness !== "claude") return null;
-  if (workspace && olderVersion(claim.helperVersion, WORKSPACE_HELPER)) return "old";
+  const cfg = await readConfig(db, [SETTINGS.callSteering.name, SETTINGS.codexWorkspaces.name]);
+  const lost = r.parent_id === null ? null : workspace ? sessionGap(r.parent_id, source.parentHarness, claim, cfg.codexWorkspaces)
+    : source.parentHarness !== null && source.parentHarness !== claim.harness ? `call ${r.parent_id} ran in the ${source.parentHarness} harness` : null;
+  if (lost !== null) {
+    await runners.withdrawCalls(db, [{ id: r.id, reason: `${runners.SESSION_FALLBACK_PREFIX}${lost}` }], { states: ["queued"], now: Date.now() });
+    return null;
+  }
+  const gap = workspace ? workspaceGap(claim, cfg.codexWorkspaces) : null;
+  if (gap) return { needs: workspaceNeeds(gap, claim) };
   // Its prompt tells a session after a lost lease that the workspace keeps the earlier session's work; stored with the lease.
   const base = source.baseStdin ?? bundle.stdin;
   // A session with no shell (a review's) is told to read again rather than to run git.
@@ -788,7 +805,7 @@ async function leaseOne(db: Db, caller: Caller, claim: Claim, r: Cand, timeoutMs
   const prompt = packPrompt(joinParts(forHarness(bundle, claim.harness, claim.root ?? "", claim.harnessVersion)));
   const l = await runners.leaseCall(db, {
     id: r.id, caller: { tokenId: caller.tokenId, login: caller.login, role: caller.role, claimId: claim.requestId },
-    claim: { harness: claim.harness, harnessVersion: claim.harnessVersion, root: claim.root ?? null, requestId: claim.requestId, ownLane: claim.ownLane === true, steer: steerable(claim, bundle) && SETTINGS.callSteering.read(await setting(db, SETTINGS.callSteering.name)) },
+    claim: { harness: claim.harness, harnessVersion: claim.harnessVersion, root: claim.root ?? null, requestId: claim.requestId, ownLane: claim.ownLane === true, steer: steerable(claim, bundle) && cfg.callSteering },
     model: claim.tiers[r.tier]!, now: Date.now(), caps, started, ...(tiered && { tierTokens: tiered }), clearIdle, timeoutMs, source, prompt, rewrite: rewritten ? { bundle: JSON.stringify(bundle), baseStdin: base } : null, live,
     ...(restricted && { restricted: true }),
   });
@@ -801,7 +818,7 @@ async function leaseOne(db: Db, caller: Caller, claim: Claim, r: Cand, timeoutMs
  * is a restricted review's and bound to the caller (the lease statement checks both), within `perRunner` leases, never steered.
  * `timeoutMs`: the time limit the lease is cut to (the room the runner's harness login has, as leaseOne), null for the call's own.
  */
-export async function leaseRestricted(db: Db, caller: { tokenId: number; login: string }, claim: Claim, r: Cand, perRunner: number, timeoutMs: number | null = null): Promise<Extract<ClaimReply, { lease: object }>["lease"] | "limit" | "gone" | "old" | null> {
+export async function leaseRestricted(db: Db, caller: { tokenId: number; login: string }, claim: Claim, r: Cand, perRunner: number, timeoutMs: number | null = null): ReturnType<typeof leaseOne> {
   const { steer: _steer, ...unsteered } = claim;
   return await leaseOne(db, { tokenId: caller.tokenId, login: caller.login, role: "viewer" }, unsteered, r, timeoutMs, { perRunner, interactive: null }, false, null, false, () => true, true);
 }
@@ -825,7 +842,7 @@ export function steerable(claim: Pick<Claim, "steer" | "harness" | "helperVersio
  * A queued bundle as one harness reads it: the marked harness phrases of its text, and of the `claude` hints that carry the
  * system prompt, filled in. With the claim's path root (a macOS helper) the marked sandbox paths, the path arguments of the
  * hints and the explorer's prompt name the same paths below it; the mounts keep the fixed paths, which the helper places
- * below its root itself. The `claude` hints get the task budget here (the prompt's, or the bundle's own after a turn-limit stop), not in the queued hints, and only when the
+ * below its root itself. A harness that starts no subagents reads the text for it where the prompt speaks of them (`withoutSubagents`). The `claude` hints get the task budget here (the prompt's, or the bundle's own after a turn-limit stop), not in the queued hints, and only when the
  * claim's `harnessVersion` is at least the first Claude Code that takes it (unknown counts as older): an older Claude Code
  * still runs the call, and a server of an earlier version leasing a queued bundle never hands the flag on.
  */
@@ -834,8 +851,9 @@ export function forHarness<B extends Omit<TaskBundle, "callId">>(b: B, harness: 
   const takes = harness === "claude" && harnessVersion && !olderVersion(harnessVersion, TASK_BUDGET_CLAUDE);
   const budget = takes ? b.taskBudget ?? taskBudgetOf(b.promptId, b.maxTurns !== null) : undefined;
   const args = claude && (budget !== undefined ? withTaskBudget(withoutTaskBudget(claude.args), budget) : withoutTaskBudget(claude.args));
+  const solo = harness === "claude" ? undefined : b.withoutSubagents;
   return {
-    ...b, stdin: fillHarness(b.stdin, harness, root), system: b.system === null ? null : fillHarness(b.system, harness, root),
+    ...b, stdin: fillHarness(solo ? b.stdin.replace(solo.section, () => solo.text) : b.stdin, harness, root), system: b.system === null ? null : fillHarness(b.system, harness, root),
     hints: { ...b.hints, ...(claude && args && { claude: { ...claude, args: rootArgs(args.map((a) => fillHarness(a, "claude", root)), root), ...(claude.agents !== undefined && { agents: rootAgents(claude.agents, root) }) } }) },
   };
 }
@@ -850,11 +868,11 @@ export async function bundleOf(db: Db, secret: string | undefined): Promise<Task
   const l = secret ? await runners.loadLeaseBundle(db, secret, Date.now(), levelsOf(db)) : null;
   // A claim always records its harness.
   if (!l || l.harness === null) return null;
-  const { itemSession: _stored, workspaceTools: _enforced, writersOnly: _gated, ...b } = JSON.parse(l.bundle) as Omit<TaskBundle, "callId">;
+  const { itemSession: _stored, workspaceTools: _enforced, writersOnly: _gated, withoutSubagents: _worded, ...b } = forHarness(JSON.parse(l.bundle) as Omit<TaskBundle, "callId">, l.harness as HarnessId, l.lease.root ?? "", l.harnessVersion);
   const room = l.lease.leaseTimeoutMs === null ? null : Math.floor(l.lease.leaseTimeoutMs / 1000);
   // The cut applies to the limit each helper runs to: the fixed one, and the cap of the progress limits.
   const cut = room === null ? {} : { timeoutSeconds: Math.min(b.timeoutSeconds, room), ...(b.capSeconds !== undefined && { capSeconds: Math.min(b.capSeconds, room) }) };
-  return { ...forHarness(b, l.harness as HarnessId, l.lease.root ?? "", l.harnessVersion), ...cut, callId: l.lease.id, liveEvents: true, ...(await transcriptsOn(db) && { transcriptAfter: true }), ...(l.steer && { steer: true as const }) };
+  return { ...b, ...cut, callId: l.lease.id, liveEvents: true, ...(await transcriptsOn(db) && { transcriptAfter: true }), ...(l.steer && { steer: true as const }) };
 }
 
 /** A plain one-line progress text from the helper: control characters removed, scrubbed, cut. */

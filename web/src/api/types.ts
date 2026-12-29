@@ -1436,7 +1436,7 @@ export type { HelperInfo as RemoteHelper, Readiness as HelperReadiness, UsageWin
 /**
  * `manualOnly`: the user's Task Runners take only the calls the user picked and follow-ups of their own sessions. `tasks`: the
  * ids of `taskChoices` the runners take from the queue; every one unless the user unticked some. A choice's `about` says what
- * the task does, `models` which Claude models its calls ask for.
+ * the task does, `models` the models its prompts name.
  */
 /**
  * `taskItems`: the items the runners take work on: every item, started items only, or items the user started.

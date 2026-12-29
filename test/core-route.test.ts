@@ -29,7 +29,7 @@ const settings = (o: Partial<UserSettings> = {}): UserSettings => ({
 const view = (runners: RunnerRow[], set: Record<string, Partial<UserSettings>> = {}, pending: Record<string, number> = {}): RouteView => ({
   snapshot: {
     at: NOW, runners, settings: new Map(Object.entries(set).map(([l, s]) => [l, settings(s)])), cooled: new Map(), denied: new Set(),
-    leasedByLogin: new Map(runners.map((r) => [r.login, { leased: r.leased, interactive: 0, bound: 0, asks: 0 }])), started: { live: [], prs: [] },
+    leasedByLogin: new Map(runners.map((r) => [r.login, { leased: r.leased, interactive: 0, bound: 0, asks: 0 }])), started: { live: [], prs: [] }, codexWorkspaces: true,
   },
   accepted: { top: ["opus"], mid: ["sonnet"], small: ["haiku"] }, pending: new Map(Object.entries(pending)), interactivePending: new Map(), now: NOW,
 });

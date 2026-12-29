@@ -84,7 +84,7 @@ export const TASK_TOOLS: Record<string, readonly unknown[]> = { [ITEM_SERVER]: I
 /**
  * `repo`: the repo of the call's first item, whose consumers its consumer tools read; null for a call without items. `item` and `promptId`:
  * the call's first item and prompt, which say what its item tools leave out (hiddenIssue). `workspaceTools`:
- * the only workspace tools the call may use (TaskBundle.workspaceTools); absent, all of them. `writersOnly`: its item tools give it
+ * the only workspace tools the call may use (TaskBundle.workspaceTools), and with an empty list no tool of any server; absent, all of them. `writersOnly`: its item tools give it
  * only writers' reviews (TaskBundle.writersOnly). `subagents`: the call starts subagents of its own (its `claude` hints carry
  * `--agents` definitions), whose tool calls come on the same lease.
  */
@@ -213,7 +213,9 @@ export async function callTaskTool(db: Db, lease: TaskLease, secret: string, ser
   const tools = TASK_TOOLS[server] as { name: string }[] | undefined;
   if (!tools || !lease.servers.includes(server)) return { text: `this call has no ${server} tools`, isError: true };
   if (typeof name !== "string" || !tools.some((t) => t.name === name)) return { text: `unknown tool ${JSON.stringify(name)}`, isError: true };
-  // The harness is told the same list; this holds whatever the session sends (a review never builds or runs code: REVIEW_TOOLS).
+  // A Claude session is told the same list; this holds in every harness, whatever the session sends (a review never builds or runs
+  // code: REVIEW_TOOLS). An empty list allows no tool of any server (WorkspaceCallRequest.tools).
+  if (lease.workspaceTools?.length === 0) return { text: "refused: this turn may use no tools", isError: true };
   if (server === WORKSPACE_SERVER && lease.workspaceTools && !lease.workspaceTools.includes(name)) {
     return { text: `refused: this session may not use ${name}; its workspace tools are ${lease.workspaceTools.join(", ") || "none"}`, isError: true };
   }

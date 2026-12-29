@@ -1,4 +1,4 @@
-// The model tiers and the model families each tier accepts. Claude model calls are queued as remote calls that Task Runners
+// The model tiers and the model families each tier accepts. Model calls are queued as remote calls that Task Runners
 // claim, run on their own machines and submit (src/remote/calls.ts). Jev calls and embeddings run on this host.
 import { EFFORTS, type Effort, type HarnessId, type Tier } from "./protocol.ts";
 import type { Db } from "../db/index.ts";
@@ -16,10 +16,8 @@ export const TIERS: readonly Tier[] = ["top", "mid", "small"];
 export const isTier = (v: unknown): v is Tier => typeof v === "string" && (TIERS as readonly string[]).includes(v);
 
 export const REMOTE_MODELS_KEY = "remote_models";
-/** Codex's top model family: matches the Astra ids of Codex's bundled model catalogue (gpt-6.2-astra, gpt-6-astra); operators change it in the setting. */
-export const CODEX_TOP_PLACEHOLDER = "astra";
-/** The model families each tier accepts unless the `remote_models` setting says otherwise. */
-export const DEFAULT_REMOTE_MODELS: Record<Tier, string[]> = { top: ["opus", CODEX_TOP_PLACEHOLDER], mid: ["sonnet"], small: ["haiku"] };
+/** The model families each tier accepts unless the `remote_models` setting says otherwise: Claude's, then Codex's (gpt-6.3-astra, gpt-6.2-sol, gpt-6-luna). */
+export const DEFAULT_REMOTE_MODELS: Record<Tier, string[]> = { top: ["opus", "astra"], mid: ["sonnet", "sol"], small: ["haiku", "luna"] };
 const FAMILY = /^[a-z0-9][a-z0-9.-]{0,39}$/;
 
 const parsedModels = (raw: string | undefined): Record<string, unknown> => {
@@ -46,7 +44,7 @@ export async function acceptedAndFloors(db: Db): Promise<{ accepted: Record<Tier
   return { accepted: acceptedOf(raw), floors: floorsOf(raw) };
 }
 
-/** The effort a runner of each harness declares for every tier it claims (worker/autocraft.mjs: its adapter's maxEffort). */
+/** The least effort a runner of each harness declares for every tier it claims (worker/autocraft.mjs: its adapter's maxEffort; a Codex helper from 1.17.0 declares what its model lists, up to max). */
 export const HARNESS_EFFORT: Record<HarnessId, Effort> = { claude: "max", codex: "xhigh" };
 
 export async function acceptedModels(db: Db): Promise<Record<Tier, string[]>> {

@@ -19,7 +19,7 @@ import { taskOfStep } from "./my-tasks.ts";
 import type { Tier } from "./protocol.ts";
 import type { RunnerRow, RunnerSnapshot } from "../data/runners/index.ts";
 import { scaled } from "./time-scale.ts";
-import { canWriteOf, freeSlotsOf, freshReady, isActive, loadView, LOGIN_ROOM_SLACK_MS, settingsOf, takersIn, tiersOf, type RemoteView, type Runner } from "./view.ts";
+import { canWriteOf, freeSlotsOf, freshReady, isActive, loadView, LOGIN_ROOM_SLACK_MS, runsCall, settingsOf, takersIn, tiersOf, type RemoteView, type Runner } from "./view.ts";
 import { releaseSkip, skipsRunner, type Cand } from "./cands.ts";
 import { HARNESS_EFFORT, meetsEffort } from "./mode.ts";
 import type { HarnessId } from "./protocol.ts";
@@ -182,13 +182,13 @@ type PoolCall = Pick<Cand, "prompt_id" | "repos" | "step" | "refs" | "tier" | "r
  * Whether runner `r` would claim the call now as a shared runner, its free room apart: the same checks as its claim
  * (src/remote/calls.ts claimOrder, mayTake, leaseOne). Its user's settings take the call as automatic work (not Manual only; role
  * rules, write permission, My repos, tasks and items); it offers the call's tier at the effort floor; its harness runs the call (a
- * workspace session only claude); its last empty claim covered the tier; it is claiming; the call's give-back wait
+ * workspace session: view.ts workspaceGap); its last empty claim covered the tier; it is claiming; the call's give-back wait
  * does not keep it away and its model did not decline the call; and its harness login has room for the call before its refresh.
  */
 function claimsShared(v: RemoteView, r: Runner, c: PoolCall, canWrite: (login: string, repo: string) => boolean): boolean {
   const row = r.row, harness = row.harness as HarnessId | null;
   if (r.manual || !r.tiers.has(c.tier) || r.tokenId === c.refusedToken || harness === null) return false;
-  if (c.workspace && harness !== "claude") return false;
+  if (!runsCall(v.snapshot, row, c)) return false;
   if (!meetsEffort(HARNESS_EFFORT[harness], v.floors?.[c.tier], harness)) return false;
   if (!row.idleTiers?.includes(c.tier)) return false;
   if (skipsRunner(releaseSkip(c, v.now), r)) return false;
