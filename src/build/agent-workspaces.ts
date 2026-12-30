@@ -7,7 +7,8 @@
 // The dashboard queues each tool call as a workspace_calls row marked with the caller's login (agent_login) and waits for
 // its result; the runner's AgentWorkspaceServer, which has the cluster's API, claims those rows and runs them on a
 // WorkspaceSession, the same code a model session's calls run through. The launcher creates, parks, resumes and ends the
-// pod as for any workspace: an idle one parks after IDLE_PARK_MS and the next call resumes it.
+// pod as for any workspace: an idle one parks after IDLE_PARK_MS without a call, or after YIELD_IDLE_MS when another
+// workspace waits for a slot, and the next call resumes it.
 //
 // A build line's heavy command runs in a build pod within the agent build share (src/build/agent-build-slots.ts): while it waits
 // for a slot or for cluster room, the line's progress names the wait (its place in line, the slots in use and who holds them),
@@ -32,6 +33,7 @@ import { BuildError, envSettings } from "./envs.ts";
 import { guardedApi, inClusterApi, type KubeApi } from "./kube-api.ts";
 import { kubeletMarker } from "./lost-nodes.ts";
 import { forgetBuildPods } from "./workspace-build.ts";
+import { YIELD_IDLE_MS } from "./workspace-idle.ts";
 import { IDLE_PARK_MS } from "./workspace-launch.ts";
 import { CALL_CHANNEL, parseResult, REPLY_CHANNEL, SAFETY_POLL_MS, settleImages, Waker } from "./workspace-relay.ts";
 import { isToolName, SESSION_IMAGES, STDIN_MAX_BYTES, TOOL_DEFINITIONS, TOOL_NAMES } from "./workspace-tool-specs.ts";
@@ -211,6 +213,8 @@ export type WorkspaceView = {
   restored: string | null; restoredAt: string | null;
   /** A ready workspace without a call for this long parks; the next call resumes it. */
   parksAfterIdleMin: number;
+  /** A ready workspace without a call for this long is parked sooner when another workspace waits for a slot; the next call resumes it. */
+  yieldsAfterIdleMin: number;
   recentCalls: CallSummary[];
 };
 
@@ -247,7 +251,7 @@ export async function viewOf(db: Db, w: WorkspaceRow & { login: string }): Promi
   return {
     id: w.id, repo: w.repo, base: w.base_sha, environment: w.env_id, state: w.state, owner: w.login,
     createdAt: w.created_at, lastCallAt: w.last_call_at, endsBy: new Date(Date.parse(w.created_at) + deadlineSec * 1000).toISOString(), error: w.error,
-    patch, restored: w.restored, restoredAt: w.restored_at, parksAfterIdleMin: IDLE_PARK_MS / 60_000,
+    patch, restored: w.restored, restoredAt: w.restored_at, parksAfterIdleMin: IDLE_PARK_MS / 60_000, yieldsAfterIdleMin: YIELD_IDLE_MS / 60_000,
     recentCalls: calls.map((c) => {
       const build = c.tool === BUILD_TOOL ? progressOf(c.progress) : null;
       const tool = c.tool === BUILD_TOOL ? "build" : c.tool === DIFF_TOOL ? "diff" : c.tool === SETUP_TOOL ? "patch" : c.tool;

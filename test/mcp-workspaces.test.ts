@@ -11,6 +11,8 @@ import { createEnv } from "../src/build/envs.ts";
 import type { KubeApi } from "../src/build/kube-api.ts";
 import { getWorkspace, moveWorkspace } from "../src/build/workspaces.ts";
 import type { WorkspaceToolResult } from "../src/build/workspace-tools.ts";
+import { YIELD_IDLE_MS } from "../src/build/workspace-idle.ts";
+import { IDLE_PARK_MS } from "../src/build/workspace-launch.ts";
 import { STDIN_MAX_BYTES } from "../src/build/workspace-tool-specs.ts";
 import { handleMcp, type McpEnv } from "../src/dash/mcp/index.ts";
 import { createToken, isRestricted, loadToken } from "../src/dash/mcp/tokens.ts";
@@ -324,6 +326,19 @@ test("workspace_status says when a resume rebuilt the workspace and lost changes
   assert.equal(v.restored, checkpoint);
   assert.equal(v.restoredAt, at);
   assert.match((await call(maint, "workspace_status", { workspace: ws })).text, /resumed .*checkpoint of 2026-01-02T23:00.*were lost/);
+});
+
+test("workspace_status and the instructions state the idle park and the sooner park when another workspace waits for a slot", async () => {
+  const w = await fresh();
+  const maint = envOf(w, "maintainer");
+  const ws = (await json(maint, "workspace_open", { repo: "app" })).id;
+  const parks = IDLE_PARK_MS / 60_000, yields = YIELD_IDLE_MS / 60_000;
+  const v = await json(maint, "workspace_status", { workspace: ws });
+  assert.equal(v.parksAfterIdleMin, parks);
+  assert.equal(v.yieldsAfterIdleMin, yields);
+  assert.ok((await call(maint, "workspace_status", { workspace: ws })).text.includes(`parks after ${parks} min without a call, or after ${yields} min when another workspace waits for a slot`));
+  const told: string = (await rpc(maint, "initialize", { protocolVersion: "2025-06-18" })).instructions;
+  assert.ok(told.includes(`parks after ${parks} minutes without a call, or after ${yields} minutes when another workspace waits for a slot`), told);
 });
 
 test("workspace_diff resumes a parked workspace and then reads its changes", async () => {
