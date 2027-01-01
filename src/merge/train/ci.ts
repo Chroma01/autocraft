@@ -500,9 +500,9 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     return g;
   }
 
-  /** The car's AutoCraft CI run at its tip, in a repo whose CI AutoCraft runs: its integration PR is a head that CI runs on. */
+  /** The car's AutoCraft CI run at its tip, also one that goes on after the repo's CI was turned off: its integration PR is a head that CI runs on. */
   async function ownCiRun(car: Car): Promise<CiRunRow | null> {
-    if (!car.pr || !(await ciRepos(db)).has(car.repo)) return null;
+    if (!car.pr) return null;
     const t = { repo: car.repo, number: car.pr.number, head: car.tip };
     return (await loadCiRunsAt(db, [t])).get(ciRunKey(t)) ?? null;
   }
@@ -716,8 +716,8 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       else if (j.state !== "approval" && car.summary?.startsWith(STALE_RUNS_NOTE)) set.summary = null;
       return { car: car.id, runs, checks: carChecksOf(facts, rules), ...(Object.keys(set).length ? { update: { at: at(), set } } : {}) };
     });
-    // A failed car's AutoCraft CI run, in a repo whose CI AutoCraft runs (ownCiRun), is read in the wave that reads what is stored.
-    const own = rules.expected?.length ? judged.flatMap(({ car, judged: j }) => (j.state === "failed" && car.pr ? [{ repo, number: car.pr.number, head: car.tip }] : [])) : [];
+    // A failed car's AutoCraft CI run (ownCiRun) is read in the wave that reads what is stored.
+    const own = judged.flatMap(({ car, judged: j }) => (j.state === "failed" && car.pr ? [{ repo, number: car.pr.number, head: car.tip }] : []));
     const [ownRuns] = await db.together(() => Promise.all([own.length ? loadCiRunsAt(db, own) : new Map<string, CiRunRow>(), recordCars(db, repo, records, takeStoredCi(o.reads, records.map((r) => r.car)))]));
     for (const [i, { car, judged: j, untested }] of judged.entries()) {
       const mine = j.state === "failed" && car.pr ? ownCiOf(ownRuns.get(ciRunKey({ repo, number: car.pr.number, head: car.tip }))) : null;
