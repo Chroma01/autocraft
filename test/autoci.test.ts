@@ -78,6 +78,29 @@ test("a new head runs and posts its check; a newer head supersedes the PR's run;
   assert.equal((await tasks(w)).find((t) => t.head === sha("2"))?.state, "cancelled");
 });
 
+test("CI turned off starts no new run, and an active run goes on to its own result", async () => {
+  const w = (current = await (await world()).repo());
+  await w.pr(1, { head: sha("a") });
+  await w.pr(2, { head: sha("b") });
+  await w.db.prepare("UPDATE items SET base_ref = 'main' WHERE repo = 'app'").run();
+  await w.db.prepare("INSERT INTO settings (key, value) VALUES ('ci:app', 'autocraft')").run();
+  await pass(w, []);
+  await w.db.prepare("DELETE FROM settings WHERE key = 'ci:app'").run();
+  await w.pr(3, { head: sha("c") });
+  await w.db.prepare("UPDATE items SET base_ref = 'main' WHERE repo = 'app' AND number = 3").run();
+
+  const calls: Call[] = [];
+  await pass(w, calls);
+  assert.deepEqual((await tasks(w)).map((t) => [t.number, t.state]).sort(), [[1, "queued"], [2, "queued"]]);
+  assert.ok(!calls.some((c) => c.body.status === "completed"), "no check ends before its build does");
+
+  // One build fails; the other's PR closes before its build ends, so its check must not read as a pass.
+  await w.db.prepare("UPDATE build_tasks SET state = 'failed', ended_at = ?, results = ? WHERE head_sha = ?").run(T1, JSON.stringify([{ step: "test", exitCode: 1, durationMs: 1000, timedOut: false }]), sha("a"));
+  await w.db.prepare("UPDATE items SET state = 'CLOSED' WHERE repo = 'app' AND number = 2").run();
+  await pass(w, calls);
+  assert.deepEqual(calls.filter((c) => c.body.status === "completed").map((c) => c.body.conclusion).sort(), ["cancelled", "failure"]);
+});
+
 test("CI reads count the AutoCraft CI check and leave out AutoCraft's merge check", () => {
   const node = (contexts: object[]) => ({
     number: 7, state: "OPEN", isDraft: false, headRefOid: sha("c"), mergeable: "MERGEABLE", maintainerCanModify: true,

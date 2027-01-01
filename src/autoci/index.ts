@@ -145,24 +145,28 @@ async function targetsOf(db: Db, repos: readonly string[]): Promise<{ targets: T
   return { targets, mains, isPublic: new Set(repos.filter((r) => rows.get(r)?.visibility === "public")) };
 }
 
-/** Why a run ends before its build did: `cancelled` for a newer head, `neutral` when its head is not run at all any more. */
+/**
+ * Why a run ends before its build did: `cancelled` for a newer head, `neutral` when its head is not run at all any more. Readers of
+ * CI pass a neutral check, so it is only for a head that runs again before it can count: in a repo whose CI is on.
+ */
 export type Superseded = { why: string; conclusion: "cancelled" | "neutral" };
 
 /**
- * Which active runs end because their head is not run any more, with the summary they end with: the repo's CI was turned off, the
- * PR closed or left the default branch (neutral), or a newer head came (cancelled). On the default branch the oldest older run is
- * kept while no run there has completed since it was queued (`lastCompleted`: when the latest completed run ended, per repo).
+ * Which active runs end because their head is not run any more, with the summary they end with: the repo is not tracked any more, the
+ * PR closed or left the default branch, or a newer head came (cancelled). `on`: the repos whose CI is on. `finishing`: those where it
+ * was turned off while runs were active; a run there goes on at its head and reports its own result. On the default branch the oldest
+ * older run is kept while no run there has completed since it was queued (`lastCompleted`: when the latest completed run ended, per repo).
  */
-export function supersededRuns(active: readonly CiRunRow[], o: { on: ReadonlySet<string>; targets: readonly Target[]; lastCompleted: ReadonlyMap<string, string> }): Map<number, Superseded> {
+export function supersededRuns(active: readonly CiRunRow[], o: { on: ReadonlySet<string>; finishing: ReadonlySet<string>; targets: readonly Target[]; lastCompleted: ReadonlyMap<string, string> }): Map<number, Superseded> {
   const out = new Map<number, Superseded>();
   const want = new Map(o.targets.map((t) => [`${t.repo}#${t.number}`, t.head]));
   const olderMain = new Map<string, CiRunRow[]>();
   for (const r of active) {
-    if (!o.on.has(r.repo)) { out.set(r.id, { why: `${CI_CHECK_NAME} was turned off for this repository`, conclusion: "neutral" }); continue; }
+    if (!o.on.has(r.repo) && !o.finishing.has(r.repo)) { out.set(r.id, { why: "AutoCraft does not track this repository any more", conclusion: "neutral" }); continue; }
     const head = want.get(`${r.repo}#${r.number}`);
     if (head === r.head) continue;
     if (r.number > 0) {
-      out.set(r.id, head ? { why: `Superseded by a newer commit (${short(head)})`, conclusion: "cancelled" } : { why: "The pull request was closed or no longer targets the default branch", conclusion: "neutral" });
+      out.set(r.id, head ? { why: `Superseded by a newer commit (${short(head)})`, conclusion: "cancelled" } : { why: "The pull request was closed or no longer targets the default branch", conclusion: o.on.has(r.repo) ? "neutral" : "cancelled" });
       continue;
     }
     if (!head) continue;
@@ -193,10 +197,14 @@ export async function ciPass(db: Db, deps: CiDeps = {}): Promise<CiPassReport> {
   // A repo whose AutoCraft Enabled switch is off gets no run, task or check; its open runs wait as they are until it is on again.
   const on = new Set([...ciOn].filter((r) => !off.has(r))), open = allOpen.filter((r) => !off.has(r.repo));
   if (!on.size && !open.length) return report;
+  // A repo whose CI was turned off gets no new runs; those that are active go on to their result.
+  const turnedOff = [...new Set(open.filter((r) => r.state === "active" && !on.has(r.repo)).map((r) => r.repo))];
+  const finishing = new Set(turnedOff.length ? (await loadTrackedRepos(db, turnedOff)).keys() : []);
   // The open runs' tasks: a run created or restarted below has none, and those ended for a newer head are left out once ended.
-  const [{ targets, mains, isPublic }, tasks] = await db.together(() => Promise.all([
-    targetsOf(db, [...on].sort()), loadTasks(db, open.flatMap((r) => (r.state === "active" && r.taskId !== null ? [r.taskId] : []))),
+  const [{ targets: heads, mains, isPublic }, tasks] = await db.together(() => Promise.all([
+    targetsOf(db, [...on, ...finishing].sort()), loadTasks(db, open.flatMap((r) => (r.state === "active" && r.taskId !== null ? [r.taskId] : []))),
   ]));
+  const targets = heads.filter((t) => on.has(t.repo));
   const runs = new Map(open.map((r) => [r.id, r]));
   // Writes each run's change in one write; a run changed since it was read (a rerun) is left for the next pass. Returns the ids changed.
   const patchAll = async (patches: readonly { r: CiRunRow; p: CiRunPatch }[]): Promise<Set<number>> => {
@@ -246,7 +254,7 @@ export async function ciPass(db: Db, deps: CiDeps = {}): Promise<CiPassReport> {
   // 2. Runs whose head is not run any more end cancelled, with their tasks.
   const active = (): CiRunRow[] => [...runs.values()].filter((r) => r.state === "active");
   const olderMains = [...new Set(active().filter((r) => r.number === 0 && mains.get(r.repo) !== r.head).map((r) => r.repo))];
-  const gone = supersededRuns(active(), { on, targets, lastCompleted: olderMains.length ? await lastCompletedMainRun(db, olderMains) : new Map() });
+  const gone = supersededRuns(active(), { on, finishing, targets: heads, lastCompleted: olderMains.length ? await lastCompletedMainRun(db, olderMains) : new Map() });
   const cancelIds = active().filter((r) => gone.has(r.id) && r.taskId !== null).map((r) => r.taskId!);
   if (cancelIds.length) await cancelTasks(db, { ids: cancelIds }, ACTOR, () => "Superseded: AutoCraft CI no longer runs this head.");
   const patches: { r: CiRunRow; p: CiRunPatch; counts?: "superseded" | "ended" }[] = [];

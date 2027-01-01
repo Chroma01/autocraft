@@ -500,9 +500,9 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     return g;
   }
 
-  /** The car's AutoCraft CI run at its tip, in a repo whose CI AutoCraft runs: its integration PR is a head that CI runs on. */
+  /** The car's AutoCraft CI run at its tip, also one that goes on after the repo's CI was turned off: its integration PR is a head that CI runs on. */
   async function ownCiRun(car: Car): Promise<CiRunRow | null> {
-    if (!car.pr || !(await ciRepos(db)).has(car.repo)) return null;
+    if (!car.pr) return null;
     const t = { repo: car.repo, number: car.pr.number, head: car.tip };
     return (await loadCiRunsAt(db, [t])).get(ciRunKey(t)) ?? null;
   }
