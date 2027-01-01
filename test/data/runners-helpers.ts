@@ -27,7 +27,8 @@ export function both(name: string, fn: (o: Opened) => Promise<unknown>): void {
 }
 
 export const NOW = Date.parse("2026-06-01T12:00:00.000Z");
-const FUTURE = "2027-01-01T00:00:00.000Z";
+// Some tests read the real clock, so the tokens must stay valid long after NOW.
+const FUTURE = "2099-01-01T00:00:00.000Z";
 
 /** `n` operator logins `u0..`, each with one live runner credential and a fresh ready status. Returns the token ids. */
 export async function seedRunners(db: Db, n: number, o: { role?: string; readiness?: string; reportedAt?: number } = {}): Promise<number[]> {
